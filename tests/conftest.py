@@ -42,8 +42,10 @@ def _bootstrap_spark_home() -> None:
     if not home:
         sibling = Path.home() / "spark"
         if (sibling / "python" / "pyspark" / "sql" / "transpile.py").exists():
-            home = str(sibling)
-            os.environ["SPARK_HOME"] = home
+            target = sibling / "assembly" / "target"
+            if target.exists() and any(target.glob("scala-*/jars")):
+                home = str(sibling)
+                os.environ["SPARK_HOME"] = home
     if not home:
         return
     py = str(Path(home) / "python")

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,8 @@ from ai_udf_transpile.backends.fake import (
 from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.sandbox import make_sandbox
 from ai_udf_transpile.targets import TranspileJob
+
+pytestmark = pytest.mark.skipif(sys.version_info[:2] != (3, 13), reason="requires Python 3.13 bytecode")
 
 
 def _job_for(func, **kwargs) -> TranspileJob:

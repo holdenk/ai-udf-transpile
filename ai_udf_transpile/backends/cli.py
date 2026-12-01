@@ -83,10 +83,11 @@ def parse_sandbox(sandbox: Path, stdout: str = "", targets: Optional[list[str]] 
         source = rest.strip() if first.strip().lower().endswith(".rs") else text
         return TranspileResult(kind=KIND_RUST, rust_source=source)
     if first.strip().lower().endswith(".java") or _JAVA_DECL_RE.search(text):
+        source = rest.strip() if first.strip().lower().endswith(".java") else text
         return TranspileResult(
             kind=KIND_JAVA_UDF,
-            java_source=text,
-            class_name=extract_java_class(text),
+            java_source=source,
+            class_name=extract_java_class(source),
         )
     sql = rest.strip() if first.strip().upper() == "SQL" else text
     return TranspileResult(kind=KIND_CATALYST, sql=sql)

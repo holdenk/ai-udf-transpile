@@ -60,9 +60,16 @@ def _run(func, **kwargs) -> str:
         return backend.run(job, sandbox).sql
 
 
+requires_313 = pytest.mark.skipif(
+    sys.version_info[:2] != (3, 13),
+    reason="requires Python 3.13 bytecode",
+)
+
+
 # --- bytecode.py ---
 
 
+@requires_313
 def test_varchar_type_is_string_truthiness():
     def f(s) -> int:
         return 1 if s else 0
@@ -71,12 +78,14 @@ def test_varchar_type_is_string_truthiness():
     assert "length(_udf_param_0) > 0" in sql
 
 
+@requires_313
 def test_unparseable_source_declines():
     job = _job_for(plus_one, source_text="x = 1\n", param_names=["x"])
     with pytest.raises(BackendDecline, match="could not parse source text"):
         BytecodeBackend().run(job, make_sandbox(job).__enter__())
 
 
+@requires_313
 def test_no_function_code_object_declines(monkeypatch):
     monkeypatch.setattr(bytecode_mod, "canonical_source_text", lambda src: "x = 1")
     job = _job_for(plus_one)
@@ -84,6 +93,7 @@ def test_no_function_code_object_declines(monkeypatch):
         BytecodeBackend().run(job, make_sandbox(job).__enter__())
 
 
+@requires_313
 def test_no_return_path_declines(monkeypatch):
     monkeypatch.setattr(bytecode_mod._Evaluator, "evaluate", lambda self, instrs: None)
     job = _job_for(plus_one)
@@ -126,6 +136,7 @@ def test_unsupported_compare_op_declines():
         ev._eval_range([_ins("COMPARE_OP", argval="in")], 0, 1, stack)
 
 
+@requires_313
 def test_is_op_none_check_lowers_to_is_null():
     def f(x: int) -> bool:
         return x is None
@@ -133,6 +144,7 @@ def test_is_op_none_check_lowers_to_is_null():
     assert _run(f, return_type="boolean") == "(_udf_param_0 IS NULL)"
 
 
+@requires_313
 def test_is_op_none_first_operand_lowers_to_is_null():
     def f(x: int) -> bool:
         return None is x
@@ -140,6 +152,7 @@ def test_is_op_none_first_operand_lowers_to_is_null():
     assert _run(f, return_type="boolean") == "(_udf_param_0 IS NULL)"
 
 
+@requires_313
 def test_is_op_on_non_none_declines():
     def f(x: int, y: int) -> bool:
         return x is y
@@ -172,6 +185,7 @@ def test_branch_with_no_return_declines(monkeypatch):
         )
 
 
+@requires_313
 def test_truthiness_on_other_kind_declines():
     def f(x) -> int:
         return 1 if x else 2
@@ -180,6 +194,7 @@ def test_truthiness_on_other_kind_declines():
         _run(f, input_types=["timestamp"], return_type="bigint")
 
 
+@requires_313
 def test_true_false_consts():
     def f(x: int) -> bool:
         return True if x else False
@@ -188,6 +203,7 @@ def test_true_false_consts():
     assert sql == "CASE WHEN (_udf_param_0 IS NOT NULL AND _udf_param_0 <> 0) THEN true ELSE false END"
 
 
+@requires_313
 def test_negative_infinite_float_const_emits_cast():
     def f(x: int) -> float:
         return x * -1e500
@@ -195,6 +211,7 @@ def test_negative_infinite_float_const_emits_cast():
     assert _run(f, return_type="double") == "(_udf_param_0 * cast('-Infinity' as double))"
 
 
+@requires_313
 def test_tuple_const_declines():
     def f(x: int) -> bool:
         return x in (1, 2, 3)
@@ -211,23 +228,27 @@ def test_opcode_numbers_too_few_constants_declines():
         opcode_numbers(java_source="public static final int OP_FOO = 1;\n")
 
 
+@requires_313
 def test_eval_unparseable_source_declines():
     with pytest.raises(BackendDecline, match="could not parse source text"):
         emit_java_eval_source("x = 1\n")
 
 
+@requires_313
 def test_eval_no_function_code_object_declines(monkeypatch):
     monkeypatch.setattr(bytecode_eval_mod, "canonical_source_text", lambda src: "x = 1")
     with pytest.raises(BackendDecline, match="no function code object"):
         emit_java_eval_source("def f(x: int) -> int:\n    return x\n")
 
 
+@requires_313
 def test_eval_try_except_declines():
     src = "def f(x: int) -> int:\n    try:\n        return x + 1\n    except Exception:\n        return 0\n"
     with pytest.raises(BackendDecline, match="try/except"):
         emit_java_eval_source(src)
 
 
+@requires_313
 def test_eval_zero_arity_declines():
     def f() -> int:
         return 1
@@ -236,6 +257,7 @@ def test_eval_zero_arity_declines():
         emit_java_eval(f)
 
 
+@requires_313
 def test_eval_unary_negative():
     def f(x: int) -> int:
         return -x
@@ -285,6 +307,7 @@ def test_java_const_unsupported_type_declines():
         bytecode_eval_mod._java_const([1, 2])
 
 
+@requires_313
 def test_java_string_escapes_all_special_chars():
     def f(s: str) -> str:
         return s + '\\"\n\r\t\x01'
@@ -306,6 +329,7 @@ def test_interpreter_body_missing_class_declines(tmp_path, monkeypatch):
         bytecode_eval_mod._interpreter_body()
 
 
+@requires_313
 def test_render_three_args_uses_evaln():
     def f(a: int, b: int, c: int) -> int:
         return a + b + c
@@ -381,6 +405,7 @@ def test_pin_session_none_is_noop():
     assert transpiler_mod._pin_session(None) is None
 
 
+@pytest.mark.spark
 def test_pin_session_swallows_exception(monkeypatch):
     # _pin_session sets SparkSession._activeSession/_instantiatedSession
     # directly (not via a fixture) before the call that raises, so a bare
@@ -411,11 +436,13 @@ def test_spark_version_raises_falls_back():
     assert transpiler_mod._spark_version(Bad()) == "unknown"
 
 
+@pytest.mark.spark
 def test_reconstruct_column_unknown_target_kind_returns_none():
     row = SimpleNamespace(target_kind="unknown", catalyst_sql=None, param_names=[])
     assert transpiler_mod._reconstruct_column(row, "bigint", None) is None
 
 
+@pytest.mark.spark
 def test_reconstruct_column_java_udf_without_class_returns_none():
     row = SimpleNamespace(
         target_kind="java_udf",
@@ -468,9 +495,7 @@ def test_maybe_wrap_sampling_no_instance_returns_early(monkeypatch):
     transpiler_mod._maybe_wrap_sampling(spark, "k", ["string"])  # must not raise
 
 
-pytest.importorskip("pyspark")
-
-
+@pytest.mark.spark
 def test_transpile_from_ast_type_mismatch_returns_none(monkeypatch):
     monkeypatch.setattr(transpiler_mod, "_SESSION_REF", None)
     monkeypatch.setattr(transpiler_mod, "return_spark_type", lambda rt: None)
@@ -480,6 +505,7 @@ def test_transpile_from_ast_type_mismatch_returns_none(monkeypatch):
     assert cls()._transpile_from_ast(None, tree, fn, ["x"], "bigint") is None
 
 
+@pytest.mark.spark
 def test_transpile_from_ast_unresolvable_capture_returns_none(monkeypatch):
     monkeypatch.setattr(transpiler_mod, "_SESSION_REF", None)
     cls = transpiler_mod.get_transpiler_class()
@@ -488,6 +514,7 @@ def test_transpile_from_ast_unresolvable_capture_returns_none(monkeypatch):
     assert cls()._transpile_from_ast(None, tree, fn, ["x"], "bigint") is None
 
 
+@pytest.mark.spark
 def test_transpile_from_ast_no_catalog_returns_none(monkeypatch):
     monkeypatch.setattr(transpiler_mod, "_SESSION_REF", None)
     monkeypatch.setattr(transpiler_mod, "_CATALOG", None)
@@ -497,6 +524,7 @@ def test_transpile_from_ast_no_catalog_returns_none(monkeypatch):
     assert cls()._transpile_from_ast(None, tree, fn, ["x"], "bigint") is None
 
 
+@pytest.mark.spark
 def test_transpile_from_ast_swallows_unexpected_exception(monkeypatch):
     monkeypatch.setattr(transpiler_mod, "_SESSION_REF", None)
     monkeypatch.setattr(transpiler_mod, "_CATALOG", None)
@@ -512,6 +540,7 @@ class _FakeHitCatalog:
         return HIT, self._row
 
 
+@pytest.mark.spark
 def test_transpile_from_ast_reconstruction_failure_returns_none(monkeypatch):
     monkeypatch.setattr(transpiler_mod, "_SESSION_REF", None)
     row = CacheRow(

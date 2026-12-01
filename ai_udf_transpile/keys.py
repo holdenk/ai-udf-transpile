@@ -132,44 +132,32 @@ def _stable(value: Any) -> Any:
     return value
 
 
-def _bound_names(function_ast: ast.FunctionDef, public_params: list[str]) -> set[str]:
-    bound = set(public_params)
-    bound.add(function_ast.name)
-    for arg in function_ast.args.args:
-        bound.add(arg.arg)
-    for arg in function_ast.args.posonlyargs:
-        bound.add(arg.arg)
-    for arg in function_ast.args.kwonlyargs:
-        bound.add(arg.arg)
-    if function_ast.args.vararg:
-        bound.add(function_ast.args.vararg.arg)
-    if function_ast.args.kwarg:
-        bound.add(function_ast.args.kwarg.arg)
-    for node in ast.walk(function_ast):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            bound.add(node.id)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
+def _collect_scope_stores(stmts: list[ast.stmt]) -> set[str]:
+    bound: set[str] = set()
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(curr.name)
+            continue
+        if isinstance(curr, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            continue
+        if isinstance(curr, ast.Name) and isinstance(curr.ctx, ast.Store):
+            bound.add(curr.id)
+        elif isinstance(curr, ast.Import):
+            for alias in curr.names:
                 bound.add(alias.asname or alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
+        elif isinstance(curr, ast.ImportFrom):
+            for alias in curr.names:
                 bound.add(alias.asname or alias.name)
-        elif isinstance(node, ast.FunctionDef) and node is not function_ast:
-            bound.add(node.name)
-        elif isinstance(node, ast.AsyncFunctionDef):
-            bound.add(node.name)
-        elif isinstance(node, ast.ClassDef):
-            bound.add(node.name)
-        elif isinstance(node, ast.arg):
-            bound.add(node.arg)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            # `except E as e:` binds e in the handler; not a capture.
-            bound.add(node.name)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
-            # `case [x, *rest]:` -- capture patterns bind locally.
-            bound.add(node.name)
-        elif isinstance(node, ast.MatchMapping) and node.rest:
-            bound.add(node.rest)
+        elif isinstance(curr, ast.ExceptHandler) and curr.name:
+            bound.add(curr.name)
+        elif isinstance(curr, (ast.MatchAs, ast.MatchStar)) and curr.name:
+            bound.add(curr.name)
+        elif isinstance(curr, ast.MatchMapping) and curr.rest:
+            bound.add(curr.rest)
+        for child in ast.iter_child_nodes(curr):
+            stack.append(child)
     return bound
 
 
@@ -180,31 +168,113 @@ def free_names(function_ast: ast.FunctionDef, public_params: list[str]) -> set[s
     ``from __future__ import annotations``, and only at def time otherwise),
     so a ``t: datetime`` annotation must not turn ``datetime`` into a
     capture. Default values are runtime-relevant and are still visited.
+    Scopes of nested functions, lambdas, and comprehensions are isolated so
+    their parameters and local variables do not shadow outer free names.
     """
-    bound = _bound_names(function_ast, public_params)
     names: set[str] = set()
+    scopes: list[set[str]] = []
+
+    def _arg_names(args_node: ast.arguments) -> set[str]:
+        res: set[str] = set()
+        for a in args_node.args + args_node.posonlyargs + args_node.kwonlyargs:
+            res.add(a.arg)
+        if args_node.vararg:
+            res.add(args_node.vararg.arg)
+        if args_node.kwarg:
+            res.add(args_node.kwarg.arg)
+        return res
 
     class _Visitor(ast.NodeVisitor):
         def visit_arg(self, node: ast.arg) -> None:
-            return  # skip arg.annotation
-
-        def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            for dec in node.decorator_list:
-                self.visit(dec)
-            self.visit(node.args)  # arg nodes skip annotations; defaults visited
-            for stmt in node.body:
-                self.visit(stmt)
-            # skip node.returns
+            return  # skip arg annotations
 
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._visit_function(node)
+            is_root = node is function_ast
+            for dec in node.decorator_list:
+                self.visit(dec)
+            for d in node.args.defaults + [k for k in node.args.kw_defaults if k is not None]:
+                self.visit(d)
+
+            scope = _arg_names(node.args)
+            if is_root:
+                scope.update(public_params)
+                scope.add(node.name)
+            scope.update(_collect_scope_stores(node.body))
+            scopes.append(scope)
+
+            for stmt in node.body:
+                self.visit(stmt)
+            scopes.pop()
 
         def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._visit_function(node)
+            is_root = node is function_ast
+            for dec in node.decorator_list:
+                self.visit(dec)
+            for d in node.args.defaults + [k for k in node.args.kw_defaults if k is not None]:
+                self.visit(d)
+
+            scope = _arg_names(node.args)
+            if is_root:
+                scope.update(public_params)
+                scope.add(node.name)
+            scope.update(_collect_scope_stores(node.body))
+            scopes.append(scope)
+
+            for stmt in node.body:
+                self.visit(stmt)
+            scopes.pop()
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            for dec in node.decorator_list:
+                self.visit(dec)
+            for base in node.bases:
+                self.visit(base)
+            for kw in node.keywords:
+                self.visit(kw.value)
+            scope = _collect_scope_stores(node.body)
+            scopes.append(scope)
+            for stmt in node.body:
+                self.visit(stmt)
+            scopes.pop()
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            for d in node.args.defaults + [k for k in node.args.kw_defaults if k is not None]:
+                self.visit(d)
+            scope = _arg_names(node.args)
+            scopes.append(scope)
+            self.visit(node.body)
+            scopes.pop()
+
+        def _visit_comp(self, generators: list[ast.comprehension], visit_elts: list) -> None:
+            comp_scope: set[str] = set()
+            scopes.append(comp_scope)
+            for gen in generators:
+                self.visit(gen.iter)
+                for n in ast.walk(gen.target):
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                        comp_scope.add(n.id)
+                for if_clause in gen.ifs:
+                    self.visit(if_clause)
+            for elt in visit_elts:
+                self.visit(elt)
+            scopes.pop()
+
+        def visit_ListComp(self, node: ast.ListComp) -> None:
+            self._visit_comp(node.generators, [node.elt])
+
+        def visit_SetComp(self, node: ast.SetComp) -> None:
+            self._visit_comp(node.generators, [node.elt])
+
+        def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+            self._visit_comp(node.generators, [node.elt])
+
+        def visit_DictComp(self, node: ast.DictComp) -> None:
+            self._visit_comp(node.generators, [node.key, node.value])
 
         def visit_Name(self, node: ast.Name) -> None:
-            if isinstance(node.ctx, ast.Load) and node.id not in bound:
-                names.add(node.id)
+            if isinstance(node.ctx, ast.Load):
+                if not any(node.id in s for s in scopes):
+                    names.add(node.id)
 
     _Visitor().visit(function_ast)
     return names

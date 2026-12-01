@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from ai_udf_transpile.backends.base import BackendDecline
@@ -15,6 +17,8 @@ from ai_udf_transpile.backends.fake import (
     plus_one,
     upper_useragent,
 )
+
+pytestmark = pytest.mark.skipif(sys.version_info[:2] != (3, 13), reason="requires Python 3.13 bytecode")
 
 
 def test_off_313_declines_fail_closed(monkeypatch):

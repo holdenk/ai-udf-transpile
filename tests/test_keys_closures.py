@@ -94,3 +94,19 @@ def test_input_types_in_key():
     k1 = udf_key(src, ["x"], ["bigint"], "bigint", "5.0.0", "")
     k2 = udf_key(src, ["x"], ["bigint"], "int", "5.0.0", "")
     assert k1 != k2
+
+
+def test_inner_lambda_parameter_does_not_shadow_outer_free_var():
+    from ai_udf_transpile.keys import free_names
+
+    code = "def my_udf(x):\n    mapper = lambda a: a * 2\n    return mapper(x) + a\n"
+    fn = ast.parse(code).body[0]
+    assert free_names(fn, ["x"]) == {"a"}
+
+
+def test_inner_function_parameter_does_not_shadow_outer_free_var():
+    from ai_udf_transpile.keys import free_names
+
+    code = "def my_udf(x):\n    def helper(y):\n        return x + y + z\n    return helper(x)\n"
+    fn = ast.parse(code).body[0]
+    assert free_names(fn, ["x"]) == {"z"}

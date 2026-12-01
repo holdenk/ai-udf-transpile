@@ -27,3 +27,6 @@ def test_served_kind_from_the_expression():
     assert served_kind(_udf(literal)) == "catalyst"
     nested = "Column<'CAST(upper(ai_udf_rs_0123456789abcdef(_udf_param_0)) AS STRING)'>"
     assert served_kind(_udf(nested)) == "catalyst"  # never how this plugin serves one
+    # Case insensitivity and unquoted Column format
+    assert served_kind(_udf("Column<'cast(ai_udf_0123456789abcdef(_udf_param_0) as string)'>")) == "java_udf"
+    assert served_kind(_udf("Column<CAST(ai_udf_rs_0123456789abcdef(x) AS BIGINT)>")) == "rust"

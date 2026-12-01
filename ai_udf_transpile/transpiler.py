@@ -75,7 +75,7 @@ def _pin_session(spark: Any) -> None:
 # such rewrite is served as exactly `CAST(<name>(args) AS <type>)`, so the call
 # is anchored to the head of the expression: the same name inside a SQL
 # rewrite's string literal (or anywhere but the outermost call) is not a match.
-_SERVED_CALL = re.compile(r"^(?:Column<')?CAST\(ai_udf_(rs_|gpu_)?[0-9a-f]{16}\(")
+_SERVED_CALL = re.compile(r"^(?:Column<['\"]?)?CAST\(ai_udf_(rs_|gpu_)?[0-9a-f]{16}\(", re.IGNORECASE)
 _SERVED_KINDS = {"rs_": "rust", "gpu_": "gpu_kernel", "": "java_udf"}
 
 

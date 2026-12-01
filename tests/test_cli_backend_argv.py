@@ -357,3 +357,11 @@ def test_parse_empty_output_is_an_error_not_a_decline(tmp_path):
 def test_parse_decline_stdout(tmp_path):
     with pytest.raises(BackendDecline):
         parse_sandbox(tmp_path, stdout="DECLINE\narray return is not expressible")
+
+
+def test_parse_java_stdout_strips_out_java_header(tmp_path):
+    stdout = "OUT.java\npackage com.ex;\nclass PlusOne {}\n"
+    result = parse_sandbox(tmp_path, stdout=stdout)
+    assert result.kind == KIND_JAVA_UDF
+    assert result.class_name == "com.ex.PlusOne"
+    assert result.java_source == "package com.ex;\nclass PlusOne {}"

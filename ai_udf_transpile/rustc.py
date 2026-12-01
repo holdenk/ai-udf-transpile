@@ -337,7 +337,7 @@ def _sdk_dir(candidate: str) -> Optional[Path]:
     return None
 
 
-_PATH_SDKS: dict[tuple, SdkSpec] = {}
+_PATH_SDKS: dict[str, SdkSpec] = {}
 
 
 def _workspace_manifest(crate: Path) -> Optional[Path]:
@@ -378,20 +378,20 @@ def _path_sdk(crate: Path) -> SdkSpec:
     workspace = _workspace_manifest(crate)
     if workspace is not None:
         files_.append(workspace)
-    stamp = (str(crate), *((str(item), item.stat().st_mtime_ns, item.stat().st_size) for item in files_))
-    cached = _PATH_SDKS.get(stamp)
-    if cached is not None:
-        return cached
     digest = hashlib.sha256()
     for item in files_:
         digest.update(str(item).encode())  # the crate's Cargo.toml and the workspace's differ by path
         digest.update(item.read_bytes())
+    ident = f"path:{crate}:{digest.hexdigest()[:16]}"
+    cached = _PATH_SDKS.get(ident)
+    if cached is not None:
+        return cached
     spec = SdkSpec(
         dependency=f"{{ path = {_toml_str(str(crate))} }}",
-        ident=f"path:{crate}:{digest.hexdigest()[:16]}",
+        ident=ident,
         path=crate,
     )
-    _PATH_SDKS[stamp] = spec
+    _PATH_SDKS[ident] = spec
     return spec
 
 
