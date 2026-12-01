@@ -52,14 +52,20 @@ _KIND_LABELS = {
 }
 
 
-def gave_up(func: Callable[..., Any]) -> bool:
-    """The backend already failed func; failed rows cool down instead of re-queueing."""
+def failure(func: Callable[..., Any]) -> str | None:
+    """Why the backend failed func, if it did; failed rows cool down instead of re-queueing."""
     catalog = cast(SqliteCatalog, get_catalog())
     with catalog._lock:
         row = catalog._conn.execute(
-            "SELECT status FROM cache WHERE source_text = ?", (canonical_source_from_func(func),)
+            "SELECT status, error FROM cache WHERE source_text = ?", (canonical_source_from_func(func),)
         ).fetchone()
-    return row is not None and row[0] == "failed"
+    if row is None or row[0] != "failed":
+        return None
+    return row[1] or "failed (no error recorded)"
+
+
+def gave_up(func: Callable[..., Any]) -> bool:
+    return failure(func) is not None
 
 
 def wait_for_hit(func: Callable[..., Any], rtype: DataType, timeout: float = 900) -> UserDefinedFunction:
@@ -97,6 +103,14 @@ def main() -> int:
     first = UserDefinedFunction(plus_one, LongType())
     print(f"plus_one: first call transpiled={bool(first.transpiled)} (miss -> Python path)")
     hit = wait_for_hit(plus_one, LongType())
+    if not hit.transpiled and (why := failure(plus_one)):
+        # Stop here: the Python path would only raise on the NULL row below,
+        # burying the reason (no credits, not logged in, ...) under a traceback.
+        print(f"plus_one: backend {ai_backend(spark)!r} produced no rewrite: {why}", file=sys.stderr)
+        print("set AI_UDF_TRANSPILE_BACKEND to a backend that works here", file=sys.stderr)
+        shutdown()
+        spark.stop()
+        return 1
     ok = ok and hit.transpiled
     rows = [r[0] for r in df.select(hit("x")).collect()]
     label = " (Catalyst SQL)" if hit.transpiled else " (TIMED OUT, still Python)"

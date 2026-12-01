@@ -1184,7 +1184,11 @@ def test_local_sdk_identity_includes_its_build_script(tmp_path, monkeypatch):
     # A data file the build script reads, inside the crate, counts too.
     (crate / "schema.txt").write_text("v1\n", encoding="utf-8")
     before = rustc.resolve_sdk().ident
+    stamp = (crate / "schema.txt").stat().st_mtime_ns
     (crate / "schema.txt").write_text("v2\n", encoding="utf-8")
+    # Same size, and two writes can land in one filesystem timestamp tick:
+    # the (mtime, size) stamp would not see the edit. Move the mtime on.
+    os.utime(crate / "schema.txt", ns=(stamp + 10**9, stamp + 10**9))
     assert rustc.resolve_sdk().ident != before
     # Build output under target/ is not part of the SDK's identity.
     (crate / "target" / "debug").mkdir(parents=True)
