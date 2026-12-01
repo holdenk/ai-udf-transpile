@@ -1187,8 +1187,10 @@ def test_local_sdk_identity_includes_its_build_script(tmp_path, monkeypatch):
     stamp = (crate / "schema.txt").stat().st_mtime_ns
     (crate / "schema.txt").write_text("v2\n", encoding="utf-8")
     # Same size, and two writes can land in one filesystem timestamp tick:
-    # the (mtime, size) stamp would not see the edit. Move the mtime on.
-    os.utime(crate / "schema.txt", ns=(stamp + 10**9, stamp + 10**9))
+    # the (mtime, size) stamp would not see the edit. Move the mtime on, by
+    # more than the coarsest filesystem resolution (FAT: two seconds).
+    os.utime(crate / "schema.txt", ns=(stamp + 10 * 10**9, stamp + 10 * 10**9))
+    assert (crate / "schema.txt").stat().st_mtime_ns != stamp
     assert rustc.resolve_sdk().ident != before
     # Build output under target/ is not part of the SDK's identity.
     (crate / "target" / "debug").mkdir(parents=True)
