@@ -98,10 +98,12 @@ def test_microsecond_truncation_trap_rejected(spark):
     # python floors (drops micros first), unix_timestamp truncates toward
     # zero. Found by Hypothesis on datetime(1949, 3, 5, 17, 42, 4, 56290).
     null_safe_only = "coalesce(cast(unix_timestamp(_udf_param_0) as string), 'nan')"
-    ok, err = _check(null_safe_only, spark, samples=[[datetime.datetime(1949, 3, 5, 17, 42, 4, 56290)]])
+    when = datetime.datetime(1949, 3, 5, 17, 42, 4, 56290)
+    ok, err = _check(null_safe_only, spark, samples=[[when]])
     assert not ok
     assert "mismatch" in (err or "")
-    assert "-657181076" in (err or "")
+    # The epoch depends on the local zone (-657181076 under UTC, as in CI).
+    assert f"python='{timestamp_to_epoch(when)}'" in (err or "")
 
 
 def test_register_impl_rejects_naive(spark, sqlite_path):
