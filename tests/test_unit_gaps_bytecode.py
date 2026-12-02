@@ -407,6 +407,7 @@ def test_pin_session_none_is_noop():
 
 @pytest.mark.spark
 def test_pin_session_swallows_exception(monkeypatch):
+    pytest.importorskip("pyspark")
     # _pin_session sets SparkSession._activeSession/_instantiatedSession
     # directly (not via a fixture) before the call that raises, so a bare
     # call here would leak a fake session into every later spark-marked
@@ -438,12 +439,14 @@ def test_spark_version_raises_falls_back():
 
 @pytest.mark.spark
 def test_reconstruct_column_unknown_target_kind_returns_none():
+    pytest.importorskip("pyspark")
     row = SimpleNamespace(target_kind="unknown", catalyst_sql=None, param_names=[])
     assert transpiler_mod._reconstruct_column(row, "bigint", None) is None
 
 
 @pytest.mark.spark
 def test_reconstruct_column_java_udf_without_class_returns_none():
+    pytest.importorskip("pyspark")
     row = SimpleNamespace(
         target_kind="java_udf",
         catalyst_sql=None,
@@ -497,6 +500,7 @@ def test_maybe_wrap_sampling_no_instance_returns_early(monkeypatch):
 
 @pytest.mark.spark
 def test_transpile_from_ast_type_mismatch_returns_none(monkeypatch):
+    pytest.importorskip("pyspark")
     monkeypatch.setattr(transpiler_mod, "_SESSION_REF", None)
     monkeypatch.setattr(transpiler_mod, "return_spark_type", lambda rt: None)
     cls = transpiler_mod.get_transpiler_class()
@@ -507,6 +511,7 @@ def test_transpile_from_ast_type_mismatch_returns_none(monkeypatch):
 
 @pytest.mark.spark
 def test_transpile_from_ast_unresolvable_capture_returns_none(monkeypatch):
+    pytest.importorskip("pyspark")
     monkeypatch.setattr(transpiler_mod, "_SESSION_REF", None)
     cls = transpiler_mod.get_transpiler_class()
     tree = ast.parse("def f(x: int) -> int:\n    return SOME_UNDEFINED_GLOBAL + x\n")
@@ -516,6 +521,7 @@ def test_transpile_from_ast_unresolvable_capture_returns_none(monkeypatch):
 
 @pytest.mark.spark
 def test_transpile_from_ast_no_catalog_returns_none(monkeypatch):
+    pytest.importorskip("pyspark")
     monkeypatch.setattr(transpiler_mod, "_SESSION_REF", None)
     monkeypatch.setattr(transpiler_mod, "_CATALOG", None)
     cls = transpiler_mod.get_transpiler_class()
@@ -526,6 +532,7 @@ def test_transpile_from_ast_no_catalog_returns_none(monkeypatch):
 
 @pytest.mark.spark
 def test_transpile_from_ast_swallows_unexpected_exception(monkeypatch):
+    pytest.importorskip("pyspark")
     monkeypatch.setattr(transpiler_mod, "_SESSION_REF", None)
     monkeypatch.setattr(transpiler_mod, "_CATALOG", None)
     cls = transpiler_mod.get_transpiler_class()
@@ -542,6 +549,7 @@ class _FakeHitCatalog:
 
 @pytest.mark.spark
 def test_transpile_from_ast_reconstruction_failure_returns_none(monkeypatch):
+    pytest.importorskip("pyspark")
     monkeypatch.setattr(transpiler_mod, "_SESSION_REF", None)
     row = CacheRow(
         udf_key="k",

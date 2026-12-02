@@ -110,3 +110,35 @@ def test_inner_function_parameter_does_not_shadow_outer_free_var():
     code = "def my_udf(x):\n    def helper(y):\n        return x + y + z\n    return helper(x)\n"
     fn = ast.parse(code).body[0]
     assert free_names(fn, ["x"]) == {"z"}
+
+
+def test_walrus_in_helper_default_binds_in_enclosing_function():
+    from ai_udf_transpile.keys import free_names
+
+    code = "def f(x):\n    def helper(a=(y := x)): return a\n    return y\n"
+    fn = ast.parse(code).body[0]
+    assert free_names(fn, ["x"]) == set()
+
+
+def test_walrus_in_comprehension_binds_in_enclosing_function():
+    from ai_udf_transpile.keys import free_names
+
+    code = "def f(x):\n    [y := i for i in [x]]\n    return y\n"
+    fn = ast.parse(code).body[0]
+    assert free_names(fn, ["x"]) == set()
+
+
+def test_walrus_in_lambda_is_local_to_lambda():
+    from ai_udf_transpile.keys import free_names
+
+    code = "def f(x): return (lambda: ((y := x), y)[1])()\n"
+    fn = ast.parse(code).body[0]
+    assert free_names(fn, ["x"]) == set()
+
+
+def test_comprehension_targets_visible_to_later_generators_and_lambdas():
+    from ai_udf_transpile.keys import free_names
+
+    code = "def f(x): return [g() for i in [x] for g in [lambda: j] for j in [i]]\n"
+    fn = ast.parse(code).body[0]
+    assert free_names(fn, ["x"]) == set()

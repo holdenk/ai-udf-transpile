@@ -137,10 +137,27 @@ def _collect_scope_stores(stmts: list[ast.stmt]) -> set[str]:
     stack: list[ast.AST] = list(stmts)
     while stack:
         curr = stack.pop()
-        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef)):
             bound.add(curr.name)
+            kw_defs = [k for k in curr.args.kw_defaults if k is not None]
+            for d in curr.decorator_list + curr.args.defaults + kw_defs:
+                stack.append(d)
             continue
-        if isinstance(curr, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        if isinstance(curr, ast.ClassDef):
+            bound.add(curr.name)
+            for d in curr.decorator_list + curr.bases + [k.value for k in curr.keywords]:
+                stack.append(d)
+            continue
+        if isinstance(curr, ast.Lambda):
+            kw_defs = [k for k in curr.args.kw_defaults if k is not None]
+            for d in curr.args.defaults + kw_defs:
+                stack.append(d)
+            continue
+        if isinstance(curr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # PEP 572: walrus targets in comprehensions bind in the containing function scope
+            for n in ast.walk(curr):
+                if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
+                    bound.add(n.target.id)
             continue
         if isinstance(curr, ast.Name) and isinstance(curr.ctx, ast.Store):
             bound.add(curr.id)
@@ -241,18 +258,32 @@ def free_names(function_ast: ast.FunctionDef, public_params: list[str]) -> set[s
             for d in node.args.defaults + [k for k in node.args.kw_defaults if k is not None]:
                 self.visit(d)
             scope = _arg_names(node.args)
+            for n in ast.walk(node.body):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
+                    scope.add(n.target.id)
             scopes.append(scope)
             self.visit(node.body)
             scopes.pop()
 
         def _visit_comp(self, generators: list[ast.comprehension], visit_elts: list) -> None:
+            if not generators:
+                for elt in visit_elts:
+                    self.visit(elt)
+                return
+            # First iterable is evaluated in the enclosing scope
+            self.visit(generators[0].iter)
+            # Register all generator targets in comprehension scope before visiting remaining expressions
             comp_scope: set[str] = set()
-            scopes.append(comp_scope)
             for gen in generators:
-                self.visit(gen.iter)
                 for n in ast.walk(gen.target):
                     if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                         comp_scope.add(n.id)
+            scopes.append(comp_scope)
+            for gen in generators[1:]:
+                self.visit(gen.iter)
+            for gen in generators:
                 for if_clause in gen.ifs:
                     self.visit(if_clause)
             for elt in visit_elts:

@@ -365,3 +365,11 @@ def test_parse_java_stdout_strips_out_java_header(tmp_path):
     assert result.kind == KIND_JAVA_UDF
     assert result.class_name == "com.ex.PlusOne"
     assert result.java_source == "package com.ex;\nclass PlusOne {}"
+
+
+def test_parse_java_stdout_comment_ending_in_java_not_stripped(tmp_path):
+    stdout = "/* Foo.java\n * description\n */\nclass PlusOne {}\n"
+    result = parse_sandbox(tmp_path, stdout=stdout)
+    assert result.kind == KIND_JAVA_UDF
+    assert result.class_name == "PlusOne"
+    assert result.java_source.startswith("/* Foo.java")

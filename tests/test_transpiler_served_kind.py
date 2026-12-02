@@ -30,3 +30,5 @@ def test_served_kind_from_the_expression():
     # Case insensitivity and unquoted Column format
     assert served_kind(_udf("Column<'cast(ai_udf_0123456789abcdef(_udf_param_0) as string)'>")) == "java_udf"
     assert served_kind(_udf("Column<CAST(ai_udf_rs_0123456789abcdef(x) AS BIGINT)>")) == "rust"
+    assert served_kind(_udf("Column<'CAST(AI_UDF_RS_0123456789abcdef(x) AS BIGINT)'>")) == "rust"
+    assert served_kind(_udf("Column<'CAST(AI_UDF_GPU_0123456789abcdef(x) AS INT)'>")) == "gpu_kernel"

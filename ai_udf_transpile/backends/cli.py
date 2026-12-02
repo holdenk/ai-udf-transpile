@@ -79,11 +79,13 @@ def parse_sandbox(sandbox: Path, stdout: str = "", targets: Optional[list[str]] 
     if text.upper().startswith("DECLINE"):
         raise BackendDecline(text)
     first, _, rest = text.partition("\n")
-    if rust_ok and (first.strip().lower().endswith(".rs") or _RUST_DECL_RE.search(text)):
-        source = rest.strip() if first.strip().lower().endswith(".rs") else text
+    header_is_rust = _RUST_FILE_HEADER_RE.match(first.strip()) is not None
+    if rust_ok and (header_is_rust or _RUST_DECL_RE.search(text)):
+        source = rest.strip() if header_is_rust else text
         return TranspileResult(kind=KIND_RUST, rust_source=source)
-    if first.strip().lower().endswith(".java") or _JAVA_DECL_RE.search(text):
-        source = rest.strip() if first.strip().lower().endswith(".java") else text
+    header_is_java = _JAVA_FILE_HEADER_RE.match(first.strip()) is not None
+    if header_is_java or _JAVA_DECL_RE.search(text):
+        source = rest.strip() if header_is_java else text
         return TranspileResult(
             kind=KIND_JAVA_UDF,
             java_source=source,
@@ -104,6 +106,9 @@ def _kernel_source(sandbox: Path) -> Optional[str]:
     return text
 
 
+# Bare filenames models print on line 1 before emitting the source.
+_JAVA_FILE_HEADER_RE = re.compile(r"^[\w.\-/]+\.java$", re.IGNORECASE)
+_RUST_FILE_HEADER_RE = re.compile(r"^[\w.\-/]+\.rs$", re.IGNORECASE)
 # A real class declaration is followed by a body/extends/implements; bare
 # `class ` in prose ("this class of input") is not Java.
 _JAVA_DECL_RE = re.compile(r"\bclass\s+\w+\s*(?:\{|extends\b|implements\b)")

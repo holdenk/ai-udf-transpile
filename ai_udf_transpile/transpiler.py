@@ -94,7 +94,8 @@ def served_kind(udf: Any) -> Optional[str]:
     for part in transpiled:
         found = _SERVED_CALL.match(str(part).strip())
         if found:
-            return _SERVED_KINDS[found.group(1) or ""]
+            prefix = (found.group(1) or "").lower()
+            return _SERVED_KINDS.get(prefix, "catalyst")
     return "catalyst"
 
 
