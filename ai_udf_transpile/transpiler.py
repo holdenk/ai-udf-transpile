@@ -234,7 +234,7 @@ def _inputs_allowed(in_cats: list[str], spark: Any) -> bool:
     return all(cat in allowed for cat in in_cats)
 
 
-def _maybe_wrap_sampling(spark: Any, key: str, in_cats: list[str]) -> None:
+def _maybe_wrap_sampling(spark: Any, key: str, in_cats: list[str], params: list[str]) -> None:
     """Wrap the UDF-under-construction's func so real rows land in the samples table."""
     if spark is None or not ({"string", "map", "timestamp", "array"} & set(in_cats)):
         return
@@ -251,7 +251,9 @@ def _maybe_wrap_sampling(spark: Any, key: str, in_cats: list[str]) -> None:
             return
         sqlite_path = conf.get_value(conf.SQLITE_PATH, spark, "")
         max_samples = conf.get_int(conf.MAX_SAMPLES, spark, int(conf.DEFAULTS[conf.MAX_SAMPLES]))
-        instance.func = wrap_for_sampling(func, key, sqlite_path, max_samples)
+        instance.func = wrap_for_sampling(
+            func, key, list(params), sqlite_path, max_samples, spark.sparkContext
+        )
     except Exception:
         logger.debug("could not wrap UDF for sampling", exc_info=True)
 
@@ -327,7 +329,7 @@ def get_transpiler_class() -> type[Any]:
                         closure_fingerprint=fingerprint,
                         captures=captures,
                     )
-                    _maybe_wrap_sampling(spark, key, in_cats)
+                    _maybe_wrap_sampling(spark, key, in_cats, params)
                 return None
             except Exception:
                 logger.debug("AITranspiler declined due to exception", exc_info=True)

@@ -13,6 +13,8 @@ matches json.dumps. The verifier must catch that.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 pytest.importorskip("pyspark")
@@ -21,7 +23,7 @@ from pyspark.sql.types import StringType
 from pyspark.sql.udf import UserDefinedFunction
 
 from ai_udf_transpile import conf, enable, register_impl
-from ai_udf_transpile.sampling import decode_args
+from ai_udf_transpile.sampling import decode_args, flush_samples
 from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
 from ai_udf_transpile.transpiler import get_catalog
 from ai_udf_transpile.verify import hypothesis_check
@@ -165,7 +167,13 @@ def test_map_samples_captured_end_to_end(spark, sqlite_path):
     rows = [r[0] for r in df.select(udf("inp")).collect()]
     assert rows[0] == '{"a": 1, "b": "plain"}'
     assert rows[2] is None
-    raw = get_catalog()._conn.execute("SELECT args_json FROM samples").fetchall()
+    # Accumulator updates reach the driver just after collect() returns.
+    raw: list = []
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not raw:
+        flush_samples()
+        raw = get_catalog()._conn.execute("SELECT args_json FROM samples").fetchall()
+        time.sleep(0.1)
     decoded = [decode_args(r[0]) for r in raw]
     decoded = [d for d in decoded if d]
     assert any(isinstance(d[0], dict) and d[0].get("a") == "1" for d in decoded), (

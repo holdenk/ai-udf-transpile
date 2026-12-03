@@ -376,17 +376,13 @@ def test_decode_args_non_list_returns_none():
 
 
 def test_record_samples_without_sqlite_path_is_noop():
-    assert sampling.record_samples("", "k", [["a"]]) is None
+    assert sampling.record_samples("", "k", [["a"]]) is False
 
 
 def test_record_samples_bad_path_never_raises(tmp_path):
     bad = tmp_path / "missing_dir" / "db.sqlite"
     sampling.record_samples(str(bad), "k", [["a"]])
     assert not bad.exists()
-
-
-def test_maybe_record_never_raises_on_noniterable_args():
-    assert sampling.maybe_record("db", "k", 123, 5) is None
 
 
 def test_udf_instance_from_spark_stack_no_frame_returns_none():
@@ -475,7 +471,7 @@ def test_maybe_wrap_sampling_disabled_returns_early(monkeypatch):
     called = []
     monkeypatch.setattr(sampling, "udf_instance_from_spark_stack", lambda: called.append(True))
     spark = _FakeSpark({transpiler_mod.conf.SAMPLING: "false"})
-    transpiler_mod._maybe_wrap_sampling(spark, "k", ["string"])
+    transpiler_mod._maybe_wrap_sampling(spark, "k", ["string"], ["x"])
     assert called == []
 
 
@@ -483,7 +479,7 @@ def test_maybe_wrap_sampling_non_sqlite_catalog_returns_early(monkeypatch):
     called = []
     monkeypatch.setattr(sampling, "udf_instance_from_spark_stack", lambda: called.append(True))
     spark = _FakeSpark({transpiler_mod.conf.SAMPLING: "true", transpiler_mod.conf.CATALOG: "other"})
-    transpiler_mod._maybe_wrap_sampling(spark, "k", ["string"])
+    transpiler_mod._maybe_wrap_sampling(spark, "k", ["string"], ["x"])
     assert called == []
 
 
@@ -495,7 +491,7 @@ def test_maybe_wrap_sampling_no_instance_returns_early(monkeypatch):
 
     monkeypatch.setattr(sampling, "wrap_for_sampling", boom)
     spark = _FakeSpark({transpiler_mod.conf.SAMPLING: "true", transpiler_mod.conf.CATALOG: "sqlite"})
-    transpiler_mod._maybe_wrap_sampling(spark, "k", ["string"])  # must not raise
+    transpiler_mod._maybe_wrap_sampling(spark, "k", ["string"], ["x"])  # must not raise
 
 
 @pytest.mark.spark

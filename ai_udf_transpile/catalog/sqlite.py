@@ -598,8 +598,9 @@ class SqliteCatalog:
         record_samples(self.path, udf_key, samples)
 
     def samples_for(self, udf_key: str, limit: int = 32) -> list[list]:
-        from ai_udf_transpile.sampling import decode_args
+        from ai_udf_transpile.sampling import decode_args, flush_samples
 
+        flush_samples()
         with self._lock:
             cur = self._conn.execute(
                 "SELECT args_json FROM samples WHERE udf_key = ? "

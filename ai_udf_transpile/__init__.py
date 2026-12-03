@@ -156,10 +156,12 @@ def enable(
 
 def shutdown() -> None:
     """Stop the inline worker and drop session/catalog globals (for tests)."""
+    from ai_udf_transpile.sampling import flush_samples
     from ai_udf_transpile.transpiler import get_catalog, set_catalog, set_session
     from ai_udf_transpile.worker import stop_inline
 
     stop_inline()
+    flush_samples()
     catalog = get_catalog()
     close = getattr(catalog, "close", None)
     if callable(close):
