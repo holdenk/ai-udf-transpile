@@ -7,6 +7,17 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Real-row sampling works on clusters (2026-12-03)
+
+Executors used to write sample rows straight into the driver's SQLite file,
+so on YARN, Kubernetes and standalone every write failed silently and string
+UDFs verified against NULL-only inputs. Sampled rows now travel to the driver
+in a Spark accumulator (deduped, capped at 64) and a flusher thread writes
+them to SQLite; `samples_for` flushes first. The wrapper also accepts keyword
+arguments (it raised `TypeError`) and stops sampling after a per-process
+quota. Not done: Spark Connect (no Python accumulators), and early-stopping
+jobs (`show()`, `limit()`) sample nothing because updates ride task completion.
+
 ### CI stays on its Spark master pin; Rust target vs `branch-4.x` (2026-11-17)
 
 The ported move of CI's Spark pin to the `branch-4.x` tip is reverted.

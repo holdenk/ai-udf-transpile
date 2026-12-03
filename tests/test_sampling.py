@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 pytest.importorskip("pyspark")
@@ -66,7 +68,11 @@ def test_right_key_passes_with_samples(spark):
     assert ok, err
 
 
-def test_sampler_records_and_caps(tmp_path):
+def _sampled(spark, cat, key, func, max_samples, names=("x",)):
+    return wrap_for_sampling(func, key, list(names), cat.path, max_samples, spark.sparkContext)
+
+
+def test_sampler_records_and_caps(spark, tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
     seen = []
 
@@ -74,12 +80,75 @@ def test_sampler_records_and_caps(tmp_path):
         seen.append(x)
         return x
 
-    wrapped = wrap_for_sampling(func, "key1", cat.path, 3)
-    for value in ["a", None, "b", "c", "d", "e"]:
+    wrapped = _sampled(spark, cat, "key1", func, 3)
+    for value in ["a", None, "b", "c", "d", "e", "a"]:
         wrapped(value)
-    assert seen == ["a", None, "b", "c", "d", "e"]  # passthrough, all calls run
-    samples = cat.samples_for("key1")
-    assert samples == [["c"], ["b"], ["a"]]  # newest first; None-only call skipped; capped
+    assert seen == ["a", None, "b", "c", "d", "e", "a"]  # passthrough, all calls run
+    samples = cat.samples_for("key1")  # flushes the accumulator first
+    assert sorted(samples) == [["a"], ["b"], ["c"]]  # None-only skipped, deduped, capped
+
+
+def test_sampler_maps_kwargs_to_positional(spark, tmp_path):
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    wrapped = _sampled(spark, cat, "key_kw", lambda a, b=None: (a, b), 8, names=("a", "b"))
+    assert wrapped("x", b="y") == ("x", "y")
+    assert wrapped(a="p", b="q") == ("p", "q")
+    assert sorted(cat.samples_for("key_kw")) == [["p", "q"], ["x", "y"]]
+
+
+def test_sampler_rows_cross_executor_processes(spark, tmp_path):
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    wrapped = _sampled(spark, cat, "key_job", lambda x: x, 8)
+    out = spark.sparkContext.parallelize(["u", "v", "w", None], 2).map(wrapped).collect()
+    assert out == ["u", "v", "w", None]
+    assert sorted(cat.samples_for("key_job")) == [["u"], ["v"], ["w"]]
+
+
+def test_sampler_quota_is_per_wrapper_not_per_key(spark, tmp_path):
+    cats = [SqliteCatalog(tmp_path / f"c{i}.sqlite") for i in range(2)]
+    for cat in cats:
+        _sampled(spark, cat, "key_twice", lambda x: x, 8)("same")
+    assert [cat.samples_for("key_twice") for cat in cats] == [[["same"]], [["same"]]]
+
+
+def test_failed_write_is_retried(spark, tmp_path, monkeypatch):
+    from ai_udf_transpile import sampling
+
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    _sampled(spark, cat, "key_retry", lambda x: x, 8)("r")
+    real = sampling.record_samples
+    monkeypatch.setattr(sampling, "record_samples", lambda *a: False)
+    sampling.flush_samples()
+    monkeypatch.setattr(sampling, "record_samples", real)
+    assert cat.samples_for("key_retry") == [["r"]]
+
+
+def test_sampler_pickles_without_this_package(spark, tmp_path):
+    """The wrapper must unpickle and run on a worker that lacks ai_udf_transpile."""
+    import subprocess
+    import sys
+
+    from pyspark import cloudpickle
+
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+
+    def func(x):
+        return x
+
+    payload = cloudpickle.dumps(_sampled(spark, cat, "key_pk", func, 2))
+    script = (
+        "import sys, pickle\n"
+        "sys.modules['ai_udf_transpile'] = None\n"
+        "sys.modules['ai_udf_transpile.sampling'] = None\n"
+        f"w = pickle.loads({payload!r})\n"
+        "assert w('s') == 's' and w('t') == 't' and w('u') == 'u'\n"
+        "import pyspark.accumulators as a\n"
+        "assert len(a._accumulatorRegistry) == 1\n"
+        "(acc,) = a._accumulatorRegistry.values()\n"
+        "assert acc._value == [['s'], ['t']], acc._value\n"
+    )
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
 
 
 def test_samples_captured_end_to_end(spark, sqlite_path):
@@ -96,6 +165,11 @@ def test_samples_captured_end_to_end(spark, sqlite_path):
     rows = [r[0] for r in df.select(udf("name")).collect()]
     assert rows == ["hi bo", "hi holden", "hi ?"]
     catalog = get_catalog()
-    raw = catalog._conn.execute("SELECT args_json FROM samples").fetchall()
-    values = {r[0] for r in raw}
-    assert any("bo" in v for v in values), f"no real samples captured: {values}"
+    # Accumulator updates reach the driver just after collect() returns.
+    deadline = time.monotonic() + 10
+    (key,) = catalog._conn.execute("SELECT udf_key FROM cache").fetchone()
+    values: list = []
+    while time.monotonic() < deadline and not values:
+        values = catalog.samples_for(key)
+        time.sleep(0.1)
+    assert ["bo"] in values and ["holden"] in values, f"no real samples captured: {values}"

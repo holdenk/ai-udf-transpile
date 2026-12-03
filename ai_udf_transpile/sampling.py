@@ -4,13 +4,14 @@
 Opt-in via ``spark.sql.experimental.aiUdfTranspile.sampling=true`` (off by
 default: it copies real argument values into the catalog file). When on, on
 a cache miss the transpiler wraps the UDF's ``func`` (before PySpark
-pickles it) with a sampler that records a few argument tuples per executor
-process into the catalog's ``samples`` table. Purely random strings can make
-a wrong rewrite look fine -- a JSON-parser UDF raises on random text and so
-does the SQL side, a vacuous match -- so the worker feeds these real rows to
-Hypothesis as explicit examples. Sampling is a no-op when the catalog is not
-reachable from the executor (e.g. cluster mode with a driver-local sqlite
-path). Built-in string examples run only when partyOnStrings is set.
+pickles it) with a sampler that sends a few distinct argument tuples per
+executor process to the driver through a Spark accumulator; the driver
+writes them to the catalog's ``samples`` table. Purely random strings can
+make a wrong rewrite look fine -- a JSON-parser UDF raises on random text
+and so does the SQL side, a vacuous match -- so the worker feeds these real
+rows to Hypothesis as explicit examples. Executors never touch the catalog,
+so this works on any cluster. Built-in string examples run only when
+partyOnStrings is set.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -151,9 +153,6 @@ BUILTIN_TIMESTAMP_EXAMPLES: tuple = _builtin_timestamps()
 
 _MAX_STORED_SAMPLES = 64
 
-_process_lock = threading.Lock()
-_process_seen: dict[str, int] = {}
-
 
 def _encode(value: Any) -> Any:
     import datetime as _dt
@@ -227,10 +226,10 @@ def decode_args(text: str) -> Optional[list]:
         return None
 
 
-def record_samples(sqlite_path: str, udf_key: str, samples: list[list]) -> None:
-    """Insert arg tuples into the samples table. Never raises."""
+def record_samples(sqlite_path: str, udf_key: str, samples: list[list]) -> bool:
+    """Insert arg tuples into the samples table. Never raises; False if nothing was stored."""
     if not sqlite_path or not samples:
-        return
+        return False
     try:
         conn = sqlite3.connect(sqlite_path, timeout=10)
         try:
@@ -247,46 +246,134 @@ def record_samples(sqlite_path: str, udf_key: str, samples: list[list]) -> None:
                 (udf_key, udf_key, _MAX_STORED_SAMPLES),
             )
             conn.commit()
+            return True
         finally:
             conn.close()
     except Exception:
         logger.debug("record_samples failed", exc_info=True)
+        return False
 
 
-def maybe_record(sqlite_path: str, udf_key: str, args: list, max_samples: int) -> None:
-    """Record one arg tuple, throttled to ``max_samples`` per process per key.
+def _make_param(cap: int) -> Any:
+    """Accumulator param that dedupes rows and keeps the first ``cap``.
 
-    Module-level so the sampling wrapper can reference it by reference under
-    cloudpickle; keeps the lock/dict out of the pickled closure.
+    Defined inside a function so cloudpickle ships it by value: executors
+    need pyspark, not this package. Runs on workers (per-task delta) and on
+    the driver (merge of deltas).
     """
-    try:
-        if not any(v is not None for v in args):
-            return
-        with _process_lock:
-            seen = _process_seen.get(udf_key, 0)
-            if seen >= max_samples:
-                return
-            _process_seen[udf_key] = seen + 1
-        record_samples(sqlite_path, udf_key, [args])
-    except Exception:
-        pass
+    from pyspark.accumulators import AccumulatorParam
+
+    class _SamplesParam(AccumulatorParam):
+        def zero(self, value: Any) -> list:
+            return []
+
+        def addInPlace(self, acc: list, update: list) -> list:
+            out = list(acc)
+            seen = {repr(row) for row in out}
+            for row in update:
+                if len(out) >= cap:
+                    break
+                key = repr(row)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(row)
+            return out
+
+    return _SamplesParam()
 
 
 def wrap_for_sampling(
     func: Callable[..., Any],
     udf_key: str,
+    param_names: list[str],
     sqlite_path: str,
     max_samples: int,
+    sc: Any,
 ) -> Callable[..., Any]:
-    """Wrap ``func`` so the first ``max_samples`` non-all-None calls per process
-    are recorded. The wrapper is cloudpickle-safe (references only module-level
-    functions and plain data) and never changes the return value or raises."""
+    """Wrap ``func`` to send distinct non-all-None arg tuples to the driver.
 
-    def _sampling_wrapper(*args: Any) -> Any:
-        maybe_record(sqlite_path, udf_key, list(args), max_samples)
-        return func(*args)
+    Per Python worker process: stop after ``max_samples`` distinct rows or
+    ``max_samples * 50`` calls. Never changes the return value or raises.
+    Only closure variables, stdlib and pyspark are referenced, so the wrapper
+    pickles by value and runs on workers without this package.
+    """
+    acc = sc.accumulator([], _make_param(_MAX_STORED_SAMPLES))
+    _register_sink(acc, udf_key, sqlite_path)
+    max_attempts = max_samples * 50
+    box: list[dict] = []
+
+    def _shared() -> dict:
+        # Python workers are reused across tasks; module state outlives each
+        # task's fresh unpickle of this closure, so park the quota there.
+        import pyspark.accumulators as home
+
+        state = home.__dict__.setdefault("_aut_sampling", {})
+        shared: dict = state.setdefault(f"{udf_key}:{acc.aid}", {"seen": set(), "calls": 0, "done": False})
+        box.append(shared)
+        return shared
+
+    def _take(shared: dict, args: tuple, kwargs: dict) -> None:
+        shared["calls"] += 1
+        if shared["calls"] > max_attempts:
+            shared["done"] = True
+            return
+        row = list(args) + [kwargs.get(name) for name in param_names[len(args) :]]
+        if all(v is None for v in row):
+            return
+        key = repr(row)
+        if key in shared["seen"]:
+            return
+        shared["seen"].add(key)
+        acc.add([row])
+        if len(shared["seen"]) >= max_samples:
+            shared["done"] = True
+
+    def _sampling_wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            shared = box[0] if box else _shared()
+            if not shared["done"]:
+                _take(shared, args, kwargs)
+        except Exception:
+            pass
+        return func(*args, **kwargs)
 
     return _sampling_wrapper
+
+
+# Driver side: [accumulator, udf_key, sqlite_path, rows_written].
+_sinks: list[list] = []
+_sinks_lock = threading.Lock()
+_flusher: Optional[threading.Thread] = None
+
+
+def flush_samples() -> None:
+    """Write accumulated rows to SQLite. Called by the flusher and before reads. Never raises."""
+    try:
+        with _sinks_lock:
+            for sink in list(_sinks):
+                acc, udf_key, path, written = sink
+                rows = acc.value
+                if len(rows) > written and record_samples(path, udf_key, rows[written:]):
+                    sink[3] = written = len(rows)
+                if written >= _MAX_STORED_SAMPLES:
+                    _sinks.remove(sink)
+    except Exception:
+        logger.debug("flush_samples failed", exc_info=True)
+
+
+def _flush_forever() -> None:
+    while True:
+        time.sleep(0.5)
+        flush_samples()
+
+
+def _register_sink(acc: Any, udf_key: str, sqlite_path: str) -> None:
+    global _flusher
+    with _sinks_lock:
+        _sinks.append([acc, udf_key, sqlite_path, 0])
+        if _flusher is None:
+            _flusher = threading.Thread(target=_flush_forever, name="aut-sample-flusher", daemon=True)
+            _flusher.start()
 
 
 def udf_instance_from_spark_stack() -> Any:
