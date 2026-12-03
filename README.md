@@ -781,12 +781,11 @@ spark.conf.set("spark.sql.experimental.aiUdfTranspile.maxSamples", "8")  # per U
 
 With it on, a cache miss on a UDF with a string, map, timestamp or array
 input wraps the UDF's function before PySpark pickles it. The first
-`maxSamples` distinct calls per executor process with at least one non-NULL
-argument go to the driver through a Spark accumulator, which writes them
-to the SQLite catalog's `samples` table (newest 64 per UDF kept). The UDF's
-results are unchanged and a failed write is ignored. The worker then runs
-every stored row as an explicit Hypothesis example, and the approval CLI
-shows a few of them to the reviewer.
+`maxSamples` calls per executor process with at least one non-NULL
+argument are written to the SQLite catalog's `samples` table (newest 64
+per UDF kept). The UDF's results are unchanged and a failed write is
+ignored. The worker then runs every stored row as an explicit Hypothesis
+example, and the approval CLI shows a few of them to the reviewer.
 
 Why it is opt-in:
 
@@ -795,16 +794,29 @@ Why it is opt-in:
   file, and shown by `python -m ai_udf_transpile.approve`. Do not turn it
   on for columns holding secrets or personal data unless the catalog file
   is protected like the data.
-- **SQLite catalog only.** Executors never touch the catalog, so a
-  driver-local path works on YARN, Kubernetes and standalone. Classic
-  PySpark only: Spark Connect has no Python accumulators. `catalog=delta`
-  never samples.
-- It adds a function wrapper to every call (about 130 ns/row once the
-  per-process quota of `maxSamples` distinct rows, or `maxSamples * 50`
-  calls, is spent). The wrapper needs only pyspark on the executors.
-- **Rows ride task completion.** A job that stops early (`show()`,
-  `limit()`, `take()`, `first()`) kills the Python worker before it reports,
-  so that run samples nothing; the next full run does.
+- **SQLite catalog only.** `catalog=delta` never samples.
+- **By default it only works where executors can write the catalog path**
+  (local mode, or a shared filesystem); on a cluster with a driver-local
+  path it silently records nothing. It adds a function wrapper and a few
+  SQLite writes on the first calls in each executor process.
+
+### Cluster-safe transport (opt-in)
+
+```python
+spark.conf.set("spark.sql.experimental.aiUdfTranspile.sampling.accumulator", "true")
+```
+
+Rows go to the driver in a Spark accumulator and the driver writes the
+SQLite file, so a driver-local path works on YARN, Kubernetes and
+standalone. Classic PySpark only (Spark Connect has no Python
+accumulators). The wrapper needs only pyspark on the executors, accepts
+keyword arguments, and stops after a per-process quota of `maxSamples`
+distinct rows or `maxSamples * 50` calls (about 130 ns/row afterwards).
+
+It is opt-in because rows ride task completion: a job that stops early
+(`show()`, `limit()`, `take()`, `first()`) kills the Python worker before it
+reports, so that run samples nothing; the next full run does. The default
+transport has no such gap in local mode.
 
 Sampling captures rows from the first run after the cache miss, which is
 also when the rewrite is queued. With the inline worker, verification can

@@ -48,6 +48,10 @@ INPUT_CATEGORIES = PREFIX + "inputCategories"
 # production values into the catalog file. See README "Real-row sampling".
 SAMPLING = PREFIX + "sampling"
 MAX_SAMPLES = PREFIX + "maxSamples"
+# Opt-in: ship sampled rows to the driver in a Spark accumulator instead of
+# having executors write the SQLite file, so sampling works on a real cluster.
+# Classic PySpark only (Connect has no Python accumulators).
+SAMPLING_ACCUMULATOR = PREFIX + "sampling.accumulator"
 WRITEBACK_TABLE = PREFIX + "writebackTable"
 WRITEBACK_FORMAT = PREFIX + "writebackFormat"
 WRITEBACK_THRESHOLD = PREFIX + "writebackThreshold"
@@ -102,6 +106,7 @@ DEFAULTS: dict[str, str] = {
     INPUT_CATEGORIES: "numeric,string,bool,binary",
     SAMPLING: "false",
     MAX_SAMPLES: "8",
+    SAMPLING_ACCUMULATOR: "false",
     # Empty = local SQLite only. When set, verified success rows are appended
     # to this parquet/iceberg table once writebackThreshold staged rows
     # accumulate, and lookups fall through to it.
