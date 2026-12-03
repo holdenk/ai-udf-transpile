@@ -243,7 +243,11 @@ def _maybe_wrap_sampling(spark: Any, key: str, in_cats: list[str], params: list[
             return
         if conf.get_value(conf.CATALOG, spark, conf.DEFAULTS[conf.CATALOG]).strip().lower() != "sqlite":
             return
-        from ai_udf_transpile.sampling import udf_instance_from_spark_stack, wrap_for_sampling
+        from ai_udf_transpile.sampling import (
+            udf_instance_from_spark_stack,
+            wrap_for_sampling,
+            wrap_for_sampling_accumulator,
+        )
 
         instance = udf_instance_from_spark_stack()
         func = getattr(instance, "func", None)
@@ -251,9 +255,12 @@ def _maybe_wrap_sampling(spark: Any, key: str, in_cats: list[str], params: list[
             return
         sqlite_path = conf.get_value(conf.SQLITE_PATH, spark, "")
         max_samples = conf.get_int(conf.MAX_SAMPLES, spark, int(conf.DEFAULTS[conf.MAX_SAMPLES]))
-        instance.func = wrap_for_sampling(
-            func, key, list(params), sqlite_path, max_samples, spark.sparkContext
-        )
+        if conf.get_bool(conf.SAMPLING_ACCUMULATOR, spark, False):
+            instance.func = wrap_for_sampling_accumulator(
+                func, key, list(params), sqlite_path, max_samples, spark.sparkContext
+            )
+        else:
+            instance.func = wrap_for_sampling(func, key, sqlite_path, max_samples)
     except Exception:
         logger.debug("could not wrap UDF for sampling", exc_info=True)
 

@@ -7,16 +7,18 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
-### Real-row sampling works on clusters (2026-12-03)
+### Opt-in cluster-safe sampling transport (2026-12-03)
 
-Executors used to write sample rows straight into the driver's SQLite file,
-so on YARN, Kubernetes and standalone every write failed silently and string
-UDFs verified against NULL-only inputs. Sampled rows now travel to the driver
-in a Spark accumulator (deduped, capped at 64) and a flusher thread writes
-them to SQLite; `samples_for` flushes first. The wrapper also accepts keyword
-arguments (it raised `TypeError`) and stops sampling after a per-process
-quota. Not done: Spark Connect (no Python accumulators), and early-stopping
-jobs (`show()`, `limit()`) sample nothing because updates ride task completion.
+Real-row sampling has executors write sample rows straight into the driver's
+SQLite file, so on YARN, Kubernetes and standalone every write fails silently
+and string UDFs verify against NULL-only inputs. New opt-in conf
+`spark.sql.experimental.aiUdfTranspile.sampling.accumulator=true` ships the
+rows to the driver in a Spark accumulator (deduped, capped at 64); a flusher
+thread writes them to SQLite and `samples_for` flushes first. That wrapper
+also accepts keyword arguments and stops after a per-process quota. Default
+stays the direct write: with the accumulator, early-stopping jobs (`show()`,
+`limit()`) sample nothing because updates ride task completion. Not done:
+Spark Connect (no Python accumulators).
 
 ### CI stays on its Spark master pin; Rust target vs `branch-4.x` (2026-11-17)
 

@@ -12,9 +12,9 @@ pytest.importorskip("pyspark")
 from pyspark.sql.types import StringType
 from pyspark.sql.udf import UserDefinedFunction
 
-from ai_udf_transpile import conf, enable
+from ai_udf_transpile import conf, enable, sampling
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
-from ai_udf_transpile.sampling import wrap_for_sampling
+from ai_udf_transpile.sampling import wrap_for_sampling, wrap_for_sampling_accumulator
 from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
 from ai_udf_transpile.transpiler import get_catalog
 from ai_udf_transpile.verify import hypothesis_check
@@ -69,10 +69,25 @@ def test_right_key_passes_with_samples(spark):
 
 
 def _sampled(spark, cat, key, func, max_samples, names=("x",)):
-    return wrap_for_sampling(func, key, list(names), cat.path, max_samples, spark.sparkContext)
+    return wrap_for_sampling_accumulator(func, key, list(names), cat.path, max_samples, spark.sparkContext)
 
 
-def test_sampler_records_and_caps(spark, tmp_path):
+def test_direct_sampler_records_and_caps(tmp_path):
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    seen = []
+
+    def func(x):
+        seen.append(x)
+        return x
+
+    wrapped = wrap_for_sampling(func, "key1", cat.path, 3)
+    for value in ["a", None, "b", "c", "d", "e"]:
+        wrapped(value)
+    assert seen == ["a", None, "b", "c", "d", "e"]  # passthrough, all calls run
+    assert cat.samples_for("key1") == [["c"], ["b"], ["a"]]  # newest first; None-only skipped; capped
+
+
+def test_accumulator_sampler_records_and_caps(spark, tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
     seen = []
 
@@ -88,7 +103,7 @@ def test_sampler_records_and_caps(spark, tmp_path):
     assert sorted(samples) == [["a"], ["b"], ["c"]]  # None-only skipped, deduped, capped
 
 
-def test_sampler_maps_kwargs_to_positional(spark, tmp_path):
+def test_accumulator_sampler_maps_kwargs_to_positional(spark, tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
     wrapped = _sampled(spark, cat, "key_kw", lambda a, b=None: (a, b), 8, names=("a", "b"))
     assert wrapped("x", b="y") == ("x", "y")
@@ -96,7 +111,7 @@ def test_sampler_maps_kwargs_to_positional(spark, tmp_path):
     assert sorted(cat.samples_for("key_kw")) == [["p", "q"], ["x", "y"]]
 
 
-def test_sampler_rows_cross_executor_processes(spark, tmp_path):
+def test_accumulator_sampler_rows_cross_executor_processes(spark, tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
     wrapped = _sampled(spark, cat, "key_job", lambda x: x, 8)
     out = spark.sparkContext.parallelize(["u", "v", "w", None], 2).map(wrapped).collect()
@@ -104,14 +119,14 @@ def test_sampler_rows_cross_executor_processes(spark, tmp_path):
     assert sorted(cat.samples_for("key_job")) == [["u"], ["v"], ["w"]]
 
 
-def test_sampler_quota_is_per_wrapper_not_per_key(spark, tmp_path):
+def test_accumulator_sampler_quota_is_per_wrapper_not_per_key(spark, tmp_path):
     cats = [SqliteCatalog(tmp_path / f"c{i}.sqlite") for i in range(2)]
     for cat in cats:
         _sampled(spark, cat, "key_twice", lambda x: x, 8)("same")
     assert [cat.samples_for("key_twice") for cat in cats] == [[["same"]], [["same"]]]
 
 
-def test_failed_write_is_retried(spark, tmp_path, monkeypatch):
+def test_accumulator_failed_write_is_retried(spark, tmp_path, monkeypatch):
     from ai_udf_transpile import sampling
 
     cat = SqliteCatalog(tmp_path / "c.sqlite")
@@ -123,7 +138,7 @@ def test_failed_write_is_retried(spark, tmp_path, monkeypatch):
     assert cat.samples_for("key_retry") == [["r"]]
 
 
-def test_sampler_pickles_without_this_package(spark, tmp_path):
+def test_accumulator_sampler_pickles_without_this_package(spark, tmp_path):
     """The wrapper must unpickle and run on a worker that lacks ai_udf_transpile."""
     import subprocess
     import sys
@@ -151,7 +166,8 @@ def test_sampler_pickles_without_this_package(spark, tmp_path):
     assert done.returncode == 0, done.stderr
 
 
-def test_samples_captured_end_to_end(spark, sqlite_path):
+@pytest.mark.parametrize("accumulator", [False, True], ids=["direct", "accumulator"])
+def test_samples_captured_end_to_end(spark, sqlite_path, accumulator):
     def greet(name: str) -> str:
         if name is None:
             return "hi ?"
@@ -160,12 +176,15 @@ def test_samples_captured_end_to_end(spark, sqlite_path):
     enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
     spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
     conf.set_value(conf.SAMPLING, "true")  # opt-in
+    conf.set_value(conf.SAMPLING_ACCUMULATOR, "true" if accumulator else "false")
+    sinks_before = len(sampling._sinks)
     udf = UserDefinedFunction(greet, StringType())  # cache miss -> func wrapped
     df = spark.createDataFrame([("bo",), ("holden",), (None,)], ["name"])
+    assert (len(sampling._sinks) > sinks_before) == accumulator  # only the accumulator path registers a sink
     rows = [r[0] for r in df.select(udf("name")).collect()]
     assert rows == ["hi bo", "hi holden", "hi ?"]
     catalog = get_catalog()
-    # Accumulator updates reach the driver just after collect() returns.
+    # Accumulator updates reach the driver just after collect() returns; direct writes are immediate.
     deadline = time.monotonic() + 10
     (key,) = catalog._conn.execute("SELECT udf_key FROM cache").fetchone()
     values: list = []

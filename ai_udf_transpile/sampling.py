@@ -4,14 +4,17 @@
 Opt-in via ``spark.sql.experimental.aiUdfTranspile.sampling=true`` (off by
 default: it copies real argument values into the catalog file). When on, on
 a cache miss the transpiler wraps the UDF's ``func`` (before PySpark
-pickles it) with a sampler that sends a few distinct argument tuples per
-executor process to the driver through a Spark accumulator; the driver
-writes them to the catalog's ``samples`` table. Purely random strings can
-make a wrong rewrite look fine -- a JSON-parser UDF raises on random text
-and so does the SQL side, a vacuous match -- so the worker feeds these real
-rows to Hypothesis as explicit examples. Executors never touch the catalog,
-so this works on any cluster. Built-in string examples run only when
-partyOnStrings is set.
+pickles it) with a sampler that records a few argument tuples per executor
+process into the catalog's ``samples`` table. Purely random strings can make
+a wrong rewrite look fine -- a JSON-parser UDF raises on random text and so
+does the SQL side, a vacuous match -- so the worker feeds these real rows to
+Hypothesis as explicit examples.
+
+Two transports. Default: executors write the sqlite file directly, a no-op
+when it is not reachable from them (cluster mode, driver-local path). Opt-in
+``...sampling.accumulator=true``: executors send distinct rows to the driver
+in a Spark accumulator and the driver writes the file, so it works on any
+cluster. Built-in string examples run only when partyOnStrings is set.
 """
 
 from __future__ import annotations
@@ -153,6 +156,9 @@ BUILTIN_TIMESTAMP_EXAMPLES: tuple = _builtin_timestamps()
 
 _MAX_STORED_SAMPLES = 64
 
+_process_lock = threading.Lock()
+_process_seen: dict[str, int] = {}
+
 
 def _encode(value: Any) -> Any:
     import datetime as _dt
@@ -282,7 +288,46 @@ def _make_param(cap: int) -> Any:
     return _SamplesParam()
 
 
+def maybe_record(sqlite_path: str, udf_key: str, args: list, max_samples: int) -> None:
+    """Record one arg tuple, throttled to ``max_samples`` per process per key.
+
+    Module-level so the sampling wrapper can reference it by reference under
+    cloudpickle; keeps the lock/dict out of the pickled closure.
+    """
+    try:
+        if not any(v is not None for v in args):
+            return
+        with _process_lock:
+            seen = _process_seen.get(udf_key, 0)
+            if seen >= max_samples:
+                return
+            _process_seen[udf_key] = seen + 1
+        record_samples(sqlite_path, udf_key, [args])
+    except Exception:
+        pass
+
+
 def wrap_for_sampling(
+    func: Callable[..., Any],
+    udf_key: str,
+    sqlite_path: str,
+    max_samples: int,
+) -> Callable[..., Any]:
+    """Default transport: executors write rows straight into ``sqlite_path``.
+
+    Wraps ``func`` so the first ``max_samples`` non-all-None calls per process
+    are recorded. Only works where executors can write that path (local mode,
+    shared filesystem). The wrapper never changes the return value or raises.
+    """
+
+    def _sampling_wrapper(*args: Any) -> Any:
+        maybe_record(sqlite_path, udf_key, list(args), max_samples)
+        return func(*args)
+
+    return _sampling_wrapper
+
+
+def wrap_for_sampling_accumulator(
     func: Callable[..., Any],
     udf_key: str,
     param_names: list[str],
@@ -290,7 +335,7 @@ def wrap_for_sampling(
     max_samples: int,
     sc: Any,
 ) -> Callable[..., Any]:
-    """Wrap ``func`` to send distinct non-all-None arg tuples to the driver.
+    """Opt-in transport: send distinct non-all-None arg tuples to the driver.
 
     Per Python worker process: stop after ``max_samples`` distinct rows or
     ``max_samples * 50`` calls. Never changes the return value or raises.

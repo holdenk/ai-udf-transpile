@@ -135,7 +135,8 @@ def test_decode_args_map_roundtrip():
     assert decoded == args
 
 
-def test_map_samples_captured_end_to_end(spark, sqlite_path):
+@pytest.mark.parametrize("accumulator", [False, True], ids=["direct", "accumulator"])
+def test_map_samples_captured_end_to_end(spark, sqlite_path, accumulator):
     # Local def: cloudpickle ships it to executors by value (a module-level
     # test function pickles by reference and the executor cannot import it).
     def pymap(mapping: dict[str, str]) -> str:
@@ -159,6 +160,7 @@ def test_map_samples_captured_end_to_end(spark, sqlite_path):
     enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
     spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
     conf.set_value(conf.SAMPLING, "true")  # opt-in
+    conf.set_value(conf.SAMPLING_ACCUMULATOR, "true" if accumulator else "false")
     udf = UserDefinedFunction(pymap, StringType())  # cache miss -> func wrapped
     df = spark.createDataFrame(
         [({"a": "1", "b": "plain"},), ({"c": "{'x': 2}"},), (None,)],
