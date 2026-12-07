@@ -6,6 +6,7 @@
   python -m ai_udf_transpile.approve --sqlite-path ... --list
   python -m ai_udf_transpile.approve --sqlite-path ... --approve 3fa2c1 --reviewer alice
   python -m ai_udf_transpile.approve --sqlite-path ... --reject 3fa2c1 --reason "drops the tz"
+  python -m ai_udf_transpile.approve --sqlite-path ... --approve 3fa2c1 --digest 9c1e...   # from --list
 
 Rows land here when ``spark.sql.experimental.aiUdfTranspile.requireApproval``
 covers them (see ``ai_udf_transpile.approval``). Approving serves the rewrite
@@ -27,7 +28,7 @@ import textwrap
 from typing import Any, Callable, Optional, TextIO
 
 from ai_udf_transpile.approval import approval_reasons, parse_triggers
-from ai_udf_transpile.catalog import CacheRow
+from ai_udf_transpile.catalog import CacheRow, payload_digest
 
 _SAMPLES_SHOWN = 3
 
@@ -107,6 +108,7 @@ def describe(row: CacheRow, catalog: Any = None, *, triggers: Any = None) -> str
     params = ", ".join(f"{p}: {t}" for p, t in zip(row.param_names, row.input_types))
     lines = [
         f"udf_key   {row.udf_key}",
+        f"digest    {payload_digest(row)[:16]}",
         f"signature ({params}) -> {row.return_type}",
         f"origin    {row.origin or '?'}  backend {row.backend or '?'}  model {row.model or '?'}",
         f"attempts  {row.attempt_count}  tolerance {row.tolerance if row.tolerance is not None else 0}"
@@ -179,22 +181,22 @@ def review(
             except EOFError:
                 answer = "q"
             if answer in {"a", "approve", "y", "yes"}:
-                if catalog.approve(row.udf_key, reviewer):
+                if catalog.approve(row.udf_key, reviewer, expected_digest=payload_digest(row)):
                     counts["approved"] += 1
                     print("approved", file=out)
                 else:
-                    print("not approved: row is no longer awaiting approval", file=out)
+                    print("not approved: row changed or is no longer awaiting approval", file=out)
                 break
             if answer in {"r", "reject", "n", "no"}:
                 try:
                     reason = input_fn("reason (optional): ").strip()
                 except EOFError:
                     reason = ""
-                if catalog.reject(row.udf_key, reviewer, reason):
+                if catalog.reject(row.udf_key, reviewer, reason, expected_digest=payload_digest(row)):
                     counts["rejected"] += 1
                     print("rejected", file=out)
                 else:
-                    print("not rejected: row is no longer awaiting approval", file=out)
+                    print("not rejected: row changed or is no longer awaiting approval", file=out)
                 break
             if answer in {"s", "skip", ""}:
                 counts["skipped"] += 1
@@ -284,6 +286,11 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
     action.add_argument("--reject", nargs="+", metavar="KEY", help="reject these keys (prefixes ok)")
     parser.add_argument("--reason", default="", help="rejection reason (with --reject)")
     parser.add_argument(
+        "--digest",
+        default=None,
+        help="digest shown by --list; act only if the row still has it (one key, with --approve/--reject)",
+    )
+    parser.add_argument(
         "--flags",
         default="hard",
         help="which risk flags to show per row (requireApproval syntax; default: hard)",
@@ -293,6 +300,10 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
         parser.error("--sqlite-path (or $AI_UDF_TRANSPILE_SQLITE) is required")
     if args.reason and not args.reject:
         parser.error("--reason only applies with --reject")
+    if args.digest and len(args.approve or args.reject or []) != 1:
+        parser.error("--digest needs exactly one key with --approve or --reject")
+    if args.digest and len(args.digest) < 16:
+        parser.error("--digest must be the 16 characters --list prints")
 
     from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 
@@ -323,10 +334,18 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
                     print(f"error: {exc.args[0]}", file=out)
                     status = 1
                     continue
+                digest = payload_digest(row)
+                if args.digest and not digest.startswith(args.digest.lower()):
+                    print(
+                        f"unchanged {row.udf_key}: digest differs from {args.digest}; re-run --list", file=out
+                    )
+                    status = 1
+                    continue
+                pin = digest if args.digest else None  # a digest fetched just now proves nothing
                 if args.approve:
-                    ok = catalog.approve(row.udf_key, reviewer)
+                    ok = catalog.approve(row.udf_key, reviewer, expected_digest=pin)
                 else:
-                    ok = catalog.reject(row.udf_key, reviewer, args.reason)
+                    ok = catalog.reject(row.udf_key, reviewer, args.reason, expected_digest=pin)
                 verb = "approved" if args.approve else "rejected"
                 print(f"{verb if ok else 'unchanged'} {row.udf_key}", file=out)
                 status = status if ok else 1

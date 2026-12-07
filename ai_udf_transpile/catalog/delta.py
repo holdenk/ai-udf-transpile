@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, Optional
 
@@ -17,6 +18,7 @@ from ai_udf_transpile.catalog import (
     iso_now,
     loads_dict,
     loads_list,
+    payload_digest,
     provisional_visible,
     rejection_error,
     tolerance_serves,
@@ -466,32 +468,51 @@ class DeltaCatalog:
         ).collect()
         return [_row_from_spark(r) for r in rows]
 
-    def _review(self, udf_key: str, sets: str, reviewer: str) -> bool:
+    def _review(self, udf_key: str, sets: str, reviewer: str, expected_digest: Optional[str]) -> bool:
         before = self._select(udf_key)
         if before is None or before.status != AWAITING_APPROVAL:
             return False
+        if expected_digest is not None and payload_digest(before) != expected_digest:
+            return False
         now = iso_now()
+        # Pin the row we digested: updated_at is only second-resolution, so pin the payload too.
+        binary = (
+            "NULL" if before.impl_binary is None else _sql_str(hashlib.sha256(before.impl_binary).hexdigest())
+        )
+        pin = " AND ".join(
+            f"{col} <=> {_sql_str(val)}"
+            for col, val in (
+                ("updated_at", before.updated_at),
+                ("catalyst_sql", before.catalyst_sql),
+                ("impl_source", before.impl_source),
+                ("impl_class", before.impl_class),
+                ("impl_entry", before.impl_entry),
+            )
+        )
         self.spark.sql(
             f"""
             UPDATE {self.table}
             SET {sets}, reviewed_by = {_sql_str(reviewer)}, reviewed_at = {_sql_str(now)},
                 updated_at = {_sql_str(now)}
             WHERE udf_key = {_sql_str(udf_key)} AND status = {_sql_str(AWAITING_APPROVAL)}
+                AND {pin} AND sha2(impl_binary, 256) <=> {binary}
             """
         )
         after = self._select(udf_key)
         return after is not None and after.reviewed_by == reviewer and after.reviewed_at == now
 
-    def approve(self, udf_key: str, reviewer: str) -> bool:
-        return self._review(udf_key, "status = 'success', error = NULL", reviewer)
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool:
+        return self._review(udf_key, "status = 'success', error = NULL", reviewer, expected_digest)
 
-    def reject(self, udf_key: str, reviewer: str, reason: str = "") -> bool:
+    def reject(
+        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
+    ) -> bool:
         now = iso_now()
         sets = (
             f"status = 'failed', error = {_sql_str(rejection_error(reviewer, reason))}, "
             f"failed_at = {_sql_str(now)}"
         )
-        return self._review(udf_key, sets, reviewer)
+        return self._review(udf_key, sets, reviewer, expected_digest)
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int:
         from datetime import datetime, timedelta, timezone

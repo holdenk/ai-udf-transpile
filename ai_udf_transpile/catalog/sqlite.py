@@ -19,6 +19,7 @@ from ai_udf_transpile.catalog import (
     iso_now,
     loads_dict,
     loads_list,
+    payload_digest,
     provisional_visible,
     rejection_error,
     tolerance_serves,
@@ -493,6 +494,20 @@ class SqliteCatalog:
             self._park_for_approval(udf_key, from_status="provisional")
             self._park_for_approval(udf_key, from_status="success")
 
+    def list_rows(self, status: Optional[str] = None) -> list[CacheRow]:
+        """Newest-first rows, optionally one status (dashboard/inspection; not on the Catalog protocol)."""
+        where, args = ("WHERE status = ?", (status,)) if status else ("", ())
+        with self._lock:
+            cur = self._conn.execute(
+                f"SELECT * FROM cache {where} ORDER BY updated_at DESC, udf_key ASC LIMIT 1000", args
+            )
+            return [_row_from_sql(raw) for raw in cur.fetchall()]
+
+    def status_counts(self) -> dict[str, int]:
+        with self._lock:
+            cur = self._conn.execute("SELECT status, COUNT(*) FROM cache GROUP BY status")
+            return {status: n for status, n in cur.fetchall()}
+
     def awaiting_approval(self) -> list[CacheRow]:
         with self._lock:
             cur = self._conn.execute(
@@ -501,33 +516,48 @@ class SqliteCatalog:
             )
             return [_row_from_sql(raw) for raw in cur.fetchall()]
 
-    def approve(self, udf_key: str, reviewer: str) -> bool:
+    def _review(self, udf_key: str, sql: str, args: tuple, expected_digest: Optional[str]) -> bool:
+        """Run a review UPDATE; with a digest, only if the row still has the payload the reviewer saw."""
+        with self._lock:
+            # IMMEDIATE takes the write lock now, so no other process can swap the
+            # payload between the digest check and the UPDATE.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._fetch(udf_key)
+                ok = (
+                    expected_digest is None or (row is not None and payload_digest(row) == expected_digest)
+                ) and self._conn.execute(sql, args).rowcount == 1
+                self._conn.execute("COMMIT")
+                return ok
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool:
         """Serve a parked rewrite. Clears written_back_at so the approved row is re-published."""
         now = iso_now()
-        with self._lock:
-            cur = self._conn.execute(
-                """
-                UPDATE cache SET status = 'success', reviewed_by = ?, reviewed_at = ?,
-                    publish_ready = 1, written_back_at = NULL, error = NULL, updated_at = ?
-                WHERE udf_key = ? AND status = ?
-                """,
-                (reviewer, now, now, udf_key, AWAITING_APPROVAL),
-            )
-            return cur.rowcount == 1
+        sql = """
+            UPDATE cache SET status = 'success', reviewed_by = ?, reviewed_at = ?,
+                publish_ready = 1, written_back_at = NULL, error = NULL, updated_at = ?
+            WHERE udf_key = ? AND status = ?
+            """
+        return self._review(udf_key, sql, (reviewer, now, now, udf_key, AWAITING_APPROVAL), expected_digest)
 
-    def reject(self, udf_key: str, reviewer: str, reason: str = "") -> bool:
+    def reject(
+        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
+    ) -> bool:
         """Fail a parked rewrite (candidate kept). The normal cooldown/maxRetries apply."""
         now = iso_now()
-        with self._lock:
-            cur = self._conn.execute(
-                """
-                UPDATE cache SET status = 'failed', error = ?, failed_at = ?, reviewed_by = ?,
-                    reviewed_at = ?, publish_ready = 0, updated_at = ?
-                WHERE udf_key = ? AND status = ?
-                """,
-                (rejection_error(reviewer, reason), now, reviewer, now, now, udf_key, AWAITING_APPROVAL),
-            )
-            return cur.rowcount == 1
+        sql = """
+            UPDATE cache SET status = 'failed', error = ?, failed_at = ?, reviewed_by = ?,
+                reviewed_at = ?, publish_ready = 0, updated_at = ?
+            WHERE udf_key = ? AND status = ?
+            """
+        args = (rejection_error(reviewer, reason), now, reviewer, now, now, udf_key, AWAITING_APPROVAL)
+        return self._review(udf_key, sql, args, expected_digest)
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int:
         from datetime import datetime, timedelta, timezone

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
@@ -241,9 +242,11 @@ class Catalog(Protocol):
 
     def awaiting_approval(self) -> list[CacheRow]: ...
 
-    def approve(self, udf_key: str, reviewer: str) -> bool: ...
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool: ...
 
-    def reject(self, udf_key: str, reviewer: str, reason: str = "") -> bool: ...
+    def reject(
+        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
+    ) -> bool: ...
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int: ...
 
@@ -291,6 +294,30 @@ def tolerance_serves(tested: Optional[float], spark: Any = None) -> bool:
 # Status for a rewrite that passed every automated check but waits on a
 # person (requireApproval). Never served, never published, never reclaimed.
 AWAITING_APPROVAL = "awaiting_approval"
+
+
+def payload_digest(row: "CacheRow") -> str:
+    """SHA-256 of what a reviewer signs off on: the UDF and the rewrite that would be served.
+
+    Approve/reject take it as ``expected_digest`` so a payload swapped in after
+    the reviewer looked is refused instead of approved by key alone.
+    """
+    binary = hashlib.sha256(row.impl_binary).hexdigest() if row.impl_binary else None
+    fields = [
+        row.udf_key,
+        row.source_text,
+        row.input_types,
+        row.return_type,
+        row.captures,
+        row.tolerance,
+        row.target_kind,
+        row.catalyst_sql,
+        row.impl_source,
+        row.impl_class,
+        row.impl_entry,
+        binary,
+    ]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def rejection_error(reviewer: str, reason: str = "") -> str:
