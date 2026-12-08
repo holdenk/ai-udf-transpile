@@ -7,20 +7,14 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
-### Approval is pinned to the payload reviewed; catalog dashboard (2026-12-07)
+### Approval is pinned to the payload reviewed (2026-12-07)
 
 `approve`/`reject` took a `udf_key` alone, so a worker rewriting a parked row
 between the reviewer reading it and answering got the new payload approved
 unseen. Both now take `expected_digest` (`catalog.payload_digest(row)`, a
 SHA-256 of the UDF, its rewrite and tolerance), checked inside `BEGIN IMMEDIATE`
 on SQLite and pinned on the payload columns on Delta. The interactive review
-loop and the new dashboard pass it every time; `approve --digest` does it for
-scripted review.
-
-`python -m ai_udf_transpile.dashboard` (`[dashboard]` extra) shows the catalog
-by status and the approval queue, read-only unless the reviewer is
-authenticated (trusted proxy header or `st.login` plus a reviewer allowlist).
-`integrations.streamlit.init()` calls `enable()` once per server process. Not done: the widget-closure fan-out warning and a benchmark page.
+loop passes it every time; `approve --digest` does it for scripted review.
 
 ### Opt-in cluster-safe sampling transport (2026-12-03)
 

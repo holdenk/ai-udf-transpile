@@ -888,23 +888,6 @@ take `expected_digest=` and refuse a row whose payload changed since (a worker
 re-writing it while you read). In the CLI, `--approve KEY --digest <digest>`
 does the same for scripted review; the interactive loop does it for you.
 
-### Dashboard
-
-```bash
-pip install 'ai-udf-transpile[dashboard]'
-python -m ai_udf_transpile.dashboard --sqlite-path /tmp/ai_udf_transpile.sqlite   # localhost:8501
-```
-
-A Streamlit view of every catalog row by status plus the approval queue.
-It is read-only until it can name the reviewer: the header named by
-`AI_UDF_TRANSPILE_TRUST_HEADER` (set that only behind a proxy that overwrites
-it on every request), or a logged-in `st.login` user. A login user must also be
-in `AI_UDF_TRANSPILE_REVIEWERS` (comma-separated emails), since any account at
-the identity provider can log in; the list limits the header path too when set.
-It binds `127.0.0.1` unless you pass `--host`. If you call `enable()` from a
-Streamlit app, use `ai_udf_transpile.integrations.streamlit.init(spark)`: it
-runs `enable` once per server process instead of once per rerun.
-
 ## Tests
 
 ```bash

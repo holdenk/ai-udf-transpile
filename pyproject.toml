@@ -43,11 +43,7 @@ dev = [
     # documented black-box limit for service-calling UDFs. Both realities are
     # pinned in tests/test_kms_encrypt.py.
     "boto3>=1.34",
-    # The dashboard tests drive the app with streamlit.testing.v1.
-    "streamlit>=1.42",
 ]
-# `python -m ai_udf_transpile.dashboard` and ai_udf_transpile.integrations.streamlit.
-dashboard = ["streamlit>=1.42"]
 # Documentation-only extra: Delta Lake is not installed from PyPI here.
 delta = []
 

@@ -494,20 +494,6 @@ class SqliteCatalog:
             self._park_for_approval(udf_key, from_status="provisional")
             self._park_for_approval(udf_key, from_status="success")
 
-    def list_rows(self, status: Optional[str] = None) -> list[CacheRow]:
-        """Newest-first rows, optionally one status (dashboard/inspection; not on the Catalog protocol)."""
-        where, args = ("WHERE status = ?", (status,)) if status else ("", ())
-        with self._lock:
-            cur = self._conn.execute(
-                f"SELECT * FROM cache {where} ORDER BY updated_at DESC, udf_key ASC LIMIT 1000", args
-            )
-            return [_row_from_sql(raw) for raw in cur.fetchall()]
-
-    def status_counts(self) -> dict[str, int]:
-        with self._lock:
-            cur = self._conn.execute("SELECT status, COUNT(*) FROM cache GROUP BY status")
-            return {status: n for status, n in cur.fetchall()}
-
     def awaiting_approval(self) -> list[CacheRow]:
         with self._lock:
             cur = self._conn.execute(

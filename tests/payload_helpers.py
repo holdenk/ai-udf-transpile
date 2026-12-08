@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared setup for the payload-digest and dashboard tests."""
+"""Shared setup for the payload-digest tests."""
 
 from __future__ import annotations
 
