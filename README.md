@@ -867,7 +867,9 @@ checked only on built-in and generated values. Turn on
 approving it. `--browse` is the same view without the decisions: page through
 with Enter/`n`, `p`, a row number, or `q`, and nothing in the catalog
 changes. The reviewer (`--reviewer`, else `$AI_UDF_TRANSPILE_REVIEWER`, else
-`$USER`) and time are recorded on the row (`reviewed_by`, `reviewed_at`).
+`$USER`) and time are recorded with the decision (and, for `--scope code`,
+on the row as `reviewed_by`, `reviewed_at`; see
+[Approve the tests](#approve-the-tests-not-the-code)).
 Approve serves it; reject fails it with the reason (candidate kept), and it
 goes back to the backend after the normal cooldown, bounded by
 `maxRetries`. Any new payload for a key clears its review.
@@ -887,6 +889,51 @@ interactive view print a `digest` of the UDF and rewrite; `approve`/`reject`
 take `expected_digest=` and refuse a row whose payload changed since (a worker
 re-writing it while you read). In the CLI, `--approve KEY --digest <digest>`
 does the same for scripted review; the interactive loop does it for you.
+
+### Approve the tests, not the code
+
+By default (`--scope tests`) an approval says "these tests are sufficient
+for this UDF in this project": any rewrite that passes them is served without
+another review, so the backend can keep iterating. `--scope code` is the
+exact-payload sign-off described above. Decisions are append-only records of
+who, what, why, and which tests (`test_digest`), per project
+(`spark.sql.experimental.aiUdfTranspile.project`, `--project`, or
+`$AI_UDF_TRANSPILE_PROJECT`; default `default`). The same code approved in
+another project shows up as a signal, never as an approval. The newest
+decision in the current project wins, so a reject revokes a served row at its
+next lookup.
+
+Annotations tell Hypothesis what a string input really holds -- JSON with
+fields present always or sometimes, a date pattern, a number, an enum -- plus
+example rows that always run:
+
+```bash
+python -m ai_udf_transpile.approve --sqlite-path ... --annotate 3fa2c1 annotations.json
+```
+
+Changing them changes the test digest and sends parked rows back through
+verification. To check one project's annotations, approvals, and verified
+rewrites in next to the code:
+
+```bash
+python -m ai_udf_transpile.export --sqlite-path ... --project etl --output ai_udf_review.json
+```
+
+and point `spark.sql.experimental.aiUdfTranspile.reviewFiles` (comma-separated)
+at it; `enable()` imports it, and imported rewrites are still verified before
+they are served.
+
+A Django review UI (catalog browser, annotate, approve tests, export) lives in
+[`ui/`](ui/) as its own package:
+
+```bash
+pip install -e ui
+cd ui && AI_UDF_UI_DEBUG=1 AI_UDF_TRANSPILE_SQLITE=/tmp/ai_udf_transpile.sqlite \
+  python manage.py migrate && python manage.py createsuperuser && python manage.py runserver
+```
+
+Reviewers are the `reviewers` group. Design, the gate rule, and what is not
+done: [BASIC_UI.md](BASIC_UI.md).
 
 ## Tests
 

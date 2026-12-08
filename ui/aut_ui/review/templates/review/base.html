@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{% block title %}ai-udf-transpile review{% endblock %}</title>
+<style>
+body { font: 14px/1.4 system-ui, sans-serif; margin: 0; color: #222; }
+header { background: #234; color: #fff; padding: .5em 1em; display: flex; gap: 1em; align-items: center; }
+header a { color: #fff; }
+header form { margin: 0 0 0 auto; }
+main { padding: 1em; max-width: 72em; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border-bottom: 1px solid #ddd; padding: .3em .5em; text-align: left; vertical-align: top; }
+pre { background: #f5f5f5; padding: .6em; overflow-x: auto; white-space: pre-wrap; }
+code { background: #f5f5f5; }
+.tabs a { margin-right: 1em; }
+.tabs a.on { font-weight: bold; }
+.messages li { list-style: none; padding: .4em .6em; margin-bottom: .3em; background: #e8f4e8; }
+.messages li.error { background: #fbe4e4; }
+.warn { background: #fff4d6; padding: .4em .6em; }
+.err { color: #a00; }
+fieldset { margin: 1em 0; }
+</style>
+</head>
+<body>
+<header>
+<strong>ai-udf-transpile review</strong>
+<a href="{% url 'catalog' %}?project={{ project|urlencode }}">catalog</a>
+<a href="{% url 'export' %}?project={{ project|urlencode }}">export</a>
+{% if user.is_staff %}<a href="{% url 'admin:index' %}">admin</a>{% endif %}
+{% if user.is_authenticated %}
+<form method="post" action="{% url 'logout' %}">{% csrf_token %}
+{{ user.get_username }}{% if not can_review %} (read-only){% endif %}
+<button>log out</button></form>
+{% endif %}
+</header>
+<main>
+{% if messages %}<ul class="messages">{% for m in messages %}<li class="{{ m.tags }}">{{ m }}</li>{% endfor %}</ul>{% endif %}
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

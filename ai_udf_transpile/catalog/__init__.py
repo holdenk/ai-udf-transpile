@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator, Optional, Protocol
 
 from ai_udf_transpile import conf
+from ai_udf_transpile.review import DEFAULT_PROJECT, AnnotationRecord, Approval
 from ai_udf_transpile.targets import (
     KIND_CATALYST,
     KIND_GPU_KERNEL,
@@ -125,11 +126,15 @@ class CacheRow:
     # Local SQLite staging flag: set once this success row has been appended
     # to the configured write-back table. Not a shared-table column.
     written_back_at: Optional[str] = None
-    # Manual approval (requireApproval). Set when a person approved the
-    # current payload, or rejected it (then status is failed). Cleared
-    # whenever a new payload is written: a fresh rewrite needs a fresh review.
+    # Stamped by a code-scope approve/reject (display, and the gate for rows
+    # without a test_digest). Cleared whenever a new payload is written.
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
+    # review.row_code_digest of the UDF (filled on read); test_digest/test_spec are the
+    # tests (review.spec_for) the current payload was verified against.
+    code_digest: str = ""
+    test_digest: Optional[str] = None
+    test_spec: dict[str, Any] = field(default_factory=dict)
 
     def reconstructable(self) -> bool:
         if self.status != "success":
@@ -203,9 +208,13 @@ class Catalog(Protocol):
         hypothesis_passed: bool = True,
         visible: bool = True,
         tolerance: Optional[float] = None,
+        test_digest: Optional[str] = None,
+        test_spec: Optional[dict] = None,
     ) -> None: ...
 
     def promote_success(self, udf_key: str) -> None: ...
+
+    def requeue(self, udf_key: str) -> None: ...
 
     def mark_failed(
         self,
@@ -236,16 +245,32 @@ class Catalog(Protocol):
         tolerance: Optional[float] = None,
         reviewed_by: Optional[str] = None,
         reviewed_at: Optional[str] = None,
+        test_digest: Optional[str] = None,
+        test_spec: Optional[dict] = None,
     ) -> None: ...
 
     def mark_awaiting_approval(self, udf_key: str) -> None: ...
 
     def awaiting_approval(self) -> list[CacheRow]: ...
 
-    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool: ...
+    def approve(
+        self,
+        udf_key: str,
+        reviewer: str,
+        *,
+        expected_digest: Optional[str] = None,
+        project: str = DEFAULT_PROJECT,
+        reason: str = "",
+    ) -> bool: ...
 
     def reject(
-        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
+        self,
+        udf_key: str,
+        reviewer: str,
+        reason: str = "",
+        *,
+        expected_digest: Optional[str] = None,
+        project: str = DEFAULT_PROJECT,
     ) -> bool: ...
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int: ...
@@ -257,6 +282,18 @@ class Catalog(Protocol):
     def record_samples(self, udf_key: str, samples: list[list]) -> None: ...
 
     def samples_for(self, udf_key: str, limit: int = 32) -> list[list]: ...
+
+    def list_rows(self, status: Optional[str] = None, limit: int = 500) -> list[CacheRow]: ...
+
+    def status_counts(self) -> dict[str, int]: ...
+
+    def annotations_for(self, project: str, code_digest: str) -> Optional[AnnotationRecord]: ...
+
+    def approvals_for(self, code_digest: str, project: Optional[str] = None) -> list[Approval]: ...
+
+    def seed_for(self, project: str, code_digest: str) -> Optional[TranspileResult]: ...
+
+    def fail_seed(self, project: str, code_digest: str) -> None: ...
 
 
 # Stored tolerance for a rewrite registered with verify=False: larger than

@@ -7,6 +7,24 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Approve the tests, per project; annotations; review files; a UI (2026-12-08)
+
+Approval now says "these tests are sufficient" rather than "this rewrite is
+fine", so the backend can keep iterating on code a reviewer already covered.
+A decision is an append-only record (project, reviewer, reason, scope, the
+test digest of code + annotations + tolerance) and the gate serves a row only
+if the newest decision in the current project approves its current tests.
+The same code approved in another project is a signal, not an approval.
+`--scope code` keeps the old exact-payload sign-off. Input annotations (JSON
+fields, date patterns, numbers, enums, pinned examples) drive Hypothesis and
+reach the prompt. `python -m ai_udf_transpile.export` writes a per-project
+review file to check in; new confs `project` and `reviewFiles` select the
+project and import those files at `enable()`. SQLite and write-back
+(Iceberg/Parquet) store it all; Delta is browse only. New Django review UI in
+`ui/` (separate package, Django 5.2 LTS, optional Postgres for its own
+users). Not done: a Postgres catalog, a REST catalog, per-project cache rows
+(see BASIC_UI.md).
+
 ### Approval is pinned to the payload reviewed (2026-12-07)
 
 `approve`/`reject` took a `udf_key` alone, so a worker rewriting a parked row

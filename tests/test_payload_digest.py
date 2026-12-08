@@ -84,19 +84,33 @@ def test_cli_digest_flag(tmp_path):
     assert digest[:16] in out.getvalue()
 
     out = io.StringIO()
-    assert approve.main(["--sqlite-path", str(path), "--approve", "k", "--digest", "0" * 16], out=out) == 1
+    assert (
+        approve.main(
+            ["--sqlite-path", str(path), "--approve", "k", "--scope", "code", "--digest", "0" * 16], out=out
+        )
+        == 1
+    )
     assert "digest differs" in out.getvalue()
 
     swap_payload(path)
     out = io.StringIO()
-    assert approve.main(["--sqlite-path", str(path), "--approve", "k", "--digest", digest[:16]], out=out) == 1
+    assert (
+        approve.main(
+            ["--sqlite-path", str(path), "--approve", "k", "--scope", "code", "--digest", digest[:16]],
+            out=out,
+        )
+        == 1
+    )
     assert "digest differs" in out.getvalue()
     cat = SqliteCatalog(path)
     assert cat.get("k").status == AWAITING_APPROVAL
     new = payload_digest(cat.get("k"))
     cat.close()
     assert (
-        approve.main(["--sqlite-path", str(path), "--approve", "k", "--digest", new[:16]], out=io.StringIO())
+        approve.main(
+            ["--sqlite-path", str(path), "--approve", "k", "--scope", "code", "--digest", new[:16]],
+            out=io.StringIO(),
+        )
         == 0
     )
 

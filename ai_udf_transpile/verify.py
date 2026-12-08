@@ -1401,6 +1401,99 @@ def _strategy_for(spark_type: str, *, party_on_strings: bool = False) -> SearchS
     raise VerifyFailed(f"unsupported input type for verify: {spark_type}")
 
 
+_TIME_DIRECTIVES = re.compile(r"%[HMSfIp]")
+
+
+def _json_strategy(spec: dict) -> SearchStrategy[Any]:
+    from hypothesis import strategies as st
+
+    t = spec["type"]
+    if t == "string":
+        return st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cn")), max_size=16)
+    if t == "int":
+        return st.integers(min_value=-(2**53), max_value=2**53)
+    if t == "float":
+        return st.floats(allow_nan=False, allow_infinity=False)
+    if t == "bool":
+        return st.booleans()
+    if t == "null":
+        return st.none()
+    if t == "object":
+        fields = spec["fields"]
+        return st.fixed_dictionaries(
+            {n: _json_strategy(f) for n, f in fields.items() if f["presence"] == "always"},
+            optional={n: _json_strategy(f) for n, f in fields.items() if f["presence"] == "sometimes"},
+        )
+    return st.lists(_json_strategy(spec["items"]), max_size=4)
+
+
+def annotation_strategy(param_annotation: dict) -> SearchStrategy[Optional[str]]:
+    """Strings shaped like a reviewer's annotation (``review.validate_annotations`` form)."""
+    import datetime as _dt
+    import json
+
+    from hypothesis import strategies as st
+
+    fmt = param_annotation["format"]
+    if fmt == "json":
+        values = _json_strategy({"type": "object", "fields": param_annotation["fields"]}).map(json.dumps)
+    elif fmt == "date":
+        pattern = param_annotation["pattern"]
+        lo, hi = _dt.datetime(1900, 1, 1), _dt.datetime(2100, 12, 31)
+        moments: SearchStrategy[Any]
+        if _TIME_DIRECTIVES.search(pattern.replace("%%", "")):
+            moments = st.datetimes(min_value=lo, max_value=hi)
+        else:
+            moments = st.dates(min_value=lo.date(), max_value=hi.date())
+        values = moments.map(lambda m: m.strftime(pattern))
+    elif fmt == "enum":
+        values = st.sampled_from(param_annotation["values"])
+    elif param_annotation["kind"] == "int":
+        values = st.integers(min_value=-(10**12), max_value=10**12).map(str)
+    else:
+        values = st.floats(allow_nan=False, allow_infinity=False).map(repr)
+    return st.one_of(st.none(), values) if param_annotation["nullable"] else values
+
+
+_JSON_SIMPLE = {"string": "x", "int": 0, "float": 0.0, "bool": False, "null": None}
+
+
+def _json_edge(spec: dict, full: bool) -> Any:
+    t = spec["type"]
+    if t == "object":
+        return {
+            n: _json_edge(f, full) for n, f in spec["fields"].items() if full or f["presence"] == "always"
+        }
+    if t == "array":
+        return [_json_edge(spec["items"], full)] if full else []
+    return _JSON_SIMPLE[t]
+
+
+def annotation_examples(param_annotation: dict) -> list[Optional[str]]:
+    """Deterministic edge values for an annotated param, ``None`` last when nullable."""
+    import datetime as _dt
+    import json
+
+    fmt = param_annotation["format"]
+    if fmt == "json":
+        root = {"type": "object", "fields": param_annotation["fields"]}
+        out: list[Optional[str]] = [json.dumps(_json_edge(root, full)) for full in (False, True)]
+    elif fmt == "date":
+        out = [
+            _dt.datetime(y, m, d).strftime(param_annotation["pattern"])
+            for y, m, d in ((1970, 1, 1), (2000, 2, 29), (2038, 1, 19))
+        ]
+    elif fmt == "enum":
+        out = list(param_annotation["values"])
+    elif param_annotation["kind"] == "int":
+        out = ["0", "-1", str(10**12)]
+    else:
+        out = ["0", "-1", "0.5", "1e+16"]
+    if param_annotation["nullable"]:
+        out.append(None)
+    return list(dict.fromkeys(out))
+
+
 def _spark_type(simple: str) -> DataType:
     from pyspark.sql.types import (
         BinaryType,
@@ -1852,12 +1945,18 @@ def hypothesis_check(
     samples: Optional[list] = None,
     tolerance: float = 0.0,
     party_on_strings: bool = False,
+    annotations: Optional[dict] = None,
+    param_names: Optional[list[str]] = None,
 ) -> tuple[bool, Optional[str]]:
     """Return (ok, error). Analysis failure / mismatch → (False, msg). Never raises to the worker.
 
     ``party_on_strings`` invents string values. Off by default: a declared
     string may be a date, JSON, or a number, and invented text is not
     evidence. Real sampled rows still run either way.
+
+    ``annotations`` (``review.validate_annotations`` form): annotated params are
+    generated from it whatever ``party_on_strings`` says, and its ``examples`` rows
+    always run. Params match by ``param_names``; without them only ``examples`` apply.
     """
     rejected = rejected_rewrite(result)
     if rejected:
@@ -1902,8 +2001,15 @@ def hypothesis_check(
     from hypothesis import HealthCheck, example, given, settings
     from hypothesis import strategies as st
 
+    annotated_params = (annotations or {}).get("params") or {}
+    annotated = {i: annotated_params[n] for i, n in enumerate(param_names or []) if n in annotated_params}
     try:
-        strategies = [_strategy_for(t, party_on_strings=party_on_strings) for t in input_types]
+        strategies = [
+            annotation_strategy(annotated[i])
+            if i in annotated
+            else _strategy_for(t, party_on_strings=party_on_strings)
+            for i, t in enumerate(input_types)
+        ]
     except VerifyFailed as exc:
         # e.g. register_impl input_types with an unknown simple string;
         # the docstring says never raises.
@@ -2016,7 +2122,10 @@ def hypothesis_check(
                 examples.append(values)
         for i, spark_type in enumerate(input_types):
             stype = spark_type.strip().lower()
-            if stype == "string" and party_on_strings:
+            if i in annotated:
+                for text in annotation_examples(annotated[i]):
+                    examples.append(tuple(text if j == i else None for j in range(arity)))
+            elif stype == "string" and party_on_strings:
                 for text in BUILTIN_STRING_EXAMPLES:
                     examples.append(tuple(text if j == i else None for j in range(arity)))
             elif stype in _INT_INPUT_RANGES:
@@ -2055,9 +2164,11 @@ def hypothesis_check(
             # Generated lazily and cut at the cap: eight decimal params alone
             # are 11**8 combos, far too many to build and sort first.
             per_param: list[list] = []
-            for spark_type in input_types:
+            for i, spark_type in enumerate(input_types):
                 stype = spark_type.strip().lower()
-                if stype == "string":
+                if i in annotated:
+                    per_param.append(annotation_examples(annotated[i]))
+                elif stype == "string":
                     per_param.append(list(CROSS_STRING_EXAMPLES) if party_on_strings else [None])
                 elif stype in _INT_INPUT_RANGES:
                     per_param.append(_int_examples_for(stype))
@@ -2081,7 +2192,9 @@ def hypothesis_check(
                 if len(examples) >= _MAX_EXPLICIT_EXAMPLES:
                     break
                 examples.append(tuple(per_param[i][idx] for i, idx in enumerate(combo)))
-        return examples[:_MAX_EXPLICIT_EXAMPLES]
+        # Stacked @example runs the last one first: pinned rows go last (so first), spared by the cap.
+        pinned = [tuple(r) for r in (annotations or {}).get("examples", [])]
+        return [*examples[:_MAX_EXPLICIT_EXAMPLES], *reversed(pinned)]
 
     check = _run
     for ex in _explicit_examples():
