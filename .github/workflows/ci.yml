@@ -43,6 +43,10 @@ jobs:
           AI_UDF_TRANSPILE_BACKEND: fake
           AI_UDF_TRANSPILE_MAX_EXAMPLES: "5"
         run: pytest -m "not spark" tests/
+      - name: UI install
+        run: pip install -e "ui[dev]"
+      - name: UI tests
+        run: pytest ui/tests -c ui/pyproject.toml
 
   spark-build:
     name: Spark build (pinned, cached)

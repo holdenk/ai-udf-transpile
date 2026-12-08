@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-udf-transpile-ui"
+# a-suffix so pip needs --pre: this is ALPHA software, do not depend on it.
+version = "0.1.0a0"
+description = "ALPHA software (experimental, breaking, do not depend on this): Django UI to review and approve ai-udf-transpile rewrites."
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [{ name = "Holden Karau", email = "holden.karau@snowflake.com" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: Apache Software License",
+    "Framework :: Django",
+    "Programming Language :: Python :: 3",
+]
+# 5.2 LTS: 6.x needs SQLite >= 3.37, newer than RHEL 9 / Amazon Linux 2023 ship.
+dependencies = ["django>=5.2,<6", "ai-udf-transpile"]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1"]
+dev = ["pytest>=8", "pytest-django>=4.8"]
+
+[tool.setuptools.packages.find]
+include = ["aut_ui*"]
+
+[tool.setuptools.package-data]
+"aut_ui.review" = ["templates/**/*.html"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "ui_test_settings"
+pythonpath = [".", "tests"]
+testpaths = ["tests"]

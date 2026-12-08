@@ -63,6 +63,8 @@ class TranspileJob:
     # Rewrite kinds a backend may answer with. The worker adds `rust` when
     # the session can build, verify and serve one for these types.
     targets: list[str] = field(default_factory=lambda: [KIND_CATALYST, KIND_JAVA_UDF])
+    # Reviewer annotations of what the inputs hold (review.validate_annotations form).
+    annotations: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

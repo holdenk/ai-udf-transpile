@@ -7,6 +7,29 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Reviewer annotations beat string formats (2026-12-11)
+
+A reviewer's annotation for a parameter wins over a format set with
+`ai_udf_transpile.annotate` or learned from samples; without this the learned
+format replaced it, so the approved tests were not the tests that ran. Those
+two stay outside the test digest, like samples. Not done: `string_formats`,
+`structuredStrings` and `minStringEvidence` in the test spec (it would stale
+existing approvals, and `maxExamples` is outside it too).
+
+### Where the approval gate meets claim tokens and shared rows (2026-12-11)
+
+Annotating a parked or provisional row now drops its claim token, so the
+superseded attempt cannot fail the restarted row. A failed `register_impl`
+restores the row with its tests, so it is not parked for lack of a test
+digest. Only a code-scope reject remembers the payload in `rejected_digests`
+(a tests-scope reject says the tests are insufficient, not that the payload
+is bad). A shared-table row's `code_digest` is recomputed, never trusted, so
+it cannot ride another UDF's approvals. Not done: the shared table's review
+stamps and approval rows are still trusted (only the origin is not); the
+rejection memory keys on `payload_digest`, which includes tolerance and
+captures, so a shared row with the rejected SQL and another tolerance is not
+recognised as rejected; and `requeue` is still not fenced by the claim token.
+
 ### String inputs need partyOnStrings; JSON draws keep the sampled keys (2026-12-11)
 
 With `partyOnStrings` off (the default), a string parameter drew only `NULL`.
@@ -228,6 +251,24 @@ format: known keys present or missing, values of an observed type or any JSON
 value, extra, prefixed and repeated keys. On by default
 (`structuredStrings`, `structured_strings=`). `string_formats={index: "json"}`
 names a format without samples.
+
+### Approve the tests, per project; annotations; review files; a UI (2026-12-08)
+
+Approval now says "these tests are sufficient" rather than "this rewrite is
+fine", so the backend can keep iterating on code a reviewer already covered.
+A decision is an append-only record (project, reviewer, reason, scope, the
+test digest of code + annotations + tolerance) and the gate serves a row only
+if the newest decision in the current project approves its current tests.
+The same code approved in another project is a signal, not an approval.
+`--scope code` keeps the old exact-payload sign-off. Input annotations (JSON
+fields, date patterns, numbers, enums, pinned examples) drive Hypothesis and
+reach the prompt. `python -m ai_udf_transpile.export` writes a per-project
+review file to check in; new confs `project` and `reviewFiles` select the
+project and import those files at `enable()`. SQLite and write-back
+(Iceberg/Parquet) store it all; Delta is browse only. New Django review UI in
+`ui/` (separate package, Django 5.2 LTS, optional Postgres for its own
+users). Not done: a Postgres catalog, a REST catalog, per-project cache rows
+(see BASIC_UI.md).
 
 ### Approval is pinned to the payload reviewed (2026-12-07)
 
