@@ -896,6 +896,7 @@ python -m ai_udf_transpile.approve --sqlite-path ... --reject 3fa2c1 --digest 9b
 ```python
 # Python: the full SHA-256, computed from the row you reviewed (not the CLI prefix)
 from ai_udf_transpile.catalog import payload_digest
+
 digest = payload_digest(row)  # row from catalog.awaiting_approval()
 catalog.approve(row.udf_key, "alice", expected_digest=digest)
 catalog.reject(row.udf_key, "alice", "drops the tz", expected_digest=digest)
