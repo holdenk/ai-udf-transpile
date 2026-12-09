@@ -300,9 +300,9 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
         parser.error("--sqlite-path (or $AI_UDF_TRANSPILE_SQLITE) is required")
     if args.reason and not args.reject:
         parser.error("--reason only applies with --reject")
-    if args.digest and len(args.approve or args.reject or []) != 1:
+    if args.digest is not None and len(args.approve or args.reject or []) != 1:
         parser.error("--digest needs exactly one key with --approve or --reject")
-    if args.digest and len(args.digest) < 16:
+    if args.digest is not None and len(args.digest) < 16:
         parser.error("--digest must be the 16 characters --list prints")
 
     from ai_udf_transpile.catalog.sqlite import SqliteCatalog
@@ -335,13 +335,13 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
                     status = 1
                     continue
                 digest = payload_digest(row)
-                if args.digest and not digest.startswith(args.digest.lower()):
+                if args.digest is not None and not digest.startswith(args.digest.lower()):
                     print(
                         f"unchanged {row.udf_key}: digest differs from {args.digest}; re-run --list", file=out
                     )
                     status = 1
                     continue
-                pin = digest if args.digest else None  # a digest fetched just now proves nothing
+                pin = digest if args.digest is not None else None  # a digest fetched just now proves nothing
                 if args.approve:
                     ok = catalog.approve(row.udf_key, reviewer, expected_digest=pin)
                 else:

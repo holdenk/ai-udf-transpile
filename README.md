@@ -882,11 +882,28 @@ are never gated. The CLI talks to the SQLite catalog; for `catalog=delta`,
 use `catalog.awaiting_approval()`, `catalog.approve(key, reviewer)`, and
 `catalog.reject(key, reviewer, reason)`, or `ai_udf_transpile.approve.review(catalog, reviewer=...)`.
 
-Approving and rejecting are pinned to what the reviewer saw. `--list` and the
-interactive view print a `digest` of the UDF and rewrite; `approve`/`reject`
-take `expected_digest=` and refuse a row whose payload changed since (a worker
-re-writing it while you read). In the CLI, `--approve KEY --digest <digest>`
-does the same for scripted review; the interactive loop does it for you.
+Approving and rejecting are pinned to what the reviewer saw only when you
+pass a digest; without one they act on the key alone. `--list` and the
+interactive view print a `digest` of the UDF and rewrite, and the interactive
+loop pins it for you. In scripts:
+
+```bash
+# CLI: the 16 characters --list prints; refused if the payload changed since
+python -m ai_udf_transpile.approve --sqlite-path ... --approve 3fa2c1 --digest 9b1d4e7a02c5f836
+python -m ai_udf_transpile.approve --sqlite-path ... --reject 3fa2c1 --digest 9b1d4e7a02c5f836 --reason "drops the tz"
+```
+
+```python
+# Python: the full SHA-256, computed from the row you reviewed (not the CLI prefix)
+from ai_udf_transpile.catalog import payload_digest
+digest = payload_digest(row)  # row from catalog.awaiting_approval()
+catalog.approve(row.udf_key, "alice", expected_digest=digest)
+catalog.reject(row.udf_key, "alice", "drops the tz", expected_digest=digest)
+```
+
+Both refuse (return `False` / exit 1) a row whose payload changed after you
+read it, e.g. a worker re-writing it. An empty `--digest` is an error, not "no
+digest".
 
 ## Tests
 
