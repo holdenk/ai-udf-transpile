@@ -50,6 +50,8 @@ def summary(row):
         "backend": row.backend,
         "model": row.model,
         "test_digest": row.test_digest,
+        "attempts": row.attempt_count,
+        "verification_retries": row.verification_retries,
         "reviewed_by": row.reviewed_by,
         "reviewed_at": row.reviewed_at,
         "updated_at": row.updated_at,

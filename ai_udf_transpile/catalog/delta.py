@@ -383,6 +383,7 @@ class DeltaCatalog:
         origin: Optional[str] = None,
         model: Optional[str] = None,
         result: Optional[TranspileResult] = None,
+        verification_failed: bool = False,  # no Delta column for it: accepted, ignored
         claim_token: Optional[str] = None,
     ) -> None:
         now = iso_now()

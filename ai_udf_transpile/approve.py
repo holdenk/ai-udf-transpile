@@ -168,8 +168,8 @@ def describe(
         f"tests     {tests}",
         f"signature ({params}) -> {row.return_type}",
         f"origin    {row.origin or '?'}  backend {row.backend or '?'}  model {row.model or '?'}",
-        f"attempts  {row.attempt_count}  tolerance {row.tolerance if row.tolerance is not None else 0}"
-        f"  verified-at {row.updated_at or '?'}",
+        f"attempts  {row.attempt_count}  verification retries {row.verification_retries}",
+        f"tolerance {row.tolerance if row.tolerance is not None else 0}  verified-at {row.updated_at or '?'}",
     ]
     reasons = [r for r in risk_flags(row, triggers) if r != "requireApproval=all"]
     lines.append("flags     " + ("; ".join(reasons) if reasons else "none (requireApproval=all)"))
