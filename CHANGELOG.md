@@ -7,6 +7,15 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Approval is pinned to the payload reviewed (2026-12-07)
+
+`approve`/`reject` took a `udf_key` alone, so a worker rewriting a parked row
+between the reviewer reading it and answering got the new payload approved
+unseen. Both now take `expected_digest` (`catalog.payload_digest(row)`, a
+SHA-256 of the UDF, its rewrite and tolerance), checked inside `BEGIN IMMEDIATE`
+on SQLite and pinned on the payload columns on Delta. The interactive review
+loop passes it every time; `approve --digest` does it for scripted review.
+
 ### Opt-in cluster-safe sampling transport (2026-12-03)
 
 Real-row sampling has executors write sample rows straight into the driver's

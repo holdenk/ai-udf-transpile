@@ -340,16 +340,18 @@ class WritebackCatalog:
     def awaiting_approval(self) -> list[CacheRow]:
         return self._staging.awaiting_approval()
 
-    def approve(self, udf_key: str, reviewer: str) -> bool:
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool:
         # The approved row is publish-ready; append it to the shared table
         # (threshold permitting) so other readers see the sign-off too.
-        if not self._staging.approve(udf_key, reviewer):
+        if not self._staging.approve(udf_key, reviewer, expected_digest=expected_digest):
             return False
         self._maybe_flush()
         return True
 
-    def reject(self, udf_key: str, reviewer: str, reason: str = "") -> bool:
-        return self._staging.reject(udf_key, reviewer, reason)
+    def reject(
+        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
+    ) -> bool:
+        return self._staging.reject(udf_key, reviewer, reason, expected_digest=expected_digest)
 
     def note_verified(self, udf_key: str) -> None:
         self._staging.mark_publish_ready(udf_key)
