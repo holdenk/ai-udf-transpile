@@ -1852,12 +1852,17 @@ def hypothesis_check(
     samples: Optional[list] = None,
     tolerance: float = 0.0,
     party_on_strings: bool = False,
+    min_string_evidence: int = 0,
 ) -> tuple[bool, Optional[str]]:
     """Return (ok, error). Analysis failure / mismatch → (False, msg). Never raises to the worker.
 
     ``party_on_strings`` invents string values. Off by default: a declared
     string may be a date, JSON, or a number, and invented text is not
     evidence. Real sampled rows still run either way.
+
+    ``min_string_evidence`` (0 = off) fails the check when a string
+    parameter was compared on fewer rows than this. A row counts when both
+    sides returned a value and that parameter was not NULL.
     """
     rejected = rejected_rewrite(result)
     if rejected:
@@ -1910,6 +1915,8 @@ def hypothesis_check(
         return False, f"{type(exc).__name__}: {exc}"
     mismatch: list[str] = []
     py_successes = [0]  # a rewrite is only verified if python succeeds somewhere
+    string_indexes = [i for i, t in enumerate(input_types) if t.strip().lower() == "string"]
+    string_evidence = {i: 0 for i in string_indexes}  # rows compared, per string param
     # (args, python value, python exception). SQL runs later, ~100 rows per job.
     queued: list[tuple[tuple, Any, Optional[BaseException]]] = []
     example_count = 0
@@ -1933,6 +1940,9 @@ def hypothesis_check(
         if not _representable(sql_value, return_type):
             mismatch.append(f"sql result {sql_value!r} does not fit {return_type} on {args!r}")
             return
+        for i in string_indexes:
+            if args[i] is not None:
+                string_evidence[i] += 1
         if not _within_tolerance(py_value, sql_value, tolerance):
             mismatch.append(f"mismatch on {args!r}: python={py_value!r} sql={sql_value!r}")
 
@@ -2116,6 +2126,12 @@ def hypothesis_check(
     _log_timing()
     if mismatch:
         return False, mismatch[0]
+    for i, count in string_evidence.items():
+        if min_string_evidence > 0 and count < min_string_evidence:
+            return False, (
+                f"string parameter {i} was compared on {count} rows where both sides returned "
+                f"a value and it was not NULL; need at least {min_string_evidence}"
+            )
     if py_successes[0] == 0:
         # python raised on EVERY example (e.g. a boto3/KMS UDF in an
         # environment without credentials): under "python raise + sql value

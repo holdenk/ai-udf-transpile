@@ -102,6 +102,12 @@ values only with `spark.sql.experimental.aiUdfTranspile.partyOnStrings`;
 real samples always run. A string UDF verified with neither samples nor
 `partyOnStrings` logs a warning: it was checked only on `NULL`.
 
+`spark.sql.experimental.aiUdfTranspile.minStringEvidence` (default 0 = off)
+turns that into a failure. Verification fails when a string parameter was
+compared on fewer than this many rows, where a row counts only if Python
+returned a value, the rewrite returned a value, and that parameter was not
+`NULL`.
+
 ## Judging a row
 
 | Python | rewrite | verdict |
@@ -162,7 +168,8 @@ it, it is probably not pulling its weight.
   `partyOnStrings`, and even then random text rarely hits a parser's valid
   inputs.
 - **Python raises → anything goes.** A UDF that raises on most inputs gives
-  the gate little to compare. Service-calling UDFs in an environment
+  the gate little to compare; set `minStringEvidence` to fail a string UDF
+  whose inputs mostly make Python raise. Service-calling UDFs in an environment
   that cannot reach the service are the extreme case; gate them with
   `requireApproval=network`.
 - **Doubles** draw float32 values; float64-only behavior is reached only

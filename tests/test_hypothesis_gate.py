@@ -196,3 +196,41 @@ def test_strategies_generate_null_zero_and_text():
     assert find(_strategy_for("string", party_on_strings=True), lambda v: isinstance(v, str) and len(v) > 3)
     assert find(_strategy_for("bigint"), lambda v: v == 0) == 0
     assert find(_strategy_for("boolean"), lambda v: v is False) is False
+
+
+def _check_evidence(sql, samples, spark, **kwargs):
+    return hypothesis_check(
+        source_text=BACKWARDS_PY,
+        captures={},
+        result=_sql(sql),
+        input_types=["string"],
+        return_type="string",
+        spark=spark,
+        max_examples=1,
+        samples=samples,
+        **kwargs,
+    )
+
+
+# min_string_evidence rejects a string UDF that was compared on no non-NULL string row.
+def test_min_string_evidence_rejects_without_samples(spark):
+    ok, err = _check_evidence("reverse(_udf_param_0)", None, spark)
+    assert ok, err
+    ok, err = _check_evidence("reverse(_udf_param_0)", None, spark, min_string_evidence=3)
+    assert not ok
+    assert "string parameter 0 was compared on 0 rows" in (err or "")
+    assert "at least 3" in (err or "")
+
+
+# min_string_evidence passes once enough sampled rows are compared.
+def test_min_string_evidence_passes_with_enough_samples(spark):
+    samples = [("abc",), ("hello",), ("x y",)]
+    ok, err = _check_evidence("reverse(_udf_param_0)", samples, spark, min_string_evidence=3)
+    assert ok, err
+
+
+# A real mismatch is reported ahead of the evidence message.
+def test_mismatch_wins_over_min_string_evidence(spark):
+    ok, err = _check_evidence("_udf_param_0", [("abc",)], spark, min_string_evidence=5)
+    assert not ok
+    assert "mismatch on" in (err or "")
