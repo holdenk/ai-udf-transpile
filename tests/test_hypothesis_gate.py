@@ -327,3 +327,52 @@ def test_unknown_string_format_returns_error(spark):
     )
     assert not ok
     assert "unknown string format: yaml" in (err or "")
+
+
+# A json annotation in the catalog makes the worker's verification generate JSON with no samples.
+def test_catalog_annotation_drives_generation_without_samples(spark, tmp_path):
+    from ai_udf_transpile.catalog.sqlite import SqliteCatalog
+    from ai_udf_transpile.worker import process_row
+
+    source = (
+        "import json\ndef size(p: str) -> str:\n    return None if p is None else str(len(json.loads(p)))\n"
+    )
+    sql = "CASE WHEN _udf_param_0 IS NULL THEN NULL ELSE '0' END"
+
+    class WrongBackend:
+        name = "stub"
+
+        def run(self, job, sandbox):
+            return _sql(sql)
+
+    def verdict(annotate_json):
+        catalog = SqliteCatalog(tmp_path / f"{annotate_json}.sqlite")
+        catalog.insert_pending(
+            udf_key="k",
+            source_text=source,
+            param_names=["p"],
+            input_types=["string"],
+            input_categories=["string"],
+            return_type="string",
+            spark_version="test",
+            closure_fingerprint="",
+            captures={},
+        )
+        if annotate_json:
+            catalog.set_string_format("k", 0, "json")
+        verdicts = []
+
+        def verify(**kwargs):
+            verdicts.append(hypothesis_check(**kwargs))
+            return verdicts[-1]
+
+        assert catalog.claim("k", "stub")
+        process_row(catalog, catalog.get("k"), WrongBackend(), spark=spark, verify_fn=verify)
+        catalog.close()
+        return verdicts[0]
+
+    ok, err = verdict(False)
+    assert ok, err
+    ok, err = verdict(True)
+    assert not ok
+    assert "mismatch on" in (err or "")

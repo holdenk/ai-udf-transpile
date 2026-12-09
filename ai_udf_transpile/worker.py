@@ -173,6 +173,11 @@ def process_row(
             samples = catalog.samples_for(key)
         except Exception:
             logger.debug("samples_for failed for %s", key[:12], exc_info=True)
+        string_formats: dict[int, str] = {}
+        try:
+            string_formats = catalog.string_formats_for(key)
+        except Exception:
+            logger.debug("string_formats_for failed for %s", key[:12], exc_info=True)
         # A gpu_kernel result comes back gpu_kernel only if its kernel also
         # matched on a GPU; otherwise it is the java_udf it contains.
         ok, err = verify_result(
@@ -189,6 +194,7 @@ def process_row(
             party_on_strings=party_on_strings,
             min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
             structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
+            string_formats=string_formats,
         )
         if ok:
             if (

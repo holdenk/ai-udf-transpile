@@ -272,6 +272,11 @@ def register_impl(
             samples = catalog.samples_for(key)
         except Exception:
             pass
+        string_formats: dict[int, str] = {}
+        try:
+            string_formats = catalog.string_formats_for(key)
+        except Exception:
+            pass
         # gpu_kernel: the java class is checked here, the kernel on a GPU. A
         # kernel that cannot be checked (no RAPIDS, gpuKernel off) or that
         # fails is dropped with a warning and the row is stored as java_udf.
@@ -290,6 +295,7 @@ def register_impl(
             party_on_strings=conf.get_bool(conf.PARTY_ON_STRINGS, spark, False),
             min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
             structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
+            string_formats=string_formats,
         )
         if not ok:
             existing = catalog.get(key)

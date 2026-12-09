@@ -823,6 +823,23 @@ also when the rewrite is queued. With the inline worker, verification can
 start before any rows land; run the UDF once more (or use a standalone
 worker) if you want the first verification to see them.
 
+## Annotating string formats
+
+When every sampled value of a string parameter is a JSON object or a
+`k=v&k=v` query string, verification draws that parameter in the same
+format. With no samples (or samples of one odd shape), name the format
+yourself in the SQLite catalog:
+
+```
+python -m ai_udf_transpile.annotate --sqlite-path /tmp/ai_udf_transpile.sqlite list
+python -m ai_udf_transpile.annotate --sqlite-path ... set 3fa2c1 0 json    # key prefix, parameter index, json|query
+python -m ai_udf_transpile.annotate --sqlite-path ... clear 3fa2c1 0
+```
+
+An annotation wins over detection and applies the next time the UDF is
+verified; it does not requeue a rewrite that is already served. SQLite and
+write-back catalogs store annotations; `catalog=delta` refuses them.
+
 ## Manual approval
 
 Hypothesis is weakest exactly where UDFs get interesting: string columns

@@ -95,7 +95,8 @@ number, text, list, nested object), and sometimes adds an unknown key. A
 query draw mixes known, `x`-prefixed and random keys, repeats keys, and
 leaves values empty. About one draw in four is `NULL`. These are the inputs
 that tell `get_json_object` or a regex from the Python parser. Callers can
-name a format per parameter (`string_formats={index: "json"}`), which works
+name a format per parameter (`string_formats={index: "json"}`, stored in the
+catalog by `python -m ai_udf_transpile.annotate`), which works
 without samples and generates documents with random keys.
 
 **Every input must fit its column.** A value the column cannot hold is not

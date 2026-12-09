@@ -7,6 +7,14 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Annotate the format of a string parameter (2026-12-09)
+
+`python -m ai_udf_transpile.annotate set <key-prefix> <index> json|query` stores
+a format per UDF and string parameter in the SQLite catalog (`list` and
+`clear` too). The worker and `register_impl` pass it to verification as
+`string_formats`, so a UDF with no samples still gets valid JSON or query
+strings drawn. The Delta catalog refuses annotations.
+
 ### Opt-in minimum of real string comparisons (2026-12-09)
 
 Verification passed a string UDF once Python succeeded on any one row, even an

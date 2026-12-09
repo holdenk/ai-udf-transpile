@@ -384,6 +384,15 @@ class WritebackCatalog:
     def samples_for(self, udf_key: str, limit: int = 32) -> list[list]:
         return self._staging.samples_for(udf_key, limit)
 
+    def set_string_format(self, udf_key: str, index: int, format_name: str) -> None:
+        self._staging.set_string_format(udf_key, index, format_name)
+
+    def clear_string_format(self, udf_key: str, index: int) -> bool:
+        return self._staging.clear_string_format(udf_key, index)
+
+    def string_formats_for(self, udf_key: str) -> dict[int, str]:
+        return self._staging.string_formats_for(udf_key)
+
     @property
     def path(self) -> str:
         return self._staging.path

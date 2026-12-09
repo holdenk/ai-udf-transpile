@@ -143,10 +143,10 @@ def describe(row: CacheRow, catalog: Any = None, *, triggers: Any = None) -> str
     return "\n".join(lines)
 
 
-def resolve(rows: list[CacheRow], prefix: str) -> CacheRow:
+def resolve(rows: list[CacheRow], prefix: str, kind: str = "row awaiting approval") -> CacheRow:
     matches = [row for row in rows if row.udf_key.startswith(prefix)]
     if not matches:
-        raise KeyError(f"no row awaiting approval matches {prefix!r}")
+        raise KeyError(f"no {kind} matches {prefix!r}")
     if len(matches) > 1:
         raise KeyError(f"{prefix!r} is ambiguous ({len(matches)} rows); give more of the key")
     return matches[0]

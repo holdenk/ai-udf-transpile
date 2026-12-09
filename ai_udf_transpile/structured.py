@@ -21,6 +21,7 @@ from hypothesis.strategies import SearchStrategy
 
 FORMAT_JSON = "json"
 FORMAT_QUERY = "query"
+STRING_FORMATS = (FORMAT_JSON, FORMAT_QUERY)
 
 # Nested objects are described two levels deep: top-level keys and their children.
 _MAX_SHAPE_DEPTH = 2
