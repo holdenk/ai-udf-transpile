@@ -188,6 +188,7 @@ def process_row(
             tolerance=tolerance,
             party_on_strings=party_on_strings,
             min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
+            structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
         )
         if ok:
             if (

@@ -15,6 +15,17 @@ all-`NULL` row, and a row where Python raises is never compared. New
 fewer than N rows where both sides returned a value and that parameter was
 not `NULL`. A real mismatch is still reported first.
 
+### Random string draws follow the sampled format (2026-12-09)
+
+Random text makes a JSON or query-string parser raise, and a row where Python
+raises is never compared, so a wrong rewrite verified on same-shape samples.
+When every sampled value of a string parameter is a JSON object or a
+`k=v&k=v` string, Hypothesis now draws that parameter as documents of the
+format: known keys present or missing, values of an observed type or any JSON
+value, extra, prefixed and repeated keys. On by default
+(`structuredStrings`, `structured_strings=`). `string_formats={index: "json"}`
+names a format without samples.
+
 ### Approval is pinned to the payload reviewed (2026-12-07)
 
 `approve`/`reject` took a `udf_key` alone, so a worker rewriting a parked row

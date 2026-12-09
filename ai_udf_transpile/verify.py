@@ -1839,6 +1839,59 @@ def _within_tolerance(py_value: Any, sql_value: Any, tolerance: float) -> bool:
         return False
 
 
+def _string_formats(
+    input_types: list[str],
+    samples: Optional[list],
+    string_formats: Optional[dict[int, str]],
+    structured_strings: bool,
+) -> dict[int, str]:
+    """Format ("json" / "query") per string parameter index that has one.
+
+    An explicit entry in ``string_formats`` wins; otherwise the format is
+    detected from the parameter's sampled values.
+    """
+    from ai_udf_transpile.structured import detect_format
+
+    if not structured_strings:
+        return {}
+    formats: dict[int, str] = {}
+    for i, spark_type in enumerate(input_types):
+        if spark_type.strip().lower() != "string":
+            continue
+        format_name = (string_formats or {}).get(i)
+        if format_name is None:
+            format_name = detect_format(_sampled_values(samples, i, len(input_types)))
+        if format_name is not None:
+            formats[i] = format_name
+    return formats
+
+
+def _sampled_values(samples: Optional[list], index: int, arity: int) -> list:
+    """Sampled values of parameter ``index`` from the rows that have ``arity`` values."""
+    values: list = []
+    for sample in samples or []:
+        try:
+            row = tuple(sample)
+        except TypeError:
+            continue
+        if len(row) == arity:
+            values.append(row[index])
+    return values
+
+
+def _structured_string_strategy(
+    format_name: str, samples: Optional[list], index: int, arity: int
+) -> SearchStrategy[Any]:
+    """Mostly documents of ``format_name`` shaped like the sampled values, sometimes NULL."""
+    from hypothesis import strategies as st
+
+    from ai_udf_transpile.structured import infer_shape, strategy_for_format
+
+    shape = infer_shape(_sampled_values(samples, index, arity), format_name)
+    documents = strategy_for_format(format_name, shape)
+    return st.one_of(documents, documents, documents, st.none())
+
+
 def hypothesis_check(
     *,
     source_text: str,
@@ -1853,6 +1906,8 @@ def hypothesis_check(
     tolerance: float = 0.0,
     party_on_strings: bool = False,
     min_string_evidence: int = 0,
+    structured_strings: bool = True,
+    string_formats: Optional[dict[int, str]] = None,
 ) -> tuple[bool, Optional[str]]:
     """Return (ok, error). Analysis failure / mismatch → (False, msg). Never raises to the worker.
 
@@ -1863,6 +1918,11 @@ def hypothesis_check(
     ``min_string_evidence`` (0 = off) fails the check when a string
     parameter was compared on fewer rows than this. A row counts when both
     sides returned a value and that parameter was not NULL.
+
+    ``structured_strings`` draws a string parameter as JSON or a query string
+    when its sampled values all have that format (``string_formats`` names
+    the format of a parameter index explicitly, and wins over detection). It
+    applies whether or not ``party_on_strings`` is set.
     """
     rejected = rejected_rewrite(result)
     if rejected:
@@ -1912,6 +1972,14 @@ def hypothesis_check(
     except VerifyFailed as exc:
         # e.g. register_impl input_types with an unknown simple string;
         # the docstring says never raises.
+        return False, f"{type(exc).__name__}: {exc}"
+    try:
+        for i, format_name in _string_formats(
+            input_types, samples, string_formats, structured_strings
+        ).items():
+            strategies[i] = _structured_string_strategy(format_name, samples, i, len(input_types))
+    except ValueError as exc:
+        # e.g. an unknown name in string_formats; the docstring says never raises.
         return False, f"{type(exc).__name__}: {exc}"
     mismatch: list[str] = []
     py_successes = [0]  # a rewrite is only verified if python succeeds somewhere

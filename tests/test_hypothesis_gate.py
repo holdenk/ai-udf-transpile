@@ -212,6 +212,35 @@ def _check_evidence(sql, samples, spark, **kwargs):
     )
 
 
+JSON_PLAN_PY = (
+    "import json\n"
+    "def plan(payload: str) -> str:\n"
+    '    v = json.loads(payload)["plan"]\n'
+    "    return None if v is None else str(v)\n"
+)
+JSON_PLAN_BAD_SQL = "get_json_object(_udf_param_0, '$.plan')"
+QUERY_UTM_PY = (
+    "def utm_source(qs: str) -> str:\n"
+    '    return dict(kv.split("=") for kv in qs.split("&")).get("utm_source")\n'
+)
+QUERY_UTM_BAD_SQL = "regexp_extract(_udf_param_0, 'utm_source=([^&]*)', 1)"
+JSON_SAMPLES = [('{"plan": "pro", "seats": 3}',), ('{"plan": "free"}',)]
+QUERY_SAMPLES = [("utm_source=google&utm_medium=cpc",), ("utm_medium=email&utm_source=news",)]
+
+
+def _check_structured(source, sql, return_type, samples, spark, **kwargs):
+    return hypothesis_check(
+        source_text=source,
+        captures={},
+        result=_sql(sql),
+        input_types=["string"],
+        return_type=return_type,
+        spark=spark,
+        samples=samples,
+        **kwargs,
+    )
+
+
 # min_string_evidence rejects a string UDF that was compared on no non-NULL string row.
 def test_min_string_evidence_rejects_without_samples(spark):
     ok, err = _check_evidence("reverse(_udf_param_0)", None, spark)
@@ -234,3 +263,67 @@ def test_mismatch_wins_over_min_string_evidence(spark):
     ok, err = _check_evidence("_udf_param_0", [("abc",)], spark, min_string_evidence=5)
     assert not ok
     assert "mismatch on" in (err or "")
+
+
+# Random JSON draws expose a wrong get_json_object rewrite that same-shape samples never do.
+def test_wrong_json_rewrite_rejected_by_structured_draws(spark):
+    ok, err = _check_structured(JSON_PLAN_PY, JSON_PLAN_BAD_SQL, "string", JSON_SAMPLES, spark)
+    assert not ok
+    assert "mismatch on" in (err or "")
+
+
+# With structured_strings off the same wrong JSON rewrite passes.
+def test_wrong_json_rewrite_passes_without_structured_draws(spark):
+    ok, err = _check_structured(
+        JSON_PLAN_PY, JSON_PLAN_BAD_SQL, "string", JSON_SAMPLES, spark, structured_strings=False
+    )
+    assert ok, err
+
+
+# Random query-string draws expose a wrong regexp rewrite that same-shape samples never do.
+def test_wrong_query_rewrite_rejected_by_structured_draws(spark):
+    ok, err = _check_structured(QUERY_UTM_PY, QUERY_UTM_BAD_SQL, "string", QUERY_SAMPLES, spark)
+    assert not ok
+    assert "mismatch on" in (err or "")
+
+
+# With structured_strings off the same wrong query-string rewrite passes.
+def test_wrong_query_rewrite_passes_without_structured_draws(spark):
+    ok, err = _check_structured(
+        QUERY_UTM_PY, QUERY_UTM_BAD_SQL, "string", QUERY_SAMPLES, spark, structured_strings=False
+    )
+    assert ok, err
+
+
+# A correct query-string rewrite still verifies with structured draws on.
+def test_correct_query_rewrite_verifies_with_structured_draws(spark):
+    ok, err = _check_structured(
+        'def has_utm(qs: str) -> bool:\n    return None if qs is None else "utm_source=" in qs\n',
+        "contains(_udf_param_0, 'utm_source=')",
+        "boolean",
+        QUERY_SAMPLES,
+        spark,
+    )
+    assert ok, err
+
+
+# An explicit format with no samples generates JSON, so a wrong key-count rewrite is rejected.
+def test_explicit_json_format_without_samples_rejects_wrong_rewrite(spark):
+    source = (
+        "import json\ndef size(p: str) -> str:\n    return None if p is None else str(len(json.loads(p)))\n"
+    )
+    sql = "CASE WHEN _udf_param_0 IS NULL THEN NULL ELSE '0' END"
+    ok, err = _check_structured(source, sql, "string", None, spark)
+    assert ok, err
+    ok, err = _check_structured(source, sql, "string", None, spark, string_formats={0: "json"})
+    assert not ok
+    assert "mismatch on" in (err or "")
+
+
+# An unknown name in string_formats is returned as an error, not raised.
+def test_unknown_string_format_returns_error(spark):
+    ok, err = _check_structured(
+        BACKWARDS_PY, "reverse(_udf_param_0)", "string", None, spark, string_formats={0: "yaml"}
+    )
+    assert not ok
+    assert "unknown string format: yaml" in (err or "")

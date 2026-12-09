@@ -34,6 +34,9 @@ PARTY_ON_STRINGS = PREFIX + "partyOnStrings"
 # many rows where both sides returned a value and that parameter was not NULL.
 # 0 keeps the check off.
 MIN_STRING_EVIDENCE = PREFIX + "minStringEvidence"
+# Draw string values in the JSON / query-string format learned from the
+# sampled rows (sometimes with a missing key or a nested value).
+STRUCTURED_STRINGS = PREFIX + "structuredStrings"
 # Absolute numeric tolerance used while checking a rewrite, and the loosest
 # tested tolerance a cached rewrite may have and still be served.
 TOLERANCE = PREFIX + "tolerance"
@@ -105,6 +108,7 @@ DEFAULTS: dict[str, str] = {
     AI_REPRESENTATION: "source",
     PARTY_ON_STRINGS: "false",
     MIN_STRING_EVIDENCE: "0",
+    STRUCTURED_STRINGS: "true",
     TOLERANCE: "0",
     MAX_RETRIES: "3",
     FAIL_COOLDOWN: "86400",
