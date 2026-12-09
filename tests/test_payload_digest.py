@@ -115,6 +115,14 @@ def test_cli_digest_flag(tmp_path):
     )
 
 
+def test_cli_refuses_an_empty_digest_rather_than_dropping_the_guard(tmp_path):
+    path = tmp_path / "c.sqlite"
+    parked_row(path)
+    with pytest.raises(SystemExit):
+        approve.main(["--sqlite-path", str(path), "--approve", "k", "--digest", ""], out=io.StringIO())
+    assert SqliteCatalog(path).get("k").status == AWAITING_APPROVAL
+
+
 def test_cli_digest_must_be_the_printed_length(tmp_path):
     with pytest.raises(SystemExit):
         approve.main(["--sqlite-path", str(tmp_path / "c.sqlite"), "--approve", "k", "--digest", "9"])
@@ -137,7 +145,13 @@ def test_delta_review_pins_the_digested_row():
     from ai_udf_transpile.catalog.delta import DeltaCatalog
 
     row = CacheRow(
-        udf_key="k", status=AWAITING_APPROVAL, catalyst_sql="a + 1", updated_at="t0", impl_binary=b"\x01"
+        udf_key="k",
+        status=AWAITING_APPROVAL,
+        catalyst_sql="a + 1",
+        updated_at="t0",
+        impl_binary=b"\x01",
+        tolerance=0.1,
+        target_kind="sql",
     )
     sql: list[str] = []
     cat = DeltaCatalog.__new__(DeltaCatalog)
@@ -151,3 +165,11 @@ def test_delta_review_pins_the_digested_row():
     [update] = sql
     assert "updated_at <=> 't0'" in update and "catalyst_sql <=> 'a + 1'" in update
     assert "sha2(impl_binary, 256) <=> '" in update
+    assert "tolerance <=> CAST('0.1' AS DOUBLE)" in update and "target_kind <=> 'sql'" in update
+    for col in ("source_text", "input_types", "return_type", "captures_json"):
+        assert f"{col} <=> " in update
+
+    sql.clear()
+    row.tolerance = None
+    cat.approve("k", "alice", expected_digest=payload_digest(row))
+    assert "tolerance <=> NULL" in sql[0]

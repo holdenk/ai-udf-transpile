@@ -444,9 +444,9 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
         parser.error("--sqlite-path (or $AI_UDF_TRANSPILE_SQLITE) is required")
     if args.reason and not (args.approve or args.reject):
         parser.error("--reason only applies with --approve or --reject")
-    if args.digest and len(args.approve or args.reject or []) != 1:
+    if args.digest is not None and len(args.approve or args.reject or []) != 1:
         parser.error("--digest needs exactly one key with --approve or --reject")
-    if args.digest and len(args.digest) < 16:
+    if args.digest is not None and len(args.digest) < 16:
         parser.error("--digest must be the 16 characters --list prints")
 
     from ai_udf_transpile.catalog.sqlite import SqliteCatalog
@@ -488,14 +488,14 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
                     continue
                 digest = payload_digest(row)
                 shown = row.test_digest if args.scope == SCOPE_TESTS else digest
-                if args.digest and not (shown or "").startswith(args.digest.lower()):
+                if args.digest is not None and not (shown or "").startswith(args.digest.lower()):
                     print(
                         f"unchanged {row.udf_key}: digest differs from {args.digest}; re-run --list", file=out
                     )
                     status = 1
                     continue
                 # A digest fetched just now proves nothing; tests scope pins its own digest.
-                pin = digest if args.digest and args.scope == SCOPE_CODE else None
+                pin = digest if args.digest is not None and args.scope == SCOPE_CODE else None
                 ok = decide(
                     catalog,
                     row.udf_key,

@@ -506,8 +506,16 @@ class DeltaCatalog:
                 ("impl_source", before.impl_source),
                 ("impl_class", before.impl_class),
                 ("impl_entry", before.impl_entry),
+                ("target_kind", before.target_kind),
+                ("source_text", before.source_text),
+                ("input_types", dumps(before.input_types)),
+                ("return_type", before.return_type),
+                ("captures_json", dumps(before.captures)),
             )
         )
+        # Every field payload_digest covers: upsert_success can rewrite them under the same udf_key.
+        tolerance = "NULL" if before.tolerance is None else f"CAST('{before.tolerance!r}' AS DOUBLE)"
+        pin += f" AND tolerance <=> {tolerance}"
         self.spark.sql(
             f"""
             UPDATE {self.table}
