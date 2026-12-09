@@ -123,7 +123,13 @@ def test_delta_review_pins_the_digested_row():
     from ai_udf_transpile.catalog.delta import DeltaCatalog
 
     row = CacheRow(
-        udf_key="k", status=AWAITING_APPROVAL, catalyst_sql="a + 1", updated_at="t0", impl_binary=b"\x01"
+        udf_key="k",
+        status=AWAITING_APPROVAL,
+        catalyst_sql="a + 1",
+        updated_at="t0",
+        impl_binary=b"\x01",
+        tolerance=0.1,
+        target_kind="sql",
     )
     sql: list[str] = []
     cat = DeltaCatalog.__new__(DeltaCatalog)
@@ -137,3 +143,9 @@ def test_delta_review_pins_the_digested_row():
     [update] = sql
     assert "updated_at <=> 't0'" in update and "catalyst_sql <=> 'a + 1'" in update
     assert "sha2(impl_binary, 256) <=> '" in update
+    assert "tolerance <=> CAST('0.1' AS DOUBLE)" in update and "target_kind <=> 'sql'" in update
+
+    sql.clear()
+    row.tolerance = None
+    cat.approve("k", "alice", expected_digest=payload_digest(row))
+    assert "tolerance <=> NULL" in sql[0]

@@ -487,8 +487,12 @@ class DeltaCatalog:
                 ("impl_source", before.impl_source),
                 ("impl_class", before.impl_class),
                 ("impl_entry", before.impl_entry),
+                ("target_kind", before.target_kind),
             )
         )
+        # The rest of payload_digest is fixed by udf_key; tolerance is not.
+        tolerance = "NULL" if before.tolerance is None else f"CAST('{before.tolerance!r}' AS DOUBLE)"
+        pin += f" AND tolerance <=> {tolerance}"
         self.spark.sql(
             f"""
             UPDATE {self.table}
