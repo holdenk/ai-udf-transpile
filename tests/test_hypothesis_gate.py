@@ -196,3 +196,127 @@ def test_strategies_generate_null_zero_and_text():
     assert find(_strategy_for("string", party_on_strings=True), lambda v: isinstance(v, str) and len(v) > 3)
     assert find(_strategy_for("bigint"), lambda v: v == 0) == 0
     assert find(_strategy_for("boolean"), lambda v: v is False) is False
+
+
+JSON_PLAN_PY = (
+    "import json\n"
+    "def plan(payload: str) -> str:\n"
+    '    v = json.loads(payload)["plan"]\n'
+    "    return None if v is None else str(v)\n"
+)
+QUERY_UTM_PY = (
+    "def utm_source(qs: str) -> str:\n"
+    '    return dict(kv.split("=") for kv in qs.split("&")).get("utm_source")\n'
+)
+JSON_SAMPLES = [('{"plan": "pro", "seats": 3}',), ('{"plan": "free"}',)]
+QUERY_SAMPLES = [("utm_source=google&utm_medium=cpc",), ("utm_medium=email&utm_source=news",)]
+
+
+def _check_with_samples(source, sql, return_type, samples, spark, **kwargs):
+    return hypothesis_check(
+        source_text=source,
+        captures={},
+        result=_sql(sql),
+        input_types=["string"],
+        return_type=return_type,
+        spark=spark,
+        max_examples=1,
+        samples=samples,
+        **kwargs,
+    )
+
+
+# A wrong JSON rewrite is rejected although every sampled row has the same shape.
+def test_wrong_json_rewrite_rejected_with_homogeneous_samples(spark):
+    ok, err = _check_with_samples(
+        JSON_PLAN_PY, "get_json_object(_udf_param_0, '$.plan')", "string", JSON_SAMPLES, spark
+    )
+    assert not ok
+    assert "mismatch on" in (err or "")
+    assert "python=" in (err or "")
+
+
+# Without sample mutation the same wrong JSON rewrite passes: only the mutants catch it.
+def test_wrong_json_rewrite_passes_without_sample_mutation(spark):
+    ok, err = _check_with_samples(
+        JSON_PLAN_PY,
+        "get_json_object(_udf_param_0, '$.plan')",
+        "string",
+        JSON_SAMPLES,
+        spark,
+        mutate_samples=False,
+    )
+    assert ok, err
+
+
+# A wrong query-string rewrite is rejected with homogeneous samples and no invented strings.
+def test_wrong_query_rewrite_rejected_with_homogeneous_samples(spark):
+    ok, err = _check_with_samples(
+        QUERY_UTM_PY,
+        "regexp_extract(_udf_param_0, 'utm_source=([^&]*)', 1)",
+        "string",
+        QUERY_SAMPLES,
+        spark,
+        party_on_strings=False,
+    )
+    assert not ok
+    assert "mismatch on" in (err or "")
+
+
+# Without sample mutation the same wrong query-string rewrite passes: only the mutants catch it.
+def test_wrong_query_rewrite_passes_without_sample_mutation(spark):
+    ok, err = _check_with_samples(
+        QUERY_UTM_PY,
+        "regexp_extract(_udf_param_0, 'utm_source=([^&]*)', 1)",
+        "string",
+        QUERY_SAMPLES,
+        spark,
+        mutate_samples=False,
+    )
+    assert ok, err
+
+
+# A correct rewrite still verifies when query-string samples are mutated.
+def test_correct_query_rewrite_verifies_with_sample_mutation(spark):
+    ok, err = _check_with_samples(
+        'def has_utm(qs: str) -> bool:\n    return None if qs is None else "utm_source=" in qs\n',
+        "contains(_udf_param_0, 'utm_source=')",
+        "boolean",
+        QUERY_SAMPLES,
+        spark,
+    )
+    assert ok, err
+
+
+# min_string_evidence rejects a string UDF that was compared on no non-NULL string row.
+def test_min_string_evidence_rejects_without_samples(spark):
+    ok, err = _check_with_samples(BACKWARDS_PY, "reverse(_udf_param_0)", "string", None, spark)
+    assert ok, err
+    ok, err = _check_with_samples(
+        BACKWARDS_PY, "reverse(_udf_param_0)", "string", None, spark, min_string_evidence=3
+    )
+    assert not ok
+    assert "string parameter 0 was compared on 0 rows" in (err or "")
+    assert "at least 3" in (err or "")
+
+
+# min_string_evidence passes once enough sampled rows are compared.
+def test_min_string_evidence_passes_with_enough_samples(spark):
+    ok, err = _check_with_samples(
+        BACKWARDS_PY,
+        "reverse(_udf_param_0)",
+        "string",
+        [("abc",), ("hello",), ("x y",)],
+        spark,
+        min_string_evidence=3,
+    )
+    assert ok, err
+
+
+# A real mismatch is reported ahead of the evidence message.
+def test_mismatch_wins_over_min_string_evidence(spark):
+    ok, err = _check_with_samples(
+        BACKWARDS_PY, "_udf_param_0", "string", [("abc",)], spark, min_string_evidence=5
+    )
+    assert not ok
+    assert "mismatch on" in (err or "")

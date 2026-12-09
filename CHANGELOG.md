@@ -7,6 +7,16 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Structured strings no longer verify on one lucky row (2026-12-09)
+
+A wrong rewrite of a UDF over JSON or a query string could verify: random
+strings make the parser raise (never compared), and a few sampled rows of one
+shape never hit a missing key, a nested value or a prefixed key. When every
+sampled value is a JSON object or a `k=v&k=v` string, the gate now also runs
+deterministic variants of those rows (`mutateSamples`, on by default). New
+`minStringEvidence` (default 0, off) fails a string parameter compared on
+fewer than N non-`NULL` rows where both sides returned a value.
+
 ### Approval is pinned to the payload reviewed (2026-12-07)
 
 `approve`/`reject` took a `udf_key` alone, so a worker rewriting a parked row

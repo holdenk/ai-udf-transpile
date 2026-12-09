@@ -288,6 +288,8 @@ def register_impl(
             samples=samples,
             tolerance=tolerance,
             party_on_strings=conf.get_bool(conf.PARTY_ON_STRINGS, spark, False),
+            min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
+            mutate_samples=conf.get_bool(conf.MUTATE_SAMPLES, spark, True),
         )
         if not ok:
             existing = catalog.get(key)

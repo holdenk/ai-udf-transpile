@@ -1839,6 +1839,41 @@ def _within_tolerance(py_value: Any, sql_value: Any, tolerance: float) -> bool:
         return False
 
 
+_MAX_MUTANT_ROWS = 3  # sampled rows mutated per string parameter
+_MAX_MUTANTS_PER_PARAM = 40
+
+
+def _structured_mutants(rows: list[tuple], index: int) -> list[tuple]:
+    """Variants of sampled rows that change only string parameter ``index``.
+
+    Active when every sampled value of the parameter is JSON or a query
+    string (see ``structured.detect_format``). Takes a few sampled rows with
+    distinct values and interleaves their mutants, so a cut at the cap keeps
+    every row's variants. Each variant copies the whole row, so the other
+    parameters stay realistic.
+    """
+    from ai_udf_transpile.structured import detect_format, mutate
+
+    format_name = detect_format(row[index] for row in rows)
+    if format_name is None:
+        return []
+    chosen: dict[str, tuple] = {}
+    for row in rows:
+        if row[index] is not None and row[index] not in chosen and len(chosen) < _MAX_MUTANT_ROWS:
+            chosen[row[index]] = row
+    per_row = [(row, mutate(text, format_name)) for text, row in chosen.items()]
+    out: list[tuple] = []
+    seen: set[tuple] = set()
+    for rank in range(max((len(variants) for _, variants in per_row), default=0)):
+        for row, variants in per_row:
+            if rank < len(variants):
+                mutant = row[:index] + (variants[rank],) + row[index + 1 :]
+                if mutant not in seen:
+                    seen.add(mutant)
+                    out.append(mutant)
+    return out[:_MAX_MUTANTS_PER_PARAM]
+
+
 def hypothesis_check(
     *,
     source_text: str,
@@ -1852,12 +1887,21 @@ def hypothesis_check(
     samples: Optional[list] = None,
     tolerance: float = 0.0,
     party_on_strings: bool = False,
+    min_string_evidence: int = 0,
+    mutate_samples: bool = True,
 ) -> tuple[bool, Optional[str]]:
     """Return (ok, error). Analysis failure / mismatch → (False, msg). Never raises to the worker.
 
     ``party_on_strings`` invents string values. Off by default: a declared
     string may be a date, JSON, or a number, and invented text is not
     evidence. Real sampled rows still run either way.
+
+    ``min_string_evidence`` (0 = off) fails the check when a string
+    parameter was compared on fewer rows than this. A row counts when both
+    sides returned a value and that parameter was not NULL.
+
+    ``mutate_samples`` adds variants of sampled JSON / query-string rows (a
+    dropped key, a nested value, a prefixed key) to the explicit examples.
     """
     rejected = rejected_rewrite(result)
     if rejected:
@@ -1910,6 +1954,8 @@ def hypothesis_check(
         return False, f"{type(exc).__name__}: {exc}"
     mismatch: list[str] = []
     py_successes = [0]  # a rewrite is only verified if python succeeds somewhere
+    string_indexes = [i for i, t in enumerate(input_types) if t.strip().lower() == "string"]
+    string_evidence = {i: 0 for i in string_indexes}  # rows compared, per string param
     # (args, python value, python exception). SQL runs later, ~100 rows per job.
     queued: list[tuple[tuple, Any, Optional[BaseException]]] = []
     example_count = 0
@@ -1933,6 +1979,9 @@ def hypothesis_check(
         if not _representable(sql_value, return_type):
             mismatch.append(f"sql result {sql_value!r} does not fit {return_type} on {args!r}")
             return
+        for i in string_indexes:
+            if args[i] is not None:
+                string_evidence[i] += 1
         if not _within_tolerance(py_value, sql_value, tolerance):
             mismatch.append(f"mismatch on {args!r}: python={py_value!r} sql={sql_value!r}")
 
@@ -2014,6 +2063,10 @@ def hypothesis_check(
                 continue
             if len(values) == arity:
                 examples.append(values)
+        if mutate_samples:
+            sampled_rows = list(examples)
+            for i in string_indexes:
+                examples.extend(_structured_mutants(sampled_rows, i))
         for i, spark_type in enumerate(input_types):
             stype = spark_type.strip().lower()
             if stype == "string" and party_on_strings:
@@ -2116,6 +2169,12 @@ def hypothesis_check(
     _log_timing()
     if mismatch:
         return False, mismatch[0]
+    for i, count in string_evidence.items():
+        if min_string_evidence > 0 and count < min_string_evidence:
+            return False, (
+                f"string parameter {i} was compared on {count} rows where both sides returned "
+                f"a value and it was not NULL; need at least {min_string_evidence}"
+            )
     if py_successes[0] == 0:
         # python raised on EVERY example (e.g. a boto3/KMS UDF in an
         # environment without credentials): under "python raise + sql value

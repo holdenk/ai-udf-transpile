@@ -187,6 +187,8 @@ def process_row(
             samples=samples,
             tolerance=tolerance,
             party_on_strings=party_on_strings,
+            min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
+            mutate_samples=conf.get_bool(conf.MUTATE_SAMPLES, spark, True),
         )
         if ok:
             if (

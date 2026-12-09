@@ -102,6 +102,23 @@ values only with `spark.sql.experimental.aiUdfTranspile.partyOnStrings`;
 real samples always run. A string UDF verified with neither samples nor
 `partyOnStrings` logs a warning: it was checked only on `NULL`.
 
+Two more guards cover structured strings (JSON, `k=v&k=v` query strings):
+
+- **Sample mutation** (`mutateSamples`, on by default). When every sampled
+  value of a string parameter is a JSON object or a query string, the gate
+  also runs deterministic variants of a few sampled rows
+  ([`structured.py`](../ai_udf_transpile/structured.py)): a dropped key, a
+  null / nested / boolean / numeric / empty / listed value, a duplicate key,
+  an unknown key; for query strings a dropped pair, an empty value, a
+  prefixed key (`xutm_source=`), a repeated key, a reversed order. Samples are
+  usually all one shape, and these are the inputs that expose a wrong rewrite.
+  The other parameters keep the values of the sampled row.
+- **Minimum evidence** (`minStringEvidence`, default 0 = off). Verification
+  fails when a string parameter was compared on fewer than this many rows,
+  where a row counts only if Python returned a value, the rewrite returned a
+  value, and that parameter was not `NULL`. One all-`NULL` row no longer
+  stands in for evidence when you set it.
+
 ## Judging a row
 
 | Python | rewrite | verdict |
@@ -160,7 +177,10 @@ it, it is probably not pulling its weight.
   built-in, or draw reaches will pass.
 - **Strings** are only as good as the real samples, unless you turn on
   `partyOnStrings`, and even then random text rarely hits a parser's valid
-  inputs.
+  inputs. Sample mutation covers only JSON objects and query strings; other
+  formats (dates, CSV, XML) get no variants. Rows where Python raises are
+  never compared, so set `minStringEvidence` to fail a UDF whose string
+  inputs mostly make Python raise.
 - **Python raises → anything goes.** A UDF that raises on most inputs gives
   the gate little to compare. Service-calling UDFs in an environment
   that cannot reach the service are the extreme case; gate them with
