@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS cache (
     error TEXT,
     hypothesis_passed INTEGER,
     attempt_count INTEGER NOT NULL DEFAULT 0,
+    verification_retries INTEGER NOT NULL DEFAULT 0,
     failed_at TEXT,
     claimed_at TEXT,
     created_at TEXT,
@@ -188,6 +189,7 @@ def _row_from_sql(raw: sqlite3.Row) -> CacheRow:
         hypothesis_passed=None if hyp is None else bool(hyp),
         tolerance=(None if "tolerance" not in keys or raw["tolerance"] is None else float(raw["tolerance"])),
         attempt_count=int(raw["attempt_count"] or 0),
+        verification_retries=int(raw["verification_retries"] or 0),
         failed_at=raw["failed_at"],
         claimed_at=raw["claimed_at"],
         created_at=raw["created_at"],
@@ -240,6 +242,10 @@ class SqliteCatalog:
                 self._conn.execute("ALTER TABLE cache ADD COLUMN reviewed_by TEXT")
             if "reviewed_at" not in cols:
                 self._conn.execute("ALTER TABLE cache ADD COLUMN reviewed_at TEXT")
+            if "verification_retries" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE cache ADD COLUMN verification_retries INTEGER NOT NULL DEFAULT 0"
+                )
             for column in ("code_digest", "test_digest", "test_spec_json"):
                 if column not in cols:
                     self._conn.execute(f"ALTER TABLE cache ADD COLUMN {column} TEXT")
@@ -480,9 +486,12 @@ class SqliteCatalog:
         origin: Optional[str] = None,
         model: Optional[str] = None,
         result: Optional[TranspileResult] = None,
+        verification_failed: bool = False,
     ) -> None:
         """Failed rows keep the rejected candidate: a decline produced nothing,
-        but a rewrite that failed Hypothesis is half the story."""
+        but a rewrite that failed Hypothesis is half the story.
+
+        ``verification_failed`` counts it in ``verification_retries``."""
         now = iso_now()
         with self._lock:
             self._conn.execute(
@@ -494,6 +503,7 @@ class SqliteCatalog:
                     claimed_at = NULL,
                     hypothesis_passed = 0,
                     publish_ready = 0,
+                    verification_retries = verification_retries + ?,
                     origin = COALESCE(?, origin),
                     model = COALESCE(?, model),
                     target_kind = COALESCE(?, target_kind),
@@ -506,6 +516,7 @@ class SqliteCatalog:
                 (
                     error,
                     now,
+                    int(verification_failed),
                     origin,
                     model,
                     result.kind if result else None,
@@ -829,7 +840,8 @@ class SqliteCatalog:
                 (project, code_digest, dumps(annotations), author, created_at, iso_now() if synced else None),
             )
             self._conn.execute(
-                "UPDATE cache SET status = 'pending', attempt_count = 0, claimed_at = NULL, error = NULL, "
+                "UPDATE cache SET status = 'pending', attempt_count = 0, verification_retries = 0, "
+                "claimed_at = NULL, error = NULL, "
                 "publish_ready = 0, test_digest = NULL, test_spec_json = NULL, updated_at = ? "
                 "WHERE code_digest = ? AND status IN (?, 'provisional')",
                 (iso_now(), code_digest, AWAITING_APPROVAL),

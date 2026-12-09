@@ -766,6 +766,18 @@ after `maxRetries` (default 3). Transient `BackendError` failures (CLI crashes,
 timeouts, rate limits) instead retry immediately during that initial burst and
 become eligible again after each cooldown; they are never cached permanently.
 
+Two counters per row say what the tries were. `attempt_count` is how many
+times a worker claimed the row (it is what `maxRetries` checks).
+`verification_retries` is how many of those got an AI rewrite back that
+verification rejected (Hypothesis, the static checks, or the reconstruction
+smoke test); declines, backend errors, a rewrite that does not compile and a
+human payload failing re-verification are not counted. Both show
+in `approve --list`, the UI row page and `/api/rows`, and in
+`docs/EXAMPLES_TRANSPILED.md` (the next regeneration; the checked-in copy
+predates the second counter). `verification_retries` is local to the
+catalog that ran the worker (the shared write-back table carries successes
+only) and restarts with the budget when annotations change.
+
 ## Real-row sampling
 
 Off by default. Hypothesis is weakest on string, map, timestamp and array

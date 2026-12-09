@@ -119,6 +119,9 @@ class CacheRow:
     # row predates the column and was checked exactly (tolerance 0).
     tolerance: Optional[float] = None
     attempt_count: int = 0
+    # Attempts where the AI produced a rewrite and verification rejected it (declines and
+    # backend errors do not count). Local only: the shared write-back table carries successes.
+    verification_retries: int = 0
     failed_at: Optional[str] = None
     claimed_at: Optional[str] = None
     created_at: Optional[str] = None
@@ -224,6 +227,7 @@ class Catalog(Protocol):
         origin: Optional[str] = None,
         model: Optional[str] = None,
         result: Optional[TranspileResult] = None,
+        verification_failed: bool = False,
     ) -> None: ...
 
     def upsert_success(

@@ -158,8 +158,10 @@ def process_row(
             else None
         )
 
-        def fail(error: str, **kw: Any) -> None:
+        def fail(error: str, *, verification_failed: bool = False, **kw: Any) -> None:
             if origin != "manifest":
+                if verification_failed and origin != "human":  # a human payload is not an AI answer
+                    kw["verification_failed"] = True
                 catalog.mark_failed(key, error, origin=origin, **kw)
                 return
             catalog.fail_seed(project, cdigest)
@@ -167,7 +169,7 @@ def process_row(
 
         rejected = rejected_rewrite(result) or _rust_refusal(spark, result, row) or unasked
         if rejected:
-            fail(rejected, model=model or _reported_model(backend), result=result)
+            fail(rejected, model=model or _reported_model(backend), result=result, verification_failed=True)
             logger.info("transpile rejected key=%s: %s", key[:12], rejected)
             return
         if (
@@ -275,7 +277,7 @@ def process_row(
                     return_type=row.return_type,
                 )
             if smoke_err:
-                fail(smoke_err, model=model)
+                fail(smoke_err, model=model, verification_failed=True)
                 logger.info("transpile failed (reconstruction) key=%s: %s", key[:12], smoke_err)
                 return
             fresh = catalog.get(key)
@@ -302,7 +304,7 @@ def process_row(
                 result.kind,
             )
             return
-        fail(err or "hypothesis failed", model=model, result=result)
+        fail(err or "hypothesis failed", model=model, result=result, verification_failed=True)
         logger.info("transpile failed key=%s origin=%s: %s", key[:12], origin, err)
     except BackendDecline as exc:
         try:

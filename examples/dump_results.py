@@ -310,7 +310,10 @@ def _ai_section(row: CacheRow) -> list[str]:
     label = row.origin or row.backend or "never claimed"
     if row.model:
         label = f"{label} / {row.model}"
-    tail = f" (attempt_count={row.attempt_count}, hypothesis_passed={row.hypothesis_passed})"
+    tail = (
+        f" (attempt_count={row.attempt_count}, verification_retries={row.verification_retries},"
+        f" hypothesis_passed={row.hypothesis_passed})"
+    )
     if row.status == "success":
         if row.target_kind == KIND_GPU_KERNEL:
             return [
@@ -539,7 +542,9 @@ def dump_targets(spark: SparkSession, targets_dir: str, out_path: str, backend: 
         "speedup vs the interpreted python UDF); Rust only runs inside Comet, so its",
         "number is Comet's. No perf = not benched, or python raises on the bench sample.",
         "Java listings retain the model's source; Janino fallback can accept generic",
-        "declarations that the JDK compiler rejects.",
+        "declarations that the JDK compiler rejects. `attempt_count` is how many times a",
+        "worker claimed the row; `verification_retries` is how many of those got an AI",
+        "rewrite that verification rejected (declines and backend errors are not counted).",
         "",
         "| UDF | python | SQL | Java | Rust |",
         "|---|---|---|---|---|",

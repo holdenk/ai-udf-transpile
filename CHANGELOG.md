@@ -7,6 +7,18 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### `verification_retries` next to `attempt_count` (2026-12-09)
+
+`attempt_count` mixed every worker claim: declines, CLI crashes and rewrites
+that failed verification all looked the same. The new `verification_retries`
+counts only attempts where the AI answered and verification rejected the
+rewrite (a rewrite that fails to compile is not counted: the compile error
+cannot be told apart from a missing javac). Shown in `approve --list`, the UI row page, `/api/rows` and the
+generated `docs/EXAMPLES_TRANSPILED.md` (after its next regeneration).
+SQLite column added by migration; Delta accepts and ignores it; the
+write-back table does not carry it. Not done: a counter for performance
+regressions (`regress.py` stays report-only).
+
 ### Approve the tests, per project; annotations; review files; a UI (2026-12-08)
 
 Approval now says "these tests are sufficient" rather than "this rewrite is

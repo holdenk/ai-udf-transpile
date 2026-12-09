@@ -334,11 +334,17 @@ def test_unknown_row_is_404(reader_client, parked):
     assert reader_client.get("/api/rows/nope").status_code == 404
 
 
+def test_row_page_shows_both_counters(reader_client, parked):
+    parked._conn.execute("UPDATE cache SET attempt_count = 3, verification_retries = 2 WHERE udf_key = 'k'")
+    assert "3 (verification retries: 2" in reader_client.get("/row/k/").content.decode()
+
+
 def test_api(reader_client, parked):
     row = parked.get("k")
     listed = reader_client.get("/api/rows", {"status": "awaiting_approval", "limit": "5"}).json()
     [item] = listed["rows"]
     assert item["udf_key"] == "k" and item["test_digest"] == row.test_digest
+    assert (item["attempts"], item["verification_retries"]) == (row.attempt_count, 0)
     assert listed["counts"] == {"awaiting_approval": 1}
     assert reader_client.get("/api/rows", {"status": "failed"}).json() == {
         "rows": [],

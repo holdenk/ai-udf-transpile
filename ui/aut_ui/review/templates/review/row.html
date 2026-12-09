@@ -7,6 +7,7 @@
 <p><code>{{ row.signature }}</code></p>
 <table>
 <tr><th>origin</th><td>{{ row.origin|default:"?" }} (backend {{ row.backend|default:"?" }}, model {{ row.model|default:"?" }})</td></tr>
+<tr><th>attempts</th><td>{{ row.attempts }} (verification retries: {{ row.verification_retries }}, where the AI answered and verification rejected it)</td></tr>
 <tr><th>flags</th><td>{% if row.flags %}{{ row.flags|join:"; " }}{% else %}none{% endif %}</td></tr>
 <tr><th>test digest</th><td><code>{{ row.test_digest|default:"none recorded (legacy row)" }}</code></td></tr>
 <tr><th>payload digest</th><td><code>{{ row.payload_digest }}</code></td></tr>
