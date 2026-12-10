@@ -15,8 +15,10 @@ _udf_param_1 + _udf_param_2` for `tpcds_in_quarter`, which is wrong twice: on
 returns `None`, and `start_moy + span` overflows bigint where Python's int does
 not. No built-in example reached either case: a row had one non-NULL param or
 none NULL, and the type's min and max sat last in each param's list, past the
-160-row cap for three bigints. Cross-param examples now take `NULL` as a value
-of every param, and the integer edges come first.
+160-row cap for three bigints. Each param now also gets three rows with it
+`NULL` beside the first value combos of the others, ahead of the full combos,
+and the integer edges come first. Combos with fewer than two values (they
+repeat a one-param example) no longer spend the cap.
 
 ### ANSI mode is required, not just recommended (2026-12-10)
 

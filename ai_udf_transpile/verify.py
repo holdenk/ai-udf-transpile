@@ -8,6 +8,7 @@ import contextlib
 import functools
 import importlib
 import inspect
+import itertools
 import linecache
 import logging
 import math
@@ -1789,6 +1790,8 @@ def _representable(value: Any, return_type: str) -> bool:
 
 
 _MAX_EXPLICIT_EXAMPLES = 160
+# Per param: rows with it NULL and the first value combos of the others.
+_PARTIAL_NULL_ROWS = 3
 
 
 def _diagonal_combos(sizes: list[int]) -> Iterator[tuple[int, ...]]:
@@ -2163,11 +2166,22 @@ def hypothesis_check(
             # NULL beside real values in other params: a rewrite whose 3VL
             # differs from python's guards (false AND NULL is false; python
             # returns None) only shows when some, not all, params are NULL.
-            per_param = [p if p == [None] else [None, *p] for p in per_param]
+            # A few rows per param, ahead of the full combos so the cap keeps
+            # them, but few enough that it keeps those combos too.
+            for i in range(arity):
+                others = [p for j, p in enumerate(per_param) if j != i]
+                for combo in itertools.islice(_diagonal_combos([len(p) for p in others]), _PARTIAL_NULL_ROWS):
+                    picked = iter(p[idx] for p, idx in zip(others, combo))
+                    values = tuple(None if j == i else next(picked) for j in range(arity))
+                    if sum(v is not None for v in values) >= 2:
+                        examples.append(values)
             for combo in _diagonal_combos([len(p) for p in per_param]):
                 if len(examples) >= _MAX_EXPLICIT_EXAMPLES:
                     break
-                examples.append(tuple(per_param[i][idx] for i, idx in enumerate(combo)))
+                values = tuple(per_param[i][idx] for i, idx in enumerate(combo))
+                if sum(v is not None for v in values) < 2:
+                    continue  # one value: a one-param example above
+                examples.append(values)
         return examples[:_MAX_EXPLICIT_EXAMPLES]
 
     check = _run
