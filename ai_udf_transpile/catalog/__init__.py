@@ -130,6 +130,10 @@ class CacheRow:
     # whenever a new payload is written: a fresh rewrite needs a fresh review.
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
+    # Local SQLite only: payload_digest of every payload a reviewer here
+    # rejected. Kept across retries, unlike reviewed_*, so the shared table
+    # cannot serve a rejected payload back. Not a shared-table column.
+    rejected_digests: list[str] = field(default_factory=list)
 
     def reconstructable(self) -> bool:
         if self.status != "success":

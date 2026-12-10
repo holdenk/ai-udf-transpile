@@ -7,6 +7,17 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### A rewrite rejected here stays rejected after a retry (2026-12-10)
+
+With a write-back table, a reader's rejection of a shared rewrite held only
+while its local row still carried that candidate and its review stamp. Once
+the cooldown let the UDF retry, a failed retry wrote its own candidate over
+the rejected one, and a passing retry cleared the stamp, so the next lookup
+served the rejected payload from the shared table again. `reject()` now also
+records the rejected payload's digest in a local `rejected_digests` column
+that retries leave alone, and the shared-table fallthrough refuses any row
+whose payload digest is in it.
+
 ### ANSI mode is required, not just recommended (2026-12-10)
 
 `enable()` used to warn and carry on when `spark.sql.ansi.enabled` was off.
