@@ -38,7 +38,7 @@ from ai_udf_transpile import conf, enable, shutdown  # noqa: E402
 from ai_udf_transpile.backends import get_backend  # noqa: E402
 from ai_udf_transpile.catalog import CacheRow, infra_failure  # noqa: E402
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog, _row_from_sql  # noqa: E402
-from ai_udf_transpile.targets import NO_RUST_SUFFIX  # noqa: E402
+from ai_udf_transpile.targets import excluded_kinds  # noqa: E402
 from ai_udf_transpile.worker import process_row  # noqa: E402
 
 KINDS = ("catalyst", "java_udf", "rust")
@@ -106,7 +106,7 @@ def main() -> int:
     sources: dict[str, CacheRow] = {}
     for raw in src._conn.execute("SELECT * FROM cache").fetchall():
         row = _row_from_sql(raw)
-        if not row.spark_version.endswith(NO_RUST_SUFFIX) and row.origin != "human":
+        if not excluded_kinds(row.spark_version) and row.origin != "human":
             sources.setdefault(row.udf_key, row)
     rows = sorted(sources.values(), key=lambda r: (_function_name(r.source_text), r.udf_key))
     if args.only:

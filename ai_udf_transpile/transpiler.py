@@ -9,10 +9,10 @@ import contextvars
 import logging
 import re
 import weakref
-from typing import Any, Iterator, List, Optional
+from typing import Any, Callable, Iterable, Iterator, List, Optional
 
 from ai_udf_transpile import conf
-from ai_udf_transpile.catalog import HIT, MISS, Catalog
+from ai_udf_transpile.catalog import AWAITING_APPROVAL, HIT, MISS, Catalog
 from ai_udf_transpile.keys import (
     canonical_source,
     closure_fingerprint,
@@ -21,7 +21,7 @@ from ai_udf_transpile.keys import (
     udf_function_ast,
     udf_key,
 )
-from ai_udf_transpile.targets import KIND_GPU_KERNEL, KIND_JAVA_UDF, KIND_RUST, NO_RUST_SUFFIX
+from ai_udf_transpile.targets import KIND_GPU_KERNEL, KIND_JAVA_UDF, KIND_RUST, twin_suffix
 from ai_udf_transpile.types import (
     input_categories,
     input_spark_types,
@@ -83,8 +83,8 @@ def served_kind(udf: Any) -> Optional[str]:
     """The rewrite kind a constructed ``UserDefinedFunction`` actually carries.
 
     Read from the served expression itself, not the catalog or the targets
-    conf: a gpu_kernel row can serve its java class, and a Rust row Comet
-    runs goes through its own function. None when not
+    conf: a gpu_kernel row can serve its java class, and a twin key can hold
+    a different kind than the main one. None when not
     transpiled; ``catalyst`` for SQL, or ``java_udf`` / ``gpu_kernel`` /
     ``rust`` when the expression calls a function this plugin registered.
     """
@@ -174,32 +174,86 @@ def _reconstruct_rust(row: Any, return_type: Any, spark: Any) -> Any:
     return F.expr(rustc.call_expr(compiled.name, row.input_types)).cast(return_type)
 
 
-_NO_RUST_ROUTING: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "ai_udf_no_rust_routing", default=False
+_TWIN_ROUTING: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "ai_udf_twin_routing", default=frozenset()
 )
 
 
 @contextlib.contextmanager
-def no_rust_routing() -> Iterator[None]:
-    """Resolve UDFs to their no-Rust twin key inside the block (the worker's
-    smoke test of a twin row must reconstruct that row, not the Rust one)."""
-    token = _NO_RUST_ROUTING.set(True)
+def twin_routing(excluded: Iterable[str]) -> Iterator[None]:
+    """Resolve UDFs to the twin key excluding these kinds inside the block (the
+    worker's smoke test of a twin row must reconstruct that row, not the main one)."""
+    token = _TWIN_ROUTING.set(_TWIN_ROUTING.get() | frozenset(excluded))
     try:
         yield
     finally:
-        _NO_RUST_ROUTING.reset(token)
+        _TWIN_ROUTING.reset(token)
 
 
-def _kind_unwanted(row: Any, spark: Any) -> bool:
-    """A served row of a kind this session's ``targets`` does not ask for.
+@contextlib.contextmanager
+def no_rust_routing() -> Iterator[None]:
+    with twin_routing({KIND_RUST}):
+        yield
 
-    A gpu_kernel row counts as java_udf, as in the worker. Rust rows are left
-    to ``_rust_elsewhere``: rust out of ``targets`` already routes to the twin.
+
+# Statuses whose row holds a payload that is served, or will be once checked
+# or approved. A failed or pending row's kind is no promise of the next one.
+_LIVE = frozenset({"success", "provisional", AWAITING_APPROVAL})
+
+
+def _unwanted_kind(row: Any, spark: Any) -> Optional[str]:
+    """The kind of ``row`` if this session would never serve it, else None.
+
+    Rust: this session cannot run it (any status, as before). Otherwise a live
+    row of a kind outside ``targets``; a gpu_kernel row counts as java_udf, as
+    in the worker.
     """
-    if row is None or not row.reconstructable() or row.target_kind == KIND_RUST:
-        return False
+    if row is None or not row.target_kind:
+        return None
+    if row.target_kind == KIND_RUST:
+        return KIND_RUST if _rust_elsewhere(row, spark) else None
+    if row.status not in _LIVE:
+        return None
     kind = KIND_JAVA_UDF if row.target_kind == KIND_GPU_KERNEL else row.target_kind
-    return kind not in conf.get_csv(conf.TARGETS, spark, conf.DEFAULTS[conf.TARGETS])
+    return None if kind in conf.get_csv(conf.TARGETS, spark, conf.DEFAULTS[conf.TARGETS]) else kind
+
+
+def _peek(catalog: Any, key: str, spark: Any) -> list[Any]:
+    """Side-effect-free reads of every row lookup could act on or serve for ``key``."""
+    local = catalog.get(key)
+    rows = [local]
+    # WritebackCatalog.get already returns the remote row when there is no
+    # local one. Behind a local row, lookup can still fall through to the
+    # remote, except when the local row is a success this session serves.
+    remote = getattr(catalog, "remote_success", None)
+    if local is not None and callable(remote):
+        if not (local.status == "success" and _unwanted_kind(local, spark) is None):
+            rows.append(remote(key))
+    return rows
+
+
+def route_key(catalog: Any, spark: Any, version: str, key_of: Callable[[str], str]) -> tuple[str, str]:
+    """The (spark_version, key) this session serves and fills a UDF under.
+
+    The cache key has no kind, so a row this session would never serve (Rust
+    it cannot run, or a kind outside its targets) sends it to a twin key
+    whose spark_version excludes that kind, with its own rewrite. The other
+    row is never touched: decided on side-effect-free reads, before lookup,
+    which may park a row for approval or re-queue it.
+    """
+    excluded = set(_TWIN_ROUTING.get())
+    while True:
+        twin_version = version + twin_suffix(excluded)
+        key = key_of(twin_version)
+        found = None
+        for row in _peek(catalog, key, spark):
+            kind = _unwanted_kind(row, spark)
+            if kind is not None and kind not in excluded:
+                found = kind
+                break
+        if found is None:
+            return twin_version, key
+        excluded.add(found)
 
 
 def _rust_elsewhere(row: Any, spark: Any) -> bool:
@@ -320,28 +374,18 @@ def get_transpiler_class() -> type[Any]:
                     return None
                 source = canonical_source(function_ast)
                 fingerprint = closure_fingerprint(captures)
-                version = _spark_version(spark)
-                key = udf_key(source, params, in_types, out_type, version, fingerprint)
                 catalog = get_catalog()
                 if catalog is None:
                     return None
-                # A Rust row this session cannot run (no Comet, no target) gets
-                # a twin key with its own SQL/Java rewrite rather than pin the
-                # UDF to Python here. Decided on a side-effect-free read, before
-                # lookup: lookup may park the row for approval or re-queue it,
-                # and a session that never serves the row must not change it.
-                peek = catalog.get(key)
-                if _NO_RUST_ROUTING.get() or (peek is not None and _rust_elsewhere(peek, spark)):
-                    version += NO_RUST_SUFFIX
-                    key = udf_key(source, params, in_types, out_type, version, fingerprint)
-                    peek = catalog.get(key)
-                # A row of a kind this session's targets exclude (filled by a
-                # session that asked for another) is not served here, and,
-                # like the Rust case, not parked or re-queued by it either.
-                if _kind_unwanted(peek, spark):
-                    return None
+                version, key = route_key(
+                    catalog,
+                    spark,
+                    _spark_version(spark),
+                    lambda v: udf_key(source, params, in_types, out_type, v, fingerprint),
+                )
                 kind, row = catalog.lookup(key, spark=spark)
-                if kind == HIT and row is not None and not _kind_unwanted(row, spark):
+                # The kind check again: the row may have changed since route_key read it.
+                if kind == HIT and row is not None and _unwanted_kind(row, spark) is None:
                     try:
                         return _reconstruct_column(row, returnType, spark)
                     except Exception:
