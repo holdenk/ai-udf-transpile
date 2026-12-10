@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional
 
 from ai_udf_transpile import conf
 from ai_udf_transpile.catalog import (
+    AWAITING_APPROVAL,
     UNCHECKED_TOLERANCE,
     configured_tolerance,
     publish_verified,
@@ -170,6 +171,51 @@ def shutdown() -> None:
     conf.reset_runtime()
 
 
+def _overwrite_refusal(row: Any, result: TranspileResult) -> Optional[str]:
+    """Why register_impl must not replace this catalog row now; None if it may."""
+    if row is None:
+        return None
+    if row.status in {"running", "provisional"}:
+        # A worker (or another registration) owns the row until it finishes
+        # or claimTimeoutSeconds reclaims it.
+        return f"a transpile of this UDF is in flight (status={row.status}); retry once it finishes"
+    same_payload = (row.target_kind, row.catalyst_sql, row.impl_source, row.impl_class) == (
+        result.kind,
+        result.sql,
+        result.impl_source,
+        result.class_name,
+    )
+    # A different payload is a new candidate and clears the review, like any
+    # new payload. The same one would stand in for the reviewer: human rows
+    # are never gated.
+    if same_payload and row.status == AWAITING_APPROVAL:
+        return "this exact rewrite is awaiting approval; approve or reject it with ai_udf_transpile.approve"
+    if same_payload and row.status != "success" and row.reviewed_at:
+        return f"{row.reviewed_by or 'a reviewer'} rejected this exact rewrite"
+    return None
+
+
+def _restore_success(catalog: Any, row: Any) -> None:
+    """Put back a serving success that a failed registration replaced."""
+    catalog.upsert_success(
+        udf_key=row.udf_key,
+        source_text=row.source_text,
+        param_names=list(row.param_names),
+        input_types=list(row.input_types),
+        input_categories=list(row.input_categories),
+        return_type=row.return_type,
+        spark_version=row.spark_version,
+        closure_fingerprint=row.closure_fingerprint,
+        captures=dict(row.captures),
+        result=row.as_result(),
+        origin=row.origin or "unknown",
+        hypothesis_passed=row.hypothesis_passed,
+        tolerance=row.tolerance,
+        reviewed_by=row.reviewed_by,
+        reviewed_at=row.reviewed_at,
+    )
+
+
 def register_impl(
     spark: Any,
     func: Callable[..., Any],
@@ -257,6 +303,10 @@ def register_impl(
                 f"impl_source must define: {rust_signature(in_types, out_type)}"
             )
 
+    refusal = _overwrite_refusal(catalog.get(key), result)
+    if refusal:
+        raise ValueError(f"register_impl refused: {refusal}")
+
     hyp: Optional[bool] = None
     tolerance = configured_tolerance(spark) if verify else UNCHECKED_TOLERANCE
     if verify:
@@ -317,6 +367,12 @@ def register_impl(
             raise ValueError(f"register_impl Hypothesis failed: {err}")
         hyp = True
 
+    # Checked again: verification can take a while, and a worker may have
+    # claimed the row meanwhile.
+    previous = catalog.get(key)
+    refusal = _overwrite_refusal(previous, result)
+    if refusal:
+        raise ValueError(f"register_impl refused: {refusal}")
     # Hidden until promote_success below, regardless of verify: a concurrent
     # lookup must never observe a HIT before the reconstruction smoke test
     # has actually passed.
@@ -351,7 +407,12 @@ def register_impl(
         func=func,
     )
     if smoke_err:
-        catalog.mark_failed(key, smoke_err, origin=ORIGIN)
+        if previous is not None and previous.reconstructable():
+            # The rewrite that was serving stays: a replacement that fails
+            # reconstruction must not leave the key with nothing.
+            _restore_success(catalog, previous)
+        else:
+            catalog.mark_failed(key, smoke_err, origin=ORIGIN)
         raise ValueError(f"register_impl reconstruction failed: {smoke_err}")
     catalog.promote_success(key)
     if verify:
