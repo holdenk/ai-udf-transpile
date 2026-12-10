@@ -625,7 +625,7 @@ def test_hypothesis_check_syntax_error_in_source():
     assert "SyntaxError" in err
 
 
-def test_hypothesis_check_java_udf_without_binary_or_source():
+def test_hypothesis_check_java_udf_without_binary_or_source(ansi_session):
     result = TranspileResult(kind="java_udf", class_name="Foo")
     ok, err = hypothesis_check(
         source_text="def f(x: int) -> int:\n    return x",
@@ -633,13 +633,13 @@ def test_hypothesis_check_java_udf_without_binary_or_source():
         result=result,
         input_types=["bigint"],
         return_type="bigint",
-        spark=object(),
+        spark=ansi_session,
     )
     assert ok is False
     assert "no class/binary" in err
 
 
-def test_hypothesis_check_java_udf_compile_failure_reported():
+def test_hypothesis_check_java_udf_compile_failure_reported(ansi_session):
     result = TranspileResult(kind="java_udf", java_source="class Foo {}", class_name="Foo")
     ok, err = hypothesis_check(
         source_text="def f(x: int) -> int:\n    return x",
@@ -647,7 +647,7 @@ def test_hypothesis_check_java_udf_compile_failure_reported():
         result=result,
         input_types=["bigint"],
         return_type="bigint",
-        spark=object(),
+        spark=ansi_session,
     )
     assert ok is False
     assert "java_udf verify setup failed" in err

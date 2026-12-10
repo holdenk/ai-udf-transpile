@@ -104,6 +104,31 @@ def sqlite_path(tmp_path):
     return str(tmp_path / "ai_udf_transpile.sqlite")
 
 
+class _ConfOnlySession:
+    """A stand-in session with just the confs the plugin reads, ANSI on by default."""
+
+    def __init__(self, ansi: str | None = "true"):
+        self.values = {} if ansi is None else {"spark.sql.ansi.enabled": ansi}
+        self.conf = self
+
+    def get(self, key, default=None):
+        return self.values.get(key, default)
+
+    def set(self, key, value):
+        self.values[key] = str(value)
+
+
+@pytest.fixture
+def ansi_session():
+    """No JVM: for code paths that only check confs (e.g. ANSI) before their own fakes."""
+    return _ConfOnlySession()
+
+
+@pytest.fixture
+def non_ansi_session():
+    return _ConfOnlySession("false")
+
+
 @pytest.fixture(scope="session")
 def spark():
     _bootstrap_spark_home()
