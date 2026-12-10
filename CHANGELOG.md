@@ -7,6 +7,17 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Write-back readers agree on a key's newest row (2026-12-10)
+
+A reader picked a key's row from the shared table with `ORDER BY updated_at
+DESC LIMIT 1`, on one-second stamps. Two writers publishing in the same
+second tied, and which row a reader served depended on append order.
+Catalog stamps now carry microseconds (rows written before still sort
+correctly against them, and `parse_iso` reads both forms), and ties on
+`updated_at` break on `created_at`, then the payload columns, so every
+reader picks the same row. Writers with skewed clocks still order by their
+own clocks: a writer whose clock is behind can lose to an older row.
+
 ### register_impl no longer overwrites rows it should leave alone (2026-12-10)
 
 `register_impl` replaced the catalog row in any status. If its reconstruction

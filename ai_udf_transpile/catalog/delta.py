@@ -16,6 +16,7 @@ from ai_udf_transpile.catalog import (
     CacheRow,
     dumps,
     failure_retry_blocked,
+    iso_format,
     iso_now,
     loads_dict,
     loads_list,
@@ -24,6 +25,7 @@ from ai_udf_transpile.catalog import (
     rejection_error,
     require_digest,
     tolerance_serves,
+    utc_now,
 )
 from ai_udf_transpile.targets import TranspileResult
 
@@ -550,11 +552,9 @@ class DeltaCatalog:
         return self._review(udf_key, sets, reviewer, expected_digest)
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int:
-        from datetime import datetime, timedelta, timezone
+        from datetime import timedelta
 
-        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=timeout_seconds)).strftime(
-            "%Y-%m-%dT%H:%M:%S"
-        )
+        cutoff = iso_format(utc_now() - timedelta(seconds=timeout_seconds))
         now = iso_now()
         before = self.spark.sql(
             f"SELECT COUNT(*) AS n FROM {self.table} WHERE status IN ('running', 'provisional')"
