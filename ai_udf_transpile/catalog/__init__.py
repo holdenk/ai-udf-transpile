@@ -56,6 +56,12 @@ def publish_verified(catalog: Any, udf_key: str) -> None:
         note(udf_key)
 
 
+def require_digest(expected_digest: str) -> None:
+    """A review must name the payload the reviewer saw: ``payload_digest(row)``."""
+    if not expected_digest:
+        raise ValueError("approve/reject need expected_digest=payload_digest(row) of the row you reviewed")
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -252,11 +258,9 @@ class Catalog(Protocol):
 
     def awaiting_approval(self) -> list[CacheRow]: ...
 
-    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool: ...
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: str) -> bool: ...
 
-    def reject(
-        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
-    ) -> bool: ...
+    def reject(self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: str) -> bool: ...
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int: ...
 

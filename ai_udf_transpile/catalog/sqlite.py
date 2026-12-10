@@ -23,6 +23,7 @@ from ai_udf_transpile.catalog import (
     payload_digest,
     provisional_visible,
     rejection_error,
+    require_digest,
     tolerance_serves,
 )
 from ai_udf_transpile.targets import TranspileResult
@@ -555,11 +556,12 @@ class SqliteCatalog:
         udf_key: str,
         sql: str,
         args: tuple,
-        expected_digest: Optional[str],
+        expected_digest: str,
         *,
         remember_rejection: bool = False,
     ) -> bool:
-        """Run a review UPDATE; with a digest, only if the row still has the payload the reviewer saw."""
+        """Run a review UPDATE, only if the row still has the payload the reviewer saw."""
+        require_digest(expected_digest)
         with self._lock:
             # IMMEDIATE takes the write lock now, so no other process can swap the
             # payload between the digest check and the UPDATE.
@@ -567,8 +569,10 @@ class SqliteCatalog:
             try:
                 row = self._fetch(udf_key)
                 ok = (
-                    expected_digest is None or (row is not None and payload_digest(row) == expected_digest)
-                ) and self._conn.execute(sql, args).rowcount == 1
+                    row is not None
+                    and payload_digest(row) == expected_digest
+                    and self._conn.execute(sql, args).rowcount == 1
+                )
                 if ok and remember_rejection and row is not None:
                     # Outlives retries: a retry's new candidate replaces the row's
                     # payload and reviewed_* stamp, but this payload stays rejected.
@@ -586,7 +590,7 @@ class SqliteCatalog:
                     pass
                 raise
 
-    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool:
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: str) -> bool:
         """Serve a parked rewrite. Clears written_back_at so the approved row is re-published."""
         now = iso_now()
         sql = """
@@ -596,9 +600,7 @@ class SqliteCatalog:
             """
         return self._review(udf_key, sql, (reviewer, now, now, udf_key, AWAITING_APPROVAL), expected_digest)
 
-    def reject(
-        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
-    ) -> bool:
+    def reject(self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: str) -> bool:
         """Fail a parked rewrite (candidate kept). The normal cooldown/maxRetries apply."""
         now = iso_now()
         sql = """

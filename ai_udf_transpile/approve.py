@@ -341,11 +341,12 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
                     )
                     status = 1
                     continue
-                pin = digest if args.digest is not None else None  # a digest fetched just now proves nothing
+                # Without --digest the operator named only the key: pin the row
+                # resolved here, so a payload swapped since is still refused.
                 if args.approve:
-                    ok = catalog.approve(row.udf_key, reviewer, expected_digest=pin)
+                    ok = catalog.approve(row.udf_key, reviewer, expected_digest=digest)
                 else:
-                    ok = catalog.reject(row.udf_key, reviewer, args.reason, expected_digest=pin)
+                    ok = catalog.reject(row.udf_key, reviewer, args.reason, expected_digest=digest)
                 verb = "approved" if args.approve else "rejected"
                 print(f"{verb if ok else 'unchanged'} {row.udf_key}", file=out)
                 status = status if ok else 1

@@ -22,6 +22,7 @@ from ai_udf_transpile.catalog import (
     payload_digest,
     provisional_visible,
     rejection_error,
+    require_digest,
     tolerance_serves,
 )
 from ai_udf_transpile.targets import TranspileResult
@@ -488,11 +489,12 @@ class DeltaCatalog:
         ).collect()
         return [_row_from_spark(r) for r in rows]
 
-    def _review(self, udf_key: str, sets: str, reviewer: str, expected_digest: Optional[str]) -> bool:
+    def _review(self, udf_key: str, sets: str, reviewer: str, expected_digest: str) -> bool:
+        require_digest(expected_digest)
         before = self._select(udf_key)
         if before is None or before.status != AWAITING_APPROVAL:
             return False
-        if expected_digest is not None and payload_digest(before) != expected_digest:
+        if payload_digest(before) != expected_digest:
             return False
         now = iso_now()
         # Pin the row we digested: updated_at is only second-resolution, so pin the payload too.
@@ -529,12 +531,10 @@ class DeltaCatalog:
         after = self._select(udf_key)
         return after is not None and after.reviewed_by == reviewer and after.reviewed_at == now
 
-    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool:
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: str) -> bool:
         return self._review(udf_key, "status = 'success', error = NULL", reviewer, expected_digest)
 
-    def reject(
-        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
-    ) -> bool:
+    def reject(self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: str) -> bool:
         now = iso_now()
         sets = (
             f"status = 'failed', error = {_sql_str(rejection_error(reviewer, reason))}, "
