@@ -103,6 +103,50 @@ def test_null_semantics_mismatch_rejected(spark):
     assert "None" in (err or "")
 
 
+IN_RANGE = (
+    "def in_range(x: int, lo: int, hi: int) -> bool:\n"
+    "    if x is None or lo is None or hi is None:\n"
+    "        return None\n"
+    "    return lo <= x <= hi\n"
+)
+IN_QUARTER = (
+    "def tpcds_in_quarter(moy: int, start_moy: int, span: int) -> bool:\n"
+    "    if moy is None or start_moy is None or span is None:\n"
+    "        return None\n"
+    "    return start_moy <= moy <= start_moy + span\n"
+)
+
+
+def test_partial_null_three_valued_logic_rejected(spark):
+    # x=0, lo=1, hi=NULL: python returns None, SQL's false AND NULL is false.
+    # Random draws rarely land there, so max_examples=1 leaves it to the
+    # built-in cross-param examples.
+    sql = _sql("_udf_param_1 <= _udf_param_0 AND _udf_param_0 <= _udf_param_2")
+    ok, err = _check(IN_RANGE, sql, ["bigint"] * 3, "boolean", spark, max_examples=1)
+    assert not ok
+    assert "mismatch" in (err or "")
+
+
+def test_bigint_add_overflow_in_a_comparison_rejected(spark):
+    # The NULL-guarded rewrite still computes start_moy + span in bigint:
+    # (MAX, MAX, MAX) is True in python, but ANSI raises and non-ANSI wraps
+    # to -2 (false).
+    sql = _sql(
+        "CASE WHEN _udf_param_0 IS NULL OR _udf_param_1 IS NULL OR _udf_param_2 IS NULL THEN NULL "
+        "ELSE _udf_param_0 BETWEEN _udf_param_1 AND _udf_param_1 + _udf_param_2 END"
+    )
+    ok, err = _check(IN_QUARTER, sql, ["bigint"] * 3, "boolean", spark, max_examples=1)
+    assert not ok
+    assert "sql raised" in (err or "")
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    try:
+        ok, err = _check(IN_QUARTER, sql, ["bigint"] * 3, "boolean", spark, max_examples=1)
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+    assert not ok
+    assert "mismatch" in (err or "")
+
+
 def test_sql_raise_python_return_rejected(spark):
     # ANSI divide-by-zero raises where the Python UDF returns -1.
     ok, err = _check(SAFE_TEN_DIV, _sql("10 DIV _udf_param_0"), ["bigint"], "bigint", spark, 100)

@@ -1252,13 +1252,10 @@ def _int_examples_for(stype: str) -> list[int]:
     from ai_udf_transpile.sampling import BUILTIN_INT_EXAMPLES
 
     lo, hi = _INT_INPUT_RANGES[stype]
-    examples = [n for n in BUILTIN_INT_EXAMPLES if lo <= n <= hi]
-    # Each narrow type's own edges: where a rewrite's arithmetic overflows
-    # the input type (ANSI int + 1) but python's unbounded int does not.
-    for edge in (lo, hi):
-        if edge not in examples:
-            examples.append(edge)
-    return examples
+    # Each type's own edges: where a rewrite's arithmetic overflows the input
+    # type (ANSI int + 1) but python's unbounded int does not. First, so the
+    # capped cross-param combos reach edge pairs like (hi, hi) (start + span).
+    return [hi, lo] + [n for n in BUILTIN_INT_EXAMPLES if lo <= n <= hi and n not in (lo, hi)]
 
 
 def _decimal_examples_for(stype: str) -> list:
@@ -2163,6 +2160,10 @@ def hypothesis_check(
                     per_param.append(list(BUILTIN_TIMESTAMP_EXAMPLES))
                 else:
                     per_param.append([None])
+            # NULL beside real values in other params: a rewrite whose 3VL
+            # differs from python's guards (false AND NULL is false; python
+            # returns None) only shows when some, not all, params are NULL.
+            per_param = [p if p == [None] else [None, *p] for p in per_param]
             for combo in _diagonal_combos([len(p) for p in per_param]):
                 if len(examples) >= _MAX_EXPLICIT_EXAMPLES:
                     break

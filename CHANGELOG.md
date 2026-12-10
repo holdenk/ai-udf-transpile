@@ -7,6 +7,17 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Built-in examples mix NULLs and pair integer edges (2026-12-10)
+
+Verification accepted `_udf_param_1 <= _udf_param_0 AND _udf_param_0 <=
+_udf_param_1 + _udf_param_2` for `tpcds_in_quarter`, which is wrong twice: on
+`moy=0, start_moy=1, span=NULL` SQL's `false AND NULL` is `false` where Python
+returns `None`, and `start_moy + span` overflows bigint where Python's int does
+not. No built-in example reached either case: a row had one non-NULL param or
+none NULL, and the type's min and max sat last in each param's list, past the
+160-row cap for three bigints. Cross-param examples now take `NULL` as a value
+of every param, and the integer edges come first.
+
 ### ANSI mode is required, not just recommended (2026-12-10)
 
 `enable()` used to warn and carry on when `spark.sql.ansi.enabled` was off.
