@@ -257,8 +257,10 @@ class SqliteCatalog:
                 ),
             )
 
-    def claim(self, udf_key: str, backend: str) -> bool:
+    def claim(self, udf_key: str, backend: str) -> Optional[str]:
+        """CAS a pending row to running; the attempt's claim token, or None if not claimed."""
         now = iso_now()
+        token = uuid.uuid4().hex
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -273,10 +275,10 @@ class SqliteCatalog:
                         updated_at = ?
                     WHERE udf_key = ? AND status = 'pending'
                     """,
-                    (now, backend, uuid.uuid4().hex, now, udf_key),
+                    (now, backend, token, now, udf_key),
                 )
                 self._conn.execute("COMMIT")
-                return cur.rowcount == 1
+                return token if cur.rowcount == 1 else None
             except Exception:
                 try:
                     self._conn.execute("ROLLBACK")
@@ -348,18 +350,20 @@ class SqliteCatalog:
                 ),
             )
 
-    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
-        """Make a provisional row visible. No-op unless status is provisional."""
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool:
+        """Make a provisional row visible. No-op (False) unless status is provisional
+        and, with a token, the claim still holds the row."""
         now = iso_now()
         owned, owned_args = _owned(claim_token)
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 UPDATE cache SET status = 'success', claimed_at = NULL, claim_token = NULL, updated_at = ?
                 WHERE udf_key = ? AND status = 'provisional'"""
                 + owned,
                 (now, udf_key, *owned_args),
             )
+            return cur.rowcount == 1
 
     def mark_publish_ready(self, udf_key: str) -> None:
         with self._lock:

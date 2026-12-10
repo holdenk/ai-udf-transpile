@@ -333,8 +333,8 @@ class WritebackCatalog:
     def upsert_success(self, **kwargs: Any) -> None:
         self._staging.upsert_success(**kwargs)
 
-    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
-        self._staging.promote_success(udf_key, claim_token=claim_token)
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool:
+        return self._staging.promote_success(udf_key, claim_token=claim_token)
 
     def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
         self._staging.mark_awaiting_approval(udf_key, claim_token=claim_token)
@@ -364,7 +364,7 @@ class WritebackCatalog:
     def insert_pending(self, **kwargs: Any) -> None:
         self._staging.insert_pending(**kwargs)
 
-    def claim(self, udf_key: str, backend: str) -> bool:
+    def claim(self, udf_key: str, backend: str) -> Optional[str]:
         return self._staging.claim(udf_key, backend)
 
     def mark_failed(self, udf_key: str, error: str, **kwargs: Any) -> None:

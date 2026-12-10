@@ -13,9 +13,11 @@ evidence for a direction, not a promise about your cluster.
 alone, and `reclaim_stale` never stopped the attempt it reclaimed. So a late
 attempt could fail another worker's published success, put its payload on
 the other worker's row, or promote a payload it never smoke-tested.
-`claim()` now stamps a `claim_token` on the row; the worker's writes require
-it, and reclaiming, failing, parking or promoting the row clears it. Calls
-without a token (`register_impl`) behave as before. A provisional SQLite row
+`claim()` now stamps a `claim_token` on the row and returns it (`None` when
+not claimed); the worker's writes require it, and reclaiming, failing,
+parking or promoting the row clears it. `promote_success` returns whether it
+promoted, and an attempt that was superseded neither publishes the row nor
+logs success. Calls without a token (`register_impl`) behave as before. A provisional SQLite row
 also restarts its claim clock, as Delta rows already did, so the smoke test
 is not reclaimed the moment verification ends.
 

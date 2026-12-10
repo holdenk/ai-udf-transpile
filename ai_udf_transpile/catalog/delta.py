@@ -267,12 +267,12 @@ class DeltaCatalog:
             """
         )
 
-    def claim(self, udf_key: str, backend: str) -> bool:
+    def claim(self, udf_key: str, backend: str) -> Optional[str]:
         now = iso_now()
         token = uuid.uuid4().hex
         before = self._select(udf_key)
         if before is None or before.status != "pending":
-            return False
+            return None
         self.spark.sql(
             f"""
             MERGE INTO {self.table} t
@@ -291,7 +291,8 @@ class DeltaCatalog:
         # The MERGE's ON status='pending' is the CAS; attempt-count arithmetic
         # alone would read another worker's just-made claim (no-op MERGE,
         # after=1, before=0) as ours. The token is ours alone.
-        return after is not None and after.status == "running" and after.claim_token == token
+        ours = after is not None and after.status == "running" and after.claim_token == token
+        return token if ours else None
 
     def mark_success(
         self,
@@ -333,7 +334,13 @@ class DeltaCatalog:
             """
         )
 
-    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool:
+        if claim_token is not None:
+            # Spark's UPDATE reports no row count here, so check the claim first;
+            # the UPDATE below is still fenced by the token.
+            before = self._select(udf_key)
+            if before is None or before.status != "provisional" or before.claim_token != claim_token:
+                return False
         now = iso_now()
         self.spark.sql(
             f"""
@@ -342,6 +349,8 @@ class DeltaCatalog:
             WHERE udf_key = {_sql_str(udf_key)} AND status = 'provisional'{_owned(claim_token)}
             """
         )
+        after = self._select(udf_key)
+        return after is not None and after.status == "success"
 
     def mark_failed(
         self,

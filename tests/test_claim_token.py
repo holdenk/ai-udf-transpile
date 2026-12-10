@@ -82,11 +82,67 @@ def test_promote_does_not_serve_another_attempts_payload(tmp_path):
     second = cat.get("k").claim_token
     assert second and second != first
     _provisional(cat, "_udf_param_0 + 2", second)
-    cat.promote_success("k", claim_token=first)
+    assert not cat.promote_success("k", claim_token=first)
     assert cat.get("k").status == "provisional", "the first attempt smoke-tested a different payload"
-    cat.promote_success("k", claim_token=second)
+    assert cat.promote_success("k", claim_token=second)
     row = cat.get("k")
     assert row.status == "success" and row.catalyst_sql == "_udf_param_0 + 2"
+
+
+def test_superseded_attempt_does_not_publish_the_row(tmp_path):
+    cat = _pending(tmp_path)
+    published: list[str] = []
+    cat.note_verified = published.append  # type: ignore[attr-defined]
+    assert cat.claim("k", "fake")
+    stale = cat.get("k")
+
+    def slow_verify(**kwargs):
+        # An unverified register_impl lands while this attempt verifies: it is
+        # served locally but deliberately kept off the shared table.
+        row = cat.get("k")
+        cat.upsert_success(
+            udf_key="k",
+            source_text=row.source_text,
+            param_names=row.param_names,
+            input_types=row.input_types,
+            input_categories=row.input_categories,
+            return_type=row.return_type,
+            spark_version=row.spark_version,
+            closure_fingerprint=row.closure_fingerprint,
+            captures=row.captures,
+            result=TranspileResult(kind="catalyst", sql="_udf_param_0 + 1"),
+            origin="human",
+            hypothesis_passed=None,
+            visible=False,
+        )
+        cat.promote_success("k")
+        assert cat.get("k").status == "success"
+        return True, None
+
+    process_row(cat, stale, _SqlBackend("_udf_param_0 + 2"), spark=None, verify_fn=slow_verify)
+    row = cat.get("k")
+    assert row.origin == "human" and row.catalyst_sql == "_udf_param_0 + 1"
+    assert published == [], "a superseded attempt must not publish another writer's row"
+
+
+def test_worker_uses_the_token_claim_returned(tmp_path):
+    cat = _pending(tmp_path)
+    before = cat.get("k")  # fetched before the claim: carries no token
+    token = cat.claim("k", "fake")
+    assert isinstance(token, str) and token == cat.get("k").claim_token
+
+    def slow_verify(**kwargs):
+        _expire_claim(cat)
+        newer = cat.claim("k", "fake")
+        assert newer
+        good = _SqlBackend("_udf_param_0 + 1")
+        ok = lambda **k: (True, None)  # noqa: E731
+        process_row(cat, cat.get("k"), good, spark=None, verify_fn=ok, claim_token=newer)
+        return True, None
+
+    bad = _SqlBackend("_udf_param_0 + 2")
+    process_row(cat, before, bad, spark=None, verify_fn=slow_verify, claim_token=token)
+    assert cat.get("k").catalyst_sql == "_udf_param_0 + 1"
 
 
 def test_provisional_row_restarts_its_claim_clock(tmp_path):
@@ -117,7 +173,8 @@ def test_delta_worker_writes_carry_the_claim_token():
     cat = DeltaCatalog.__new__(DeltaCatalog)
     cat.table = "t"
     cat.spark = type("S", (), {"sql": lambda self, q: sql.append(q)})()
-    cat._select = lambda key: CacheRow(udf_key=key)  # type: ignore[method-assign]
+    held = CacheRow(udf_key="k", status="provisional", claim_token="tok")
+    cat._select = lambda key: held  # type: ignore[method-assign]
 
     result = TranspileResult(kind="catalyst", sql="a + 1")
     cat.mark_success("k", result, "fake", visible=False, claim_token="tok")
@@ -128,7 +185,10 @@ def test_delta_worker_writes_carry_the_claim_token():
     for statement in sql:
         assert "AND claim_token = 'tok'" in statement
 
+    held.claim_token = "other"
     sql.clear()
+    assert not cat.promote_success("k", claim_token="tok")
+    assert sql == [], "a lost claim must not reach the table"
     cat.mark_failed("k", "boom")
     [untokened] = sql
     assert "AND claim_token =" not in untokened

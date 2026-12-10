@@ -104,14 +104,16 @@ def process_row(
     spark: Any = None,
     *,
     verify_fn: Optional[Callable[..., tuple[bool, Optional[str]]]] = None,
+    claim_token: Optional[str] = None,
 ) -> None:
     """Run one claimed row to success or failed. Never leaves status=running.
 
-    Writes carry the row's claim_token: if this attempt was reclaimed and the
-    row handed to another worker, they change nothing.
+    Writes carry the claim token (claim()'s return, else the row's): if this
+    attempt was reclaimed and the row handed to another worker, they change
+    nothing.
     """
     key = row.udf_key
-    token = row.claim_token
+    token = claim_token if claim_token is not None else row.claim_token
     verify_fn = verify_fn or hypothesis_check
     origin = getattr(backend, "name", "unknown")
     model: Optional[str] = None
@@ -276,7 +278,11 @@ def process_row(
                     "; ".join(reasons),
                 )
                 return
-            catalog.promote_success(key, claim_token=token)
+            if not catalog.promote_success(key, claim_token=token):
+                # Reclaimed meanwhile: the row is another attempt's (or a
+                # register_impl's) now; publishing it is not this attempt's call.
+                logger.info("transpile attempt superseded key=%s; not promoted", key[:12])
+                return
             publish_verified(catalog, key)
             logger.info(
                 "transpile success key=%s origin=%s model=%s kind=%s",
@@ -350,10 +356,11 @@ def poll_once(
     row = catalog.oldest_pending()
     if row is None:
         return False
-    if not catalog.claim(row.udf_key, getattr(backend, "name", "unknown")):
+    token = catalog.claim(row.udf_key, getattr(backend, "name", "unknown"))
+    if not token:
         return False
     claimed = catalog.get(row.udf_key) or row
-    process_row(catalog, claimed, backend, spark, verify_fn=verify_fn)
+    process_row(catalog, claimed, backend, spark, verify_fn=verify_fn, claim_token=token)
     return True
 
 
