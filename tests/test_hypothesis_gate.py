@@ -196,3 +196,183 @@ def test_strategies_generate_null_zero_and_text():
     assert find(_strategy_for("string", party_on_strings=True), lambda v: isinstance(v, str) and len(v) > 3)
     assert find(_strategy_for("bigint"), lambda v: v == 0) == 0
     assert find(_strategy_for("boolean"), lambda v: v is False) is False
+
+
+def _check_evidence(sql, samples, spark, **kwargs):
+    return hypothesis_check(
+        source_text=BACKWARDS_PY,
+        captures={},
+        result=_sql(sql),
+        input_types=["string"],
+        return_type="string",
+        spark=spark,
+        max_examples=1,
+        samples=samples,
+        **kwargs,
+    )
+
+
+JSON_PLAN_PY = (
+    "import json\n"
+    "def plan(payload: str) -> str:\n"
+    '    v = json.loads(payload)["plan"]\n'
+    "    return None if v is None else str(v)\n"
+)
+JSON_PLAN_BAD_SQL = "get_json_object(_udf_param_0, '$.plan')"
+QUERY_UTM_PY = (
+    "def utm_source(qs: str) -> str:\n"
+    '    return dict(kv.split("=") for kv in qs.split("&")).get("utm_source")\n'
+)
+QUERY_UTM_BAD_SQL = "regexp_extract(_udf_param_0, 'utm_source=([^&]*)', 1)"
+JSON_SAMPLES = [('{"plan": "pro", "seats": 3}',), ('{"plan": "free"}',)]
+QUERY_SAMPLES = [("utm_source=google&utm_medium=cpc",), ("utm_medium=email&utm_source=news",)]
+
+
+def _check_structured(source, sql, return_type, samples, spark, **kwargs):
+    return hypothesis_check(
+        source_text=source,
+        captures={},
+        result=_sql(sql),
+        input_types=["string"],
+        return_type=return_type,
+        spark=spark,
+        samples=samples,
+        **kwargs,
+    )
+
+
+# min_string_evidence rejects a string UDF that was compared on no non-NULL string row.
+def test_min_string_evidence_rejects_without_samples(spark):
+    ok, err = _check_evidence("reverse(_udf_param_0)", None, spark)
+    assert ok, err
+    ok, err = _check_evidence("reverse(_udf_param_0)", None, spark, min_string_evidence=3)
+    assert not ok
+    assert "string parameter 0 was compared on 0 rows" in (err or "")
+    assert "at least 3" in (err or "")
+
+
+# min_string_evidence passes once enough sampled rows are compared.
+def test_min_string_evidence_passes_with_enough_samples(spark):
+    samples = [("abc",), ("hello",), ("x y",)]
+    ok, err = _check_evidence("reverse(_udf_param_0)", samples, spark, min_string_evidence=3)
+    assert ok, err
+
+
+# A real mismatch is reported ahead of the evidence message.
+def test_mismatch_wins_over_min_string_evidence(spark):
+    ok, err = _check_evidence("_udf_param_0", [("abc",)], spark, min_string_evidence=5)
+    assert not ok
+    assert "mismatch on" in (err or "")
+
+
+# Random JSON draws expose a wrong get_json_object rewrite that same-shape samples never do.
+def test_wrong_json_rewrite_rejected_by_structured_draws(spark):
+    ok, err = _check_structured(JSON_PLAN_PY, JSON_PLAN_BAD_SQL, "string", JSON_SAMPLES, spark)
+    assert not ok
+    assert "mismatch on" in (err or "")
+
+
+# With structured_strings off the same wrong JSON rewrite passes.
+def test_wrong_json_rewrite_passes_without_structured_draws(spark):
+    ok, err = _check_structured(
+        JSON_PLAN_PY, JSON_PLAN_BAD_SQL, "string", JSON_SAMPLES, spark, structured_strings=False
+    )
+    assert ok, err
+
+
+# Random query-string draws expose a wrong regexp rewrite that same-shape samples never do.
+def test_wrong_query_rewrite_rejected_by_structured_draws(spark):
+    ok, err = _check_structured(QUERY_UTM_PY, QUERY_UTM_BAD_SQL, "string", QUERY_SAMPLES, spark)
+    assert not ok
+    assert "mismatch on" in (err or "")
+
+
+# With structured_strings off the same wrong query-string rewrite passes.
+def test_wrong_query_rewrite_passes_without_structured_draws(spark):
+    ok, err = _check_structured(
+        QUERY_UTM_PY, QUERY_UTM_BAD_SQL, "string", QUERY_SAMPLES, spark, structured_strings=False
+    )
+    assert ok, err
+
+
+# A correct query-string rewrite still verifies with structured draws on.
+def test_correct_query_rewrite_verifies_with_structured_draws(spark):
+    ok, err = _check_structured(
+        'def has_utm(qs: str) -> bool:\n    return None if qs is None else "utm_source=" in qs\n',
+        "contains(_udf_param_0, 'utm_source=')",
+        "boolean",
+        QUERY_SAMPLES,
+        spark,
+    )
+    assert ok, err
+
+
+# An explicit format with no samples generates JSON, so a wrong key-count rewrite is rejected.
+def test_explicit_json_format_without_samples_rejects_wrong_rewrite(spark):
+    source = (
+        "import json\ndef size(p: str) -> str:\n    return None if p is None else str(len(json.loads(p)))\n"
+    )
+    sql = "CASE WHEN _udf_param_0 IS NULL THEN NULL ELSE '0' END"
+    ok, err = _check_structured(source, sql, "string", None, spark)
+    assert ok, err
+    ok, err = _check_structured(source, sql, "string", None, spark, string_formats={0: "json"})
+    assert not ok
+    assert "mismatch on" in (err or "")
+
+
+# An unknown name in string_formats is returned as an error, not raised.
+def test_unknown_string_format_returns_error(spark):
+    ok, err = _check_structured(
+        BACKWARDS_PY, "reverse(_udf_param_0)", "string", None, spark, string_formats={0: "yaml"}
+    )
+    assert not ok
+    assert "unknown string format: yaml" in (err or "")
+
+
+# A json annotation in the catalog makes the worker's verification generate JSON with no samples.
+def test_catalog_annotation_drives_generation_without_samples(spark, tmp_path):
+    from ai_udf_transpile.catalog.sqlite import SqliteCatalog
+    from ai_udf_transpile.worker import process_row
+
+    source = (
+        "import json\ndef size(p: str) -> str:\n    return None if p is None else str(len(json.loads(p)))\n"
+    )
+    sql = "CASE WHEN _udf_param_0 IS NULL THEN NULL ELSE '0' END"
+
+    class WrongBackend:
+        name = "stub"
+
+        def run(self, job, sandbox):
+            return _sql(sql)
+
+    def verdict(annotate_json):
+        catalog = SqliteCatalog(tmp_path / f"{annotate_json}.sqlite")
+        catalog.insert_pending(
+            udf_key="k",
+            source_text=source,
+            param_names=["p"],
+            input_types=["string"],
+            input_categories=["string"],
+            return_type="string",
+            spark_version="test",
+            closure_fingerprint="",
+            captures={},
+        )
+        if annotate_json:
+            catalog.set_string_format("k", 0, "json")
+        verdicts = []
+
+        def verify(**kwargs):
+            verdicts.append(hypothesis_check(**kwargs))
+            return verdicts[-1]
+
+        assert catalog.claim("k", "stub")
+        process_row(catalog, catalog.get("k"), WrongBackend(), spark=spark, verify_fn=verify)
+        catalog.close()
+        return verdicts[0]
+
+    ok, err = verdict(False)
+    assert ok, err
+    ok, err = verdict(True)
+    assert not ok
+    assert "mismatch on" in (err or "")

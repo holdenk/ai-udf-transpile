@@ -86,6 +86,19 @@ strings draw from assigned, non-surrogate code points (and only with
 `partyOnStrings`); timestamps are naive, 1900–2100. Every type also draws
 `None`.
 
+A string parameter whose samples are JSON or query strings draws documents
+of that format instead ([`structured.py`](../ai_udf_transpile/structured.py)).
+The gate reads the keys and per-key value types off the samples. A JSON draw
+makes each known key present or missing, takes its value from an observed
+type about half the time and from any JSON value otherwise (null, boolean,
+number, text, list, nested object), and sometimes adds an unknown key. A
+query draw mixes known, `x`-prefixed and random keys, repeats keys, and
+leaves values empty. About one draw in four is `NULL`. These are the inputs
+that tell `get_json_object` or a regex from the Python parser. Callers can
+name a format per parameter (`string_formats={index: "json"}`, stored in the
+catalog by `python -m ai_udf_transpile.annotate`), which works
+without samples and generates documents with random keys.
+
 **Every input must fit its column.** A value the column cannot hold is not
 an input the UDF will ever see, and `createDataFrame` refuses it. The gate
 used to hand `int`/`smallint`/`tinyint` columns int64 values and build
@@ -101,6 +114,17 @@ under the policy below that counts as agreement. So the gate invents string
 values only with `spark.sql.experimental.aiUdfTranspile.partyOnStrings`;
 real samples always run. A string UDF verified with neither samples nor
 `partyOnStrings` logs a warning: it was checked only on `NULL`.
+
+The exception is a structured string. When every sampled value of a string
+parameter is a JSON object or a `k=v&k=v` query string, the gate draws that
+parameter in the same format (`structuredStrings`, on by default, with or
+without `partyOnStrings`), so the parser gets valid input.
+
+`spark.sql.experimental.aiUdfTranspile.minStringEvidence` (default 0 = off)
+turns the warning into a failure. Verification fails when a string parameter was
+compared on fewer than this many rows, where a row counts only if Python
+returned a value, the rewrite returned a value, and that parameter was not
+`NULL`.
 
 ## Judging a row
 
@@ -160,9 +184,14 @@ it, it is probably not pulling its weight.
   built-in, or draw reaches will pass.
 - **Strings** are only as good as the real samples, unless you turn on
   `partyOnStrings`, and even then random text rarely hits a parser's valid
-  inputs.
+  inputs. Only JSON objects and
+  query strings are learned from samples; dates, CSV, XML and the like draw
+  nothing unless `partyOnStrings` is on. Generated documents follow the
+  sampled keys, so a rewrite wrong only on keys no sample shows (or on a
+  format with no sample at all) is not reached.
 - **Python raises → anything goes.** A UDF that raises on most inputs gives
-  the gate little to compare. Service-calling UDFs in an environment
+  the gate little to compare; set `minStringEvidence` to fail a string UDF
+  whose inputs mostly make Python raise. Service-calling UDFs in an environment
   that cannot reach the service are the extreme case; gate them with
   `requireApproval=network`.
 - **Doubles** draw float32 values; float64-only behavior is reached only

@@ -30,6 +30,13 @@ AI_REPRESENTATION = PREFIX + "aiRepresentation"
 # Invent string values during Hypothesis. Off: a string column may hold a
 # date, JSON, or a number, so random text is not evidence.
 PARTY_ON_STRINGS = PREFIX + "partyOnStrings"
+# Fail verification when a string parameter was compared on fewer than this
+# many rows where both sides returned a value and that parameter was not NULL.
+# 0 keeps the check off.
+MIN_STRING_EVIDENCE = PREFIX + "minStringEvidence"
+# Draw string values in the JSON / query-string format learned from the
+# sampled rows (sometimes with a missing key or a nested value).
+STRUCTURED_STRINGS = PREFIX + "structuredStrings"
 # Absolute numeric tolerance used while checking a rewrite, and the loosest
 # tested tolerance a cached rewrite may have and still be served.
 TOLERANCE = PREFIX + "tolerance"
@@ -100,6 +107,8 @@ DEFAULTS: dict[str, str] = {
     MAX_EXAMPLES: "20",
     AI_REPRESENTATION: "source",
     PARTY_ON_STRINGS: "false",
+    MIN_STRING_EVIDENCE: "0",
+    STRUCTURED_STRINGS: "true",
     TOLERANCE: "0",
     MAX_RETRIES: "3",
     FAIL_COOLDOWN: "86400",
