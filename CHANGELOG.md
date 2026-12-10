@@ -7,6 +7,17 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Serving honours `targets` (2026-12-10)
+
+The worker asked for and accepted only the kinds in `targets`, but serving
+took any cached row: the key has no kind, so a session pinned to `java_udf`
+was served a Catalyst rewrite another session had filled. A row of a kind
+outside this session's `targets` now keeps the Python UDF, and this session
+leaves the row as it is (no parking for approval, no re-queue). A
+`gpu_kernel` row counts as `java_udf`, as in the worker; Rust rows keep the
+`+no-rust` twin routing. A pinned session reusing a catalog that already
+holds another kind for the UDF stays on Python for it.
+
 ### Write-back readers agree on a key's newest row (2026-12-10)
 
 A reader picked a key's row from the shared table with `ORDER BY updated_at

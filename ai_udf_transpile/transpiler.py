@@ -21,7 +21,7 @@ from ai_udf_transpile.keys import (
     udf_function_ast,
     udf_key,
 )
-from ai_udf_transpile.targets import NO_RUST_SUFFIX
+from ai_udf_transpile.targets import KIND_GPU_KERNEL, KIND_JAVA_UDF, KIND_RUST, NO_RUST_SUFFIX
 from ai_udf_transpile.types import (
     input_categories,
     input_spark_types,
@@ -83,8 +83,8 @@ def served_kind(udf: Any) -> Optional[str]:
     """The rewrite kind a constructed ``UserDefinedFunction`` actually carries.
 
     Read from the served expression itself, not the catalog or the targets
-    conf: the cache key has no kind, so a session asking for java_udf can be
-    served a Catalyst rewrite another session filled. None when not
+    conf: a gpu_kernel row can serve its java class, and a Rust row Comet
+    runs goes through its own function. None when not
     transpiled; ``catalyst`` for SQL, or ``java_udf`` / ``gpu_kernel`` /
     ``rust`` when the expression calls a function this plugin registered.
     """
@@ -188,6 +188,18 @@ def no_rust_routing() -> Iterator[None]:
         yield
     finally:
         _NO_RUST_ROUTING.reset(token)
+
+
+def _kind_unwanted(row: Any, spark: Any) -> bool:
+    """A served row of a kind this session's ``targets`` does not ask for.
+
+    A gpu_kernel row counts as java_udf, as in the worker. Rust rows are left
+    to ``_rust_elsewhere``: rust out of ``targets`` already routes to the twin.
+    """
+    if row is None or not row.reconstructable() or row.target_kind == KIND_RUST:
+        return False
+    kind = KIND_JAVA_UDF if row.target_kind == KIND_GPU_KERNEL else row.target_kind
+    return kind not in conf.get_csv(conf.TARGETS, spark, conf.DEFAULTS[conf.TARGETS])
 
 
 def _rust_elsewhere(row: Any, spark: Any) -> bool:
@@ -322,8 +334,14 @@ def get_transpiler_class() -> type[Any]:
                 if _NO_RUST_ROUTING.get() or (peek is not None and _rust_elsewhere(peek, spark)):
                     version += NO_RUST_SUFFIX
                     key = udf_key(source, params, in_types, out_type, version, fingerprint)
+                    peek = catalog.get(key)
+                # A row of a kind this session's targets exclude (filled by a
+                # session that asked for another) is not served here, and,
+                # like the Rust case, not parked or re-queued by it either.
+                if _kind_unwanted(peek, spark):
+                    return None
                 kind, row = catalog.lookup(key, spark=spark)
-                if kind == HIT and row is not None:
+                if kind == HIT and row is not None and not _kind_unwanted(row, spark):
                     try:
                         return _reconstruct_column(row, returnType, spark)
                     except Exception:
