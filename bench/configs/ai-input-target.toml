@@ -1,0 +1,31 @@
+# AI input (source) x target (Catalyst SQL, Java UDF) on a corpus subset.
+# Spark comes from $SPARK_HOME (or --set spark.home="/path"); override anything with --set section.key=value.
+[spark]
+master = "local[8]"
+driver_memory = "8g"
+
+[data]
+rows = 1000000
+seed = 42
+int_dist = "uniform"
+null_fraction = 0.0
+string_len = 16
+
+[run]
+name = "ai-input-target"
+out_dir = "out"
+benches = ["micro"]
+functions = ["@file:corpora/e2-subset.txt"]
+warmup = 3
+repeats = 5
+interleave = "round_robin"
+timeout_s = 1800
+
+[arms]
+list = ["python", "ai_sql", "ai_java"]
+
+[ai]
+representation = "source"
+backend = ""          # replay only: never call a model
+replay_only = true
+catalog_dir = "catalogs/source"  # <dir>/catalyst.sqlite and <dir>/java_udf.sqlite, from aibench.fill

@@ -1,0 +1,14 @@
+# Smoke: one function, four non-AI arms, 1M rows, local[2]. Spark comes from $SPARK_HOME.
+[spark]
+master = "local[2]"
+driver_memory = "4g"
+
+[data]
+rows = 1000000
+
+[run]
+functions = ["plus_one"]
+name = "smoke-plus_one"
+
+[arms]
+list = ["python", "arrow", "static", "bytecode_sql"]
