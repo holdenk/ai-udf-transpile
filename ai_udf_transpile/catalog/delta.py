@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import uuid
 from typing import Any, Optional
 
 from ai_udf_transpile.catalog import (
@@ -52,6 +53,11 @@ def _sql_str(value: Optional[str]) -> str:
     # stored SQL to something other than what was verified.
     escaped = str(value).replace("\\", "\\\\").replace("'", "''")
     return "'" + escaped + "'"
+
+
+def _owned(claim_token: Optional[str]) -> str:
+    """WHERE suffix for a worker write: only while its claim still holds the row."""
+    return "" if claim_token is None else f" AND claim_token = {_sql_str(claim_token)}"
 
 
 def _sql_float(value: Optional[float]) -> str:
@@ -105,6 +111,7 @@ def _row_from_spark(rec: Any) -> CacheRow:
         updated_at=as_dict.get("updated_at"),
         reviewed_by=as_dict.get("reviewed_by"),
         reviewed_at=as_dict.get("reviewed_at"),
+        claim_token=as_dict.get("claim_token"),
     )
 
 
@@ -147,7 +154,8 @@ class DeltaCatalog:
                 created_at STRING,
                 updated_at STRING,
                 reviewed_by STRING,
-                reviewed_at STRING
+                reviewed_at STRING,
+                claim_token STRING
             ) USING delta
             """
         )
@@ -163,7 +171,7 @@ class DeltaCatalog:
             self.spark.sql(f"ALTER TABLE {self.table} ADD COLUMNS (model STRING)")
         if "tolerance" not in cols:
             self.spark.sql(f"ALTER TABLE {self.table} ADD COLUMNS (tolerance DOUBLE)")
-        for column in ("reviewed_by", "reviewed_at"):
+        for column in ("reviewed_by", "reviewed_at", "claim_token"):
             if column not in cols:
                 self.spark.sql(f"ALTER TABLE {self.table} ADD COLUMNS ({column} STRING)")
 
@@ -261,6 +269,7 @@ class DeltaCatalog:
 
     def claim(self, udf_key: str, backend: str) -> bool:
         now = iso_now()
+        token = uuid.uuid4().hex
         before = self._select(udf_key)
         if before is None or before.status != "pending":
             return False
@@ -274,22 +283,15 @@ class DeltaCatalog:
                 claimed_at = {_sql_str(now)},
                 backend = {_sql_str(backend)},
                 attempt_count = t.attempt_count + 1,
+                claim_token = {_sql_str(token)},
                 updated_at = {_sql_str(now)}
             """
         )
         after = self._select(udf_key)
         # The MERGE's ON status='pending' is the CAS; attempt-count arithmetic
         # alone would read another worker's just-made claim (no-op MERGE,
-        # after=1, before=0) as ours. Require our own stamps; the residual
-        # race (another claim in the same second with the same backend label)
-        # is bounded by the MERGE CAS itself.
-        return (
-            after is not None
-            and after.status == "running"
-            and after.backend == backend
-            and after.claimed_at == now
-            and after.attempt_count == ((before.attempt_count or 0) + 1)
-        )
+        # after=1, before=0) as ours. The token is ours alone.
+        return after is not None and after.status == "running" and after.claim_token == token
 
     def mark_success(
         self,
@@ -300,10 +302,12 @@ class DeltaCatalog:
         hypothesis_passed: bool = True,
         visible: bool = True,
         tolerance: Optional[float] = None,
+        claim_token: Optional[str] = None,
     ) -> None:
         now = iso_now()
         status = "success" if visible else "provisional"
         claimed = "NULL" if visible else _sql_str(now)
+        token = "NULL" if visible else "claim_token"
         self.spark.sql(
             f"""
             UPDATE {self.table} SET
@@ -323,18 +327,19 @@ class DeltaCatalog:
                 reviewed_by = NULL,
                 reviewed_at = NULL,
                 claimed_at = {claimed},
+                claim_token = {token},
                 updated_at = {_sql_str(now)}
-            WHERE udf_key = {_sql_str(udf_key)}
+            WHERE udf_key = {_sql_str(udf_key)}{_owned(claim_token)}
             """
         )
 
-    def promote_success(self, udf_key: str) -> None:
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
         now = iso_now()
         self.spark.sql(
             f"""
             UPDATE {self.table}
-            SET status = 'success', claimed_at = NULL, updated_at = {_sql_str(now)}
-            WHERE udf_key = {_sql_str(udf_key)} AND status = 'provisional'
+            SET status = 'success', claimed_at = NULL, claim_token = NULL, updated_at = {_sql_str(now)}
+            WHERE udf_key = {_sql_str(udf_key)} AND status = 'provisional'{_owned(claim_token)}
             """
         )
 
@@ -346,6 +351,7 @@ class DeltaCatalog:
         origin: Optional[str] = None,
         model: Optional[str] = None,
         result: Optional[TranspileResult] = None,
+        claim_token: Optional[str] = None,
     ) -> None:
         now = iso_now()
         self.spark.sql(
@@ -355,6 +361,7 @@ class DeltaCatalog:
                 error = {_sql_str(error)},
                 failed_at = {_sql_str(now)},
                 claimed_at = NULL,
+                claim_token = NULL,
                 hypothesis_passed = FALSE,
                 origin = COALESCE({_sql_str(origin)}, origin),
                 model = COALESCE({_sql_str(model)}, model),
@@ -363,7 +370,7 @@ class DeltaCatalog:
                 impl_source = COALESCE({_sql_str(result.impl_source if result else None)}, impl_source),
                 impl_class = COALESCE({_sql_str(result.class_name if result else None)}, impl_class),
                 updated_at = {_sql_str(now)}
-            WHERE udf_key = {_sql_str(udf_key)}
+            WHERE udf_key = {_sql_str(udf_key)}{_owned(claim_token)}
             """
         )
 
@@ -423,6 +430,7 @@ class DeltaCatalog:
                 error = NULL,
                 failed_at = NULL,
                 claimed_at = {claimed},
+                claim_token = NULL,
                 updated_at = {_sql_str(now)}
             WHEN NOT MATCHED THEN INSERT (
                 udf_key, source_text, param_names, input_types, input_categories,
@@ -447,19 +455,22 @@ class DeltaCatalog:
 
     # -- manual approval ---------------------------------------------------
 
-    def _park_for_approval(self, udf_key: str, from_statuses: tuple[str, ...]) -> None:
+    def _park_for_approval(
+        self, udf_key: str, from_statuses: tuple[str, ...], claim_token: Optional[str] = None
+    ) -> None:
         now = iso_now()
         statuses = ", ".join(_sql_str(s) for s in from_statuses)
         self.spark.sql(
             f"""
             UPDATE {self.table}
-            SET status = {_sql_str(AWAITING_APPROVAL)}, claimed_at = NULL, updated_at = {_sql_str(now)}
-            WHERE udf_key = {_sql_str(udf_key)} AND status IN ({statuses})
+            SET status = {_sql_str(AWAITING_APPROVAL)}, claimed_at = NULL, claim_token = NULL,
+                updated_at = {_sql_str(now)}
+            WHERE udf_key = {_sql_str(udf_key)} AND status IN ({statuses}){_owned(claim_token)}
             """
         )
 
-    def mark_awaiting_approval(self, udf_key: str) -> None:
-        self._park_for_approval(udf_key, ("provisional", "success"))
+    def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
+        self._park_for_approval(udf_key, ("provisional", "success"), claim_token)
 
     def awaiting_approval(self) -> list[CacheRow]:
         rows = self.spark.sql(
@@ -535,7 +546,7 @@ class DeltaCatalog:
         self.spark.sql(
             f"""
             UPDATE {self.table}
-            SET status = 'pending', claimed_at = NULL, updated_at = {_sql_str(now)}
+            SET status = 'pending', claimed_at = NULL, claim_token = NULL, updated_at = {_sql_str(now)}
             WHERE status IN ('running', 'provisional')
               AND (claimed_at IS NULL OR claimed_at < {_sql_str(cutoff)})
               AND attempt_count < {int(max_retries)}
@@ -544,7 +555,7 @@ class DeltaCatalog:
         self.spark.sql(
             f"""
             UPDATE {self.table}
-            SET status = 'failed', failed_at = {_sql_str(now)}, claimed_at = NULL,
+            SET status = 'failed', failed_at = {_sql_str(now)}, claimed_at = NULL, claim_token = NULL,
                 updated_at = {_sql_str(now)},
                 error = COALESCE(error, 'stale running claim exhausted retries')
             WHERE status IN ('running', 'provisional')

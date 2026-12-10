@@ -316,6 +316,7 @@ class WritebackCatalog:
         hypothesis_passed: bool = True,
         visible: bool = True,
         tolerance: Optional[float] = None,
+        claim_token: Optional[str] = None,
     ) -> None:
         # Staging only. note_verified flushes after reconstruction has passed,
         # so a rewrite that fails the smoke test never reaches the shared table.
@@ -326,16 +327,17 @@ class WritebackCatalog:
             hypothesis_passed=hypothesis_passed,
             visible=visible,
             tolerance=tolerance,
+            claim_token=claim_token,
         )
 
     def upsert_success(self, **kwargs: Any) -> None:
         self._staging.upsert_success(**kwargs)
 
-    def promote_success(self, udf_key: str) -> None:
-        self._staging.promote_success(udf_key)
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
+        self._staging.promote_success(udf_key, claim_token=claim_token)
 
-    def mark_awaiting_approval(self, udf_key: str) -> None:
-        self._staging.mark_awaiting_approval(udf_key)
+    def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
+        self._staging.mark_awaiting_approval(udf_key, claim_token=claim_token)
 
     def awaiting_approval(self) -> list[CacheRow]:
         return self._staging.awaiting_approval()

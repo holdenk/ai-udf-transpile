@@ -105,8 +105,13 @@ def process_row(
     *,
     verify_fn: Optional[Callable[..., tuple[bool, Optional[str]]]] = None,
 ) -> None:
-    """Run one claimed row to success or failed. Never leaves status=running."""
+    """Run one claimed row to success or failed. Never leaves status=running.
+
+    Writes carry the row's claim_token: if this attempt was reclaimed and the
+    row handed to another worker, they change nothing.
+    """
     key = row.udf_key
+    token = row.claim_token
     verify_fn = verify_fn or hypothesis_check
     origin = getattr(backend, "name", "unknown")
     model: Optional[str] = None
@@ -151,7 +156,12 @@ def process_row(
         rejected = rejected_rewrite(result) or _rust_refusal(spark, result, row) or unasked
         if rejected:
             catalog.mark_failed(
-                key, rejected, origin=origin, model=model or _reported_model(backend), result=result
+                key,
+                rejected,
+                origin=origin,
+                model=model or _reported_model(backend),
+                result=result,
+                claim_token=token,
             )
             logger.info("transpile rejected key=%s: %s", key[:12], rejected)
             return
@@ -215,7 +225,13 @@ def process_row(
             # Provisional until the smoke test passes, so a concurrent query
             # does not pick up a rewrite that fails plan analysis.
             catalog.mark_success(
-                key, result, origin, hypothesis_passed=True, visible=False, tolerance=tolerance
+                key,
+                result,
+                origin,
+                hypothesis_passed=True,
+                visible=False,
+                tolerance=tolerance,
+                claim_token=token,
             )
             # The reconstruction hook reads the process-global catalog/session.
             # The standalone worker does not go through enable(), so pin both
@@ -243,14 +259,14 @@ def process_row(
                     return_type=row.return_type,
                 )
             if smoke_err:
-                catalog.mark_failed(key, smoke_err, origin=origin, model=model)
+                catalog.mark_failed(key, smoke_err, origin=origin, model=model, claim_token=token)
                 logger.info("transpile failed (reconstruction) key=%s: %s", key[:12], smoke_err)
                 return
             reasons = row_approval_reasons(row, spark, origin=origin)
             if reasons:
                 # Passed every automated check, but requireApproval says a
                 # person signs off first: not served, not published.
-                catalog.mark_awaiting_approval(key)
+                catalog.mark_awaiting_approval(key, claim_token=token)
                 logger.info(
                     "transpile awaiting approval key=%s origin=%s model=%s (%s); "
                     "review with python -m ai_udf_transpile.approve",
@@ -260,7 +276,7 @@ def process_row(
                     "; ".join(reasons),
                 )
                 return
-            catalog.promote_success(key)
+            catalog.promote_success(key, claim_token=token)
             publish_verified(catalog, key)
             logger.info(
                 "transpile success key=%s origin=%s model=%s kind=%s",
@@ -270,13 +286,19 @@ def process_row(
                 result.kind,
             )
             return
-        catalog.mark_failed(key, err or "hypothesis failed", origin=origin, model=model, result=result)
+        catalog.mark_failed(
+            key, err or "hypothesis failed", origin=origin, model=model, result=result, claim_token=token
+        )
         logger.info("transpile failed key=%s origin=%s: %s", key[:12], origin, err)
     except BackendDecline as exc:
         try:
             detected = getattr(exc, "model", None)
             catalog.mark_failed(
-                key, f"declined: {exc}", origin=origin, model=detected or _reported_model(backend)
+                key,
+                f"declined: {exc}",
+                origin=origin,
+                model=detected or _reported_model(backend),
+                claim_token=token,
             )
         except Exception:
             logger.exception("failed to mark declined row %s", key)
@@ -289,6 +311,7 @@ def process_row(
                 origin=origin,
                 model=model or _reported_model(backend),
                 result=result,  # e.g. the java UDF that failed to compile
+                claim_token=token,
             )
         except Exception:
             logger.exception("failed to mark error row %s", key)

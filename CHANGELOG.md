@@ -7,6 +7,18 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### A reclaimed worker attempt can no longer overwrite the next one (2026-12-10)
+
+`mark_success`, `mark_failed` and `promote_success` matched on `udf_key`
+alone, and `reclaim_stale` never stopped the attempt it reclaimed. So a late
+attempt could fail another worker's published success, put its payload on
+the other worker's row, or promote a payload it never smoke-tested.
+`claim()` now stamps a `claim_token` on the row; the worker's writes require
+it, and reclaiming, failing, parking or promoting the row clears it. Calls
+without a token (`register_impl`) behave as before. A provisional SQLite row
+also restarts its claim clock, as Delta rows already did, so the smoke test
+is not reclaimed the moment verification ends.
+
 ### ANSI mode is required, not just recommended (2026-12-10)
 
 `enable()` used to warn and carry on when `spark.sql.ansi.enabled` was off.
