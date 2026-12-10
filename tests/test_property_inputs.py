@@ -148,6 +148,15 @@ def test_representable_ignores_bools_and_other_types():
     assert _representable(1.5e300, "bigint")
 
 
+class _AnsiSession:
+    """Just enough session for hypothesis_check's ANSI check; SQL is stubbed."""
+
+    class conf:
+        @staticmethod
+        def get(key):
+            return "true"
+
+
 def test_cross_param_examples_do_not_repeat_the_one_param_ones(monkeypatch):
     # The capped cross-param examples are where (hi, hi) overflow pairs and
     # partial-NULL rows live; a combo with fewer than two values is already a
@@ -169,7 +178,7 @@ def test_cross_param_examples_do_not_repeat_the_one_param_ones(monkeypatch):
         result=TranspileResult(kind=KIND_CATALYST, sql="_udf_param_0"),
         input_types=["bigint"] * 4,
         return_type="bigint",
-        spark=object(),
+        spark=_AnsiSession(),
         max_examples=1,
     )
     assert ok, err

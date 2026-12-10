@@ -129,8 +129,7 @@ def test_partial_null_three_valued_logic_rejected(spark):
 
 def test_bigint_add_overflow_in_a_comparison_rejected(spark):
     # The NULL-guarded rewrite still computes start_moy + span in bigint:
-    # (MAX, MAX, MAX) is True in python, but ANSI raises and non-ANSI wraps
-    # to -2 (false).
+    # (MAX, MAX, MAX) is True in python, but the ANSI add raises.
     sql = _sql(
         "CASE WHEN _udf_param_0 IS NULL OR _udf_param_1 IS NULL OR _udf_param_2 IS NULL THEN NULL "
         "ELSE _udf_param_0 BETWEEN _udf_param_1 AND _udf_param_1 + _udf_param_2 END"
@@ -138,13 +137,6 @@ def test_bigint_add_overflow_in_a_comparison_rejected(spark):
     ok, err = _check(IN_QUARTER, sql, ["bigint"] * 3, "boolean", spark, max_examples=1)
     assert not ok
     assert "sql raised" in (err or "")
-    spark.conf.set("spark.sql.ansi.enabled", "false")
-    try:
-        ok, err = _check(IN_QUARTER, sql, ["bigint"] * 3, "boolean", spark, max_examples=1)
-    finally:
-        spark.conf.set("spark.sql.ansi.enabled", "true")
-    assert not ok
-    assert "mismatch" in (err or "")
 
 
 def test_sql_raise_python_return_rejected(spark):
