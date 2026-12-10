@@ -7,6 +7,17 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### A shared-table row cannot claim it needs no review (2026-12-10)
+
+`requireApproval` exempts rewrites with origin `human` or `bytecode`, and the
+write-back read trusted the origin stored on the shared-table row, then copied
+it into the local catalog. Anyone who could append to the shared table could
+write `origin='human'` and have an unreviewed rewrite served under
+`requireApproval=all`. A remote row with an exempt origin is now read as
+`writeback:human` (or `writeback:bytecode`): it is served only once reviewed
+or when no trigger applies, and the backfilled copy keeps that origin. Rows
+registered or translated locally stay exempt.
+
 ### ANSI mode is required, not just recommended (2026-12-10)
 
 `enable()` used to warn and carry on when `spark.sql.ansi.enabled` was off.
