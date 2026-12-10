@@ -292,13 +292,14 @@ def test_interrupted_claim_is_reclaimed_and_resumed(tmp_path, catalog, tracker):
     assert catalog.get(key).status in {"success", "failed"}
 
 
-def test_main_queue_only_needs_no_backend(tmp_path, sqlite_path, monkeypatch, capsys):
+def test_main_queue_only_needs_no_backend(tmp_path, sqlite_path, monkeypatch, capsys, ansi_session):
     import ai_udf_transpile
     import ai_udf_transpile.backends
     from ai_udf_transpile import prefill
 
     class _Spark:
         version = VERSION
+        conf = ansi_session.conf
 
     def _no_backend(*_a, **_k):
         raise BackendError("auto backend: none of these are on PATH")

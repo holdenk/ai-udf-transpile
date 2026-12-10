@@ -1934,6 +1934,14 @@ def hypothesis_check(
     except Exception as exc:
         return False, f"sandbox exec failed: {exc}"
 
+    from ai_udf_transpile import conf
+
+    if spark is not None and not conf.ansi_enabled(spark):
+        # Serving only happens under ANSI; a pass under legacy semantics
+        # (NULL on overflow / bad cast / divide-by-zero) proves nothing.
+        # Checked before java/rust setup so a refused session compiles nothing.
+        return False, f"hypothesis_check requires ANSI mode ({conf.ANSI_ENABLED}=true)"
+
     kind = getattr(result, "kind", "catalyst")
     sql = getattr(result, "sql", None)
     if kind == "catalyst" and sql:

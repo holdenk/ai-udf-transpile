@@ -7,6 +7,16 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### ANSI mode is required, not just recommended (2026-12-10)
+
+`enable()` used to warn and carry on when `spark.sql.ansi.enabled` was off.
+Rewrites are generated and verified under ANSI semantics, so it now raises
+`AnsiModeRequired` (a `RuntimeError`) before registering anything, and so does
+`register_impl()`. The standalone worker and `prefill` exit with status 2 on a
+non-ANSI session. If ANSI is switched off after `enable()`, the hook declines
+(UDFs stay Python), the worker leaves rows `pending` without spending a retry,
+and `hypothesis_check` fails closed. An unreadable conf counts as off.
+
 ### Annotate the format of a string parameter (2026-12-09)
 
 `python -m ai_udf_transpile.annotate set <key-prefix> <index> json|query` stores
