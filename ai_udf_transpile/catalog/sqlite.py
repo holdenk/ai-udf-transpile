@@ -112,6 +112,7 @@ def _row_from_sql(raw: sqlite3.Row) -> CacheRow:
         created_at=raw["created_at"],
         updated_at=raw["updated_at"],
         written_back_at=raw["written_back_at"] if "written_back_at" in keys else None,
+        publish_ready=bool(raw["publish_ready"]) if "publish_ready" in keys else False,
         reviewed_by=raw["reviewed_by"] if "reviewed_by" in keys else None,
         reviewed_at=raw["reviewed_at"] if "reviewed_at" in keys else None,
         rejected_digests=loads_list(raw["rejected_digests"]) if "rejected_digests" in keys else [],
@@ -179,6 +180,9 @@ class SqliteCatalog:
     def get(self, udf_key: str) -> Optional[CacheRow]:
         with self._lock:
             return self._fetch(udf_key)
+
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
+        return self.get(udf_key)
 
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]:
         with self._lock:
@@ -448,7 +452,11 @@ class SqliteCatalog:
         tolerance: Optional[float] = None,
         reviewed_by: Optional[str] = None,
         reviewed_at: Optional[str] = None,
+        publish_ready: bool = False,
+        written_back_at: Optional[str] = None,
     ) -> None:
+        """``publish_ready`` / ``written_back_at`` are for putting a row back as it
+        was; a new payload is neither checked for publishing nor published."""
         if not return_type or not input_types:
             raise ValueError("upsert_success requires known types")
         now = iso_now()
@@ -463,8 +471,9 @@ class SqliteCatalog:
                     return_type, spark_version, closure_fingerprint, captures_json,
                     status, target_kind, catalyst_sql, impl_source, impl_class,
                     impl_entry, impl_binary, origin, model, hypothesis_passed, tolerance,
-                    reviewed_by, reviewed_at, attempt_count, claimed_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    reviewed_by, reviewed_at, attempt_count, claimed_at, created_at, updated_at,
+                    publish_ready, written_back_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                 ON CONFLICT(udf_key) DO UPDATE SET
                     source_text = excluded.source_text,
                     param_names = excluded.param_names,
@@ -489,8 +498,8 @@ class SqliteCatalog:
                     reviewed_at = excluded.reviewed_at,
                     error = NULL,
                     failed_at = NULL,
-                    publish_ready = 0,
-                    written_back_at = NULL,
+                    publish_ready = excluded.publish_ready,
+                    written_back_at = excluded.written_back_at,
                     claimed_at = excluded.claimed_at,
                     claim_token = NULL,
                     updated_at = excluded.updated_at
@@ -521,6 +530,8 @@ class SqliteCatalog:
                     claimed,
                     now,
                     now,
+                    1 if publish_ready else 0,
+                    written_back_at,
                 ),
             )
 

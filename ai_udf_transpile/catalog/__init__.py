@@ -131,6 +131,9 @@ class CacheRow:
     # Local SQLite staging flag: set once this success row has been appended
     # to the configured write-back table. Not a shared-table column.
     written_back_at: Optional[str] = None
+    # Local SQLite staging flag: the success passed every check and may be
+    # appended to the write-back table. Not a shared-table column.
+    publish_ready: bool = False
     # Manual approval (requireApproval). Set when a person approved the
     # current payload, or rejected it (then status is failed). Cleared
     # whenever a new payload is written: a fresh rewrite needs a fresh review.
@@ -189,6 +192,10 @@ class CacheRow:
 
 class Catalog(Protocol):
     def get(self, udf_key: str) -> Optional[CacheRow]: ...
+
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
+        """This catalog's own row: never a shared-table row (``get`` may fall through)."""
+        ...
 
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]: ...
 
@@ -252,6 +259,8 @@ class Catalog(Protocol):
         tolerance: Optional[float] = None,
         reviewed_by: Optional[str] = None,
         reviewed_at: Optional[str] = None,
+        publish_ready: bool = False,
+        written_back_at: Optional[str] = None,
     ) -> None: ...
 
     def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None: ...

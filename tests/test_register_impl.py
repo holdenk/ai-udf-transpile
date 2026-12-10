@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import uuid
+
 import pytest
 
 pytest.importorskip("pyspark")
@@ -8,8 +10,10 @@ pytest.importorskip("pyspark")
 from pyspark.sql.types import LongType
 from pyspark.sql.udf import UserDefinedFunction
 
-from ai_udf_transpile import enable, register_impl
+from ai_udf_transpile import conf, enable, register_impl
 from ai_udf_transpile.backends.fake import plus_one
+from ai_udf_transpile.catalog import iso_now
+from ai_udf_transpile.catalog.writeback import WritebackCatalog
 from ai_udf_transpile.transpiler import get_catalog
 
 pytestmark = pytest.mark.spark
@@ -77,7 +81,9 @@ def test_register_impl_refuses_a_row_in_flight(spark, sqlite_path):
     key = _register(spark, "_udf_param_0 + 1")
     cat = get_catalog()
     for status in ("running", "provisional"):
-        cat._conn.execute("UPDATE cache SET status = ? WHERE udf_key = ?", (status, key))
+        cat._conn.execute(
+            "UPDATE cache SET status = ?, claimed_at = ? WHERE udf_key = ?", (status, iso_now(), key)
+        )
         with pytest.raises(ValueError, match="in flight"):
             _register(spark, "1 + _udf_param_0")
         row = cat.get(key)
@@ -99,3 +105,67 @@ def test_register_impl_does_not_stand_in_for_the_reviewer(spark, sqlite_path):
     _register(spark, "1 + _udf_param_0")
     row = cat.get(key)
     assert row.status == "success" and row.catalyst_sql == "1 + _udf_param_0"
+
+
+def test_register_impl_takes_over_a_provisional_row_left_by_a_crash(spark, sqlite_path):
+    # A registration that died between writing its row and promoting it; no
+    # worker runs reclaim_stale, so only claimTimeoutSeconds frees the key.
+    enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
+    key = _register(spark, "_udf_param_0 + 1")
+    cat = get_catalog()
+    cat._conn.execute(
+        "UPDATE cache SET status = 'provisional', claimed_at = '2000-01-01T00:00:00' WHERE udf_key = ?",
+        (key,),
+    )
+    _register(spark, "1 + _udf_param_0")
+    row = cat.get(key)
+    assert row.status == "success" and row.catalyst_sql == "1 + _udf_param_0"
+
+
+@pytest.fixture
+def writeback(spark, sqlite_path):
+    table = f"default.wb_{uuid.uuid4().hex[:12]}"
+
+    def make(threshold: str) -> WritebackCatalog:
+        conf.set_value(conf.WRITEBACK_TABLE, table, spark)
+        conf.set_value(conf.WRITEBACK_FORMAT, "parquet", spark)
+        conf.set_value(conf.WRITEBACK_THRESHOLD, threshold, spark)
+        catalog = enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
+        assert isinstance(catalog, WritebackCatalog)
+        return catalog
+
+    yield make
+    spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_register_impl_does_not_restore_a_shared_table_row(spark, writeback):
+    catalog = writeback("1")
+    key = _register(spark, "_udf_param_0 + 1")  # published to the shared table
+    catalog._staging._conn.execute("DELETE FROM cache WHERE udf_key = ?", (key,))
+    with pytest.raises(ValueError, match="reconstruction"):
+        _register(spark, LAMBDA_CLOSING, verify=False)
+    # The shared row never existed locally: it is not written back into
+    # staging as a trusted local success, bypassing backfill and approval.
+    local = catalog._staging.get(key)
+    assert local is not None and local.status == "failed"
+
+
+@pytest.mark.parametrize("threshold", ["1", "5"])
+def test_register_impl_restore_keeps_the_publish_state(spark, writeback, threshold):
+    catalog = writeback(threshold)
+    key = _register(spark, "_udf_param_0 + 1")
+
+    def publish_state():
+        query = "SELECT publish_ready, written_back_at FROM cache WHERE udf_key = ?"
+        return tuple(catalog._staging._conn.execute(query, (key,)).fetchone())
+
+    ready, written_back_at = publish_state()
+    assert ready == 1 and (written_back_at is not None) == (threshold == "1")
+    with pytest.raises(ValueError, match="reconstruction"):
+        _register(spark, LAMBDA_CLOSING, verify=False)
+    after = catalog._staging.get(key)
+    assert after.status == "success" and after.catalyst_sql == "_udf_param_0 + 1"
+    assert publish_state() == (1, written_back_at)
+    # Unflushed stays staged for the next flush; flushed is not appended twice.
+    staged = [row.udf_key for row in catalog._staging.staged_successes()]
+    assert staged == ([] if threshold == "1" else [key])

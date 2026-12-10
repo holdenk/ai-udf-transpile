@@ -171,13 +171,26 @@ def shutdown() -> None:
     conf.reset_runtime()
 
 
-def _overwrite_refusal(row: Any, result: TranspileResult) -> Optional[str]:
-    """Why register_impl must not replace this catalog row now; None if it may."""
+def _claim_fresh(row: Any, spark: Any) -> bool:
+    """The row's claim is younger than claimTimeoutSeconds."""
+    from datetime import timedelta
+
+    from ai_udf_transpile.catalog import parse_iso, utc_now
+
+    claimed = parse_iso(row.claimed_at)
+    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT]))
+    return claimed is not None and utc_now() - claimed < timedelta(seconds=timeout)
+
+
+def _overwrite_refusal(row: Any, result: TranspileResult, spark: Any) -> Optional[str]:
+    """Why register_impl must not replace this local catalog row now; None if it may."""
     if row is None:
         return None
-    if row.status in {"running", "provisional"}:
+    if row.status in {"running", "provisional"} and _claim_fresh(row, spark):
         # A worker (or another registration) owns the row until it finishes
-        # or claimTimeoutSeconds reclaims it.
+        # or claimTimeoutSeconds passes. Past that the owner is presumed dead
+        # (a registration that crashed before promoting leaves a provisional
+        # row behind, and nothing reclaims it without a worker).
         return f"a transpile of this UDF is in flight (status={row.status}); retry once it finishes"
     same_payload = (row.target_kind, row.catalyst_sql, row.impl_source, row.impl_class) == (
         result.kind,
@@ -196,7 +209,7 @@ def _overwrite_refusal(row: Any, result: TranspileResult) -> Optional[str]:
 
 
 def _restore_success(catalog: Any, row: Any) -> None:
-    """Put back a serving success that a failed registration replaced."""
+    """Put back a serving success that a failed registration replaced, publish state included."""
     catalog.upsert_success(
         udf_key=row.udf_key,
         source_text=row.source_text,
@@ -213,6 +226,8 @@ def _restore_success(catalog: Any, row: Any) -> None:
         tolerance=row.tolerance,
         reviewed_by=row.reviewed_by,
         reviewed_at=row.reviewed_at,
+        publish_ready=row.publish_ready,
+        written_back_at=row.written_back_at,
     )
 
 
@@ -303,7 +318,9 @@ def register_impl(
                 f"impl_source must define: {rust_signature(in_types, out_type)}"
             )
 
-    refusal = _overwrite_refusal(catalog.get(key), result)
+    # Local rows only: a write-back catalog's get() falls through to the
+    # shared table, whose rows are backfilled (and parked) by lookup, not here.
+    refusal = _overwrite_refusal(catalog.get_local(key), result, spark)
     if refusal:
         raise ValueError(f"register_impl refused: {refusal}")
 
@@ -369,8 +386,8 @@ def register_impl(
 
     # Checked again: verification can take a while, and a worker may have
     # claimed the row meanwhile.
-    previous = catalog.get(key)
-    refusal = _overwrite_refusal(previous, result)
+    previous = catalog.get_local(key)
+    refusal = _overwrite_refusal(previous, result, spark)
     if refusal:
         raise ValueError(f"register_impl refused: {refusal}")
     # Hidden until promote_success below, regardless of verify: a concurrent
