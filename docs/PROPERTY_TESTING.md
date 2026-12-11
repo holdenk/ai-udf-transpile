@@ -90,18 +90,21 @@ draw an unscaled integer and shift it by the scale, so every value is
 exactly representable at `(p, s)`; doubles draw finite float64 values
 (float32 for a `float` column, which is all the column can hold) or one of
 the double built-ins, so NaN and ±inf come up in random draws as well;
-strings draw from assigned, non-surrogate code points (and only with
-`partyOnStrings`); timestamps are naive, 1900–2100. Every type also draws
-`None`.
+strings draw up to 16 assigned, non-surrogate code points; timestamps are
+naive, 1900–2100. Every type also draws `None`.
 
 A string parameter whose samples are JSON or query strings draws documents
 of that format instead ([`structured.py`](../ai_udf_transpile/structured.py)).
 The gate reads the keys and per-key value types off the samples. A JSON draw
-makes each known key present or missing, takes its value from an observed
-type about half the time and from any JSON value otherwise (null, boolean,
-number, text, list, nested object), and sometimes adds an unknown key. A
-query draw mixes known, `x`-prefixed and random keys, repeats keys, and
-leaves values empty. About one draw in four is `NULL`. These are the inputs
+takes each value from an observed type about half the time and from any JSON
+value otherwise (null, boolean, number, text, list, nested object). Half the
+JSON draws keep every known key, nested keys included, so a parser that
+indexes them does not just raise `KeyError` and the row is compared; the
+other half make each known key present or missing and sometimes add an
+unknown key. A query draw mixes known, `x`-prefixed and random keys, repeats
+keys, and leaves values empty. Plain random text and `NULL` stay in the mix,
+about one draw in six each; `NULL` is the first branch, so Hypothesis's
+simplest draw always tries it. These are the inputs
 that tell `get_json_object` or a regex from the Python parser. Callers can
 name a format per parameter (`string_formats={index: "json"}`, stored in the
 catalog by `python -m ai_udf_transpile.annotate`), which works
@@ -114,19 +117,25 @@ used to hand `int`/`smallint`/`tinyint` columns int64 values and build
 was rejected as "sql raised". `tests/test_property_inputs.py` now pins
 this as a property of the generators.
 
-### Strings are off by default
+### Strings: random text, real samples, and opt-in built-ins
 
-A `string` parameter may hold a date, JSON, or a number. Random text says
-nothing about a JSON parser: Python raises, the SQL returns `NULL`, and
-under the policy below that counts as agreement. So the gate invents string
-values only with `spark.sql.experimental.aiUdfTranspile.partyOnStrings`;
-real samples always run. A string UDF verified with neither samples nor
-`partyOnStrings` logs a warning: it was checked only on `NULL`.
+A `string` parameter always draws random text and `NULL`, and real samples
+always run on top. Random text still says little about a parser: Python
+raises, the SQL returns `NULL`, and under the policy below that counts as
+agreement. It does catch rewrites that disagree on arbitrary text (a wrong
+`reverse`, `regexp_extract` returning `''` where Python returns `None`). A
+string UDF verified with neither samples nor `partyOnStrings` logs a
+warning: its strings were only random text.
 
-The exception is a structured string. When every sampled value of a string
-parameter is a JSON object or a `k=v&k=v` query string, the gate draws that
-parameter in the same format (`structuredStrings`, on by default, with or
-without `partyOnStrings`), so the parser gets valid input.
+The built-in adversarial strings (`1_000`, `nan`, `ß`, ...) run only with
+`spark.sql.experimental.aiUdfTranspile.partyOnStrings`: they reject
+rewrites on values such as `int("1_000")` that a column of real IDs never
+holds.
+
+When every sampled value of a string parameter is a JSON object or a
+`k=v&k=v` query string, the gate draws that parameter mostly in the same
+format (`structuredStrings`, on by default, with or without
+`partyOnStrings`), so the parser gets valid input.
 
 `spark.sql.experimental.aiUdfTranspile.minStringEvidence` (default 0 = off)
 turns the warning into a failure. Verification fails when a string parameter was
@@ -198,11 +207,10 @@ it, it is probably not pulling its weight.
 
 - **Sampled, not exhaustive.** A rewrite wrong only on inputs no sample,
   built-in, or draw reaches will pass.
-- **Strings** are only as good as the real samples, unless you turn on
-  `partyOnStrings`, and even then random text rarely hits a parser's valid
-  inputs. Only JSON objects and
-  query strings are learned from samples; dates, CSV, XML and the like draw
-  nothing unless `partyOnStrings` is on. Generated documents follow the
+- **Strings** are only as good as the real samples: random text rarely
+  hits a parser's valid inputs, with or without `partyOnStrings`. Only JSON
+  objects and query strings are learned from samples; dates, CSV, XML and
+  the like draw only random text and the samples themselves. Generated documents follow the
   sampled keys, so a rewrite wrong only on keys no sample shows (or on a
   format with no sample at all) is not reached.
 - **Python raises → anything goes.** A UDF that raises on most inputs gives

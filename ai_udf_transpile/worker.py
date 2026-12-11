@@ -217,11 +217,12 @@ def process_row(
                 and not samples
             ):
                 # partyOnStrings is off and nothing was sampled: this row's
-                # "verified" rests on NULL-only string evidence. That is the
-                # documented default, but a silent sampling gap should at
-                # least be visible in the logs.
+                # "verified" rests on random text alone, which rarely
+                # reaches a parser's valid inputs. That is the documented
+                # default, but a silent sampling gap should at least be
+                # visible in the logs.
                 logger.warning(
-                    "verified %s with no string evidence (partyOnStrings off, no samples); "
+                    "verified %s on random strings only (partyOnStrings off, no samples); "
                     "string columns may be unexercised",
                     key[:12],
                 )

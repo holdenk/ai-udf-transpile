@@ -1377,7 +1377,21 @@ def _double_examples_for(stype: str) -> list[float]:
     return out
 
 
-def _strategy_for(spark_type: str, *, party_on_strings: bool = False) -> SearchStrategy[Any]:
+def _random_text() -> SearchStrategy[str]:
+    """Plain random text for a string parameter, drawn whatever the samples hold.
+
+    Excludes surrogates (invalid in Spark strings) and codepoints
+    unassigned in this Python's Unicode: the JVM may run a newer Unicode
+    and case-map them (e.g. U+A7D5 -> U+A7D4 on JDKs with Unicode 16 vs
+    Python 3.13's 15.1), a version skew no rewrite can control.
+    Assigned-char mappings are stable per Unicode policy.
+    """
+    from hypothesis import strategies as st
+
+    return st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cn")), max_size=16)
+
+
+def _strategy_for(spark_type: str) -> SearchStrategy[Any]:
     from hypothesis import strategies as st
 
     t = spark_type.strip().lower()
@@ -1417,18 +1431,9 @@ def _strategy_for(spark_type: str, *, party_on_strings: bool = False) -> SearchS
             st.floats(allow_nan=False, allow_infinity=False, width=32 if t == "float" else 64),
             st.sampled_from(_double_examples_for(t)),
         )
-    if t == "string" and not party_on_strings:
-        return st.none()
     if t == "string":
-        # Exclude surrogates (invalid in Spark strings) and codepoints
-        # unassigned in this Python's Unicode: the JVM may run a newer
-        # Unicode and case-map them (e.g. U+A7D5 -> U+A7D4 on JDKs with
-        # Unicode 16 vs Python 3.13's 15.1), a version skew no rewrite can
-        # control. Assigned-char mappings are stable per Unicode policy.
-        return st.one_of(
-            st.none(),
-            st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cn")), max_size=16),
-        )
+        # Real sampled rows run as explicit examples on top of these draws.
+        return st.one_of(st.none(), _random_text())
     if t in {"boolean", "bool"}:
         return st.one_of(st.none(), st.booleans())
     if t == "binary":
@@ -2040,14 +2045,18 @@ def _sampled_values(samples: Optional[list], index: int, arity: int) -> list:
 def _structured_string_strategy(
     format_name: str, samples: Optional[list], index: int, arity: int
 ) -> SearchStrategy[Any]:
-    """Mostly documents of ``format_name`` shaped like the sampled values, sometimes NULL."""
+    """Mostly documents of ``format_name`` shaped like the sampled values,
+    sometimes plain random text, sometimes NULL.
+
+    NULL is the first branch, so Hypothesis's simplest draw always tries it.
+    """
     from hypothesis import strategies as st
 
     from ai_udf_transpile.structured import infer_shape, strategy_for_format
 
     shape = infer_shape(_sampled_values(samples, index, arity), format_name)
     documents = strategy_for_format(format_name, shape)
-    return st.one_of(documents, documents, documents, st.none())
+    return st.one_of(st.none(), documents, documents, documents, documents, _random_text())
 
 
 def hypothesis_check(
@@ -2069,9 +2078,12 @@ def hypothesis_check(
 ) -> tuple[bool, Optional[str]]:
     """Return (ok, error). Analysis failure / mismatch → (False, msg). Never raises to the worker.
 
-    ``party_on_strings`` invents string values. Off by default: a declared
-    string may be a date, JSON, or a number, and invented text is not
-    evidence. Real sampled rows still run either way.
+    String parameters always draw plain random text (and NULL); real
+    sampled rows run as explicit examples on top. ``party_on_strings`` adds
+    the built-in adversarial strings (``"1_000"``, ``"nan"``, ``"ß"``, ...)
+    one parameter at a time and across parameters. Off by default: a
+    declared string may be a date, JSON, or a number, and those values
+    reject rewrites for inputs the column may never hold.
 
     ``min_string_evidence`` (0 = off) fails the check when a string
     parameter was compared on fewer rows than this. A row counts when both
@@ -2136,7 +2148,7 @@ def hypothesis_check(
     from hypothesis import strategies as st
 
     try:
-        strategies = [_strategy_for(t, party_on_strings=party_on_strings) for t in input_types]
+        strategies = [_strategy_for(t) for t in input_types]
     except VerifyFailed as exc:
         # e.g. register_impl input_types with an unknown simple string;
         # the docstring says never raises.

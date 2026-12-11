@@ -36,7 +36,8 @@ time and the python UDF runs instead, silently. Each arm's physical plan is
 checked before it is timed.
 
 With --ai, strings are the values under test, so partyOnStrings is on by
-default; --sampled-strings-only verifies on the seeded rows alone. The
+default; --sampled-strings-only drops the built-in adversarial strings and
+verifies on the seeded rows plus random text. The
 string_gate column says which gate this run verified a rewrite under, or
 `cached` when the rewrite was already in $AI_UDF_TRANSPILE_SQLITE and this
 run verified nothing.
@@ -354,7 +355,7 @@ def main() -> int:
     parser.add_argument(
         "--sampled-strings-only",
         action="store_true",
-        help="with --ai: verify on the seeded domain rows alone (partyOnStrings off): a weaker gate",
+        help="with --ai: verify on seeded rows plus random text (partyOnStrings off): a weaker gate",
     )
     parser.add_argument("--timeout", type=int, default=900, help="with --ai: seconds to wait for each fill")
     args = parser.parse_args()

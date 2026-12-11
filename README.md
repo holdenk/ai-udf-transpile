@@ -44,12 +44,13 @@ A working experiment, not a dependency:
   and compares outputs at a tolerance; a wrong-but-lucky rewrite can pass.
   The vacuous-pass traps (python raises on every example, SQL returns
   anything) are closed, but "verified" means "matched every sampled input",
-  not "faithful". String columns are not invented: a string may hold a
-  date, JSON, or a number. Set
-  `spark.sql.experimental.aiUdfTranspile.partyOnStrings` to generate
-  string values anyway, or turn on [real-row sampling](#real-row-sampling)
-  (off by default) so verification also runs on rows your job actually
-  saw. What is generated, how rows are judged, and how the gate itself is
+  not "faithful". String columns get random text, which rarely looks like
+  the date, JSON, or number a column really holds, so turn on
+  [real-row sampling](#real-row-sampling) (off by default) to also verify
+  on rows your job actually saw; when those rows are JSON or query
+  strings, Hypothesis draws more documents with the same keys.
+  `spark.sql.experimental.aiUdfTranspile.partyOnStrings` adds built-in
+  adversarial strings (`1_000`, `nan`, `ß`, ...). What is generated, how rows are judged, and how the gate itself is
   tested: [docs/PROPERTY_TESTING.md](docs/PROPERTY_TESTING.md). And for
   service-calling UDFs the gate is only as
   strong as the verification env: with the service unreachable, a

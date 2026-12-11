@@ -116,6 +116,49 @@ def test_json_draws_leave_the_sample_shape():
     assert any(len(set(obj) - known) > 0 for obj in parsed)
 
 
+def _conforms(obj):
+    """Every sampled key present, each value of a type the samples show, nested ``meta`` too."""
+    return (
+        isinstance(obj["plan"], str)
+        and isinstance(obj["seats"], int)
+        and not isinstance(obj["seats"], bool)
+        and isinstance(obj["meta"], dict)
+        and set(obj["meta"]) == {"a"}
+        and isinstance(obj["meta"]["a"], int)
+        and not isinstance(obj["meta"]["a"], bool)
+    )
+
+
+# Many JSON draws keep every sampled key, so a parser that indexes them does not
+# just raise; some of those also keep every observed type, nested keys included.
+def test_json_draws_keep_the_sample_keys():
+    parsed = [
+        json.loads(text) for text in _draws(strategy_for_format("json", infer_shape(JSON_SAMPLES, "json")))
+    ]
+    keyed = [obj for obj in parsed if set(obj) == {"plan", "seats", "meta"}]
+    assert len(keyed) >= len(parsed) // 3
+    assert any(_conforms(obj) for obj in keyed)
+    assert any(not isinstance(obj["plan"], str) for obj in keyed)
+
+
+# A structured string parameter still draws plain random text and NULL beside its documents.
+def test_structured_parameter_mixes_in_plain_text():
+    from ai_udf_transpile.verify import _structured_string_strategy
+
+    samples = [(text,) for text in JSON_SAMPLES]
+    drawn = _draws(_structured_string_strategy("json", samples, 0, 1))
+    assert any(value is None for value in drawn)
+    assert any(isinstance(value, str) and _is_object(value) for value in drawn)
+    assert any(isinstance(value, str) and len(value) > 0 and not _is_object(value) for value in drawn)
+
+
+def _is_object(text):
+    try:
+        return isinstance(json.loads(text), dict)
+    except ValueError:
+        return False
+
+
 # Query draws leave the sampled shape: missing key, prefixed key, repeated key, empty value.
 def test_query_draws_leave_the_sample_shape():
     drawn = _draws(strategy_for_format("query", infer_shape(QUERY_SAMPLES, "query")))

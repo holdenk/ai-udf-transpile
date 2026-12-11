@@ -27,8 +27,10 @@ BINARY_CODEX = PREFIX + "binary.codex"
 MAX_EXAMPLES = PREFIX + "maxExamples"
 # What the AI backends see: source (AST), bytecode, or source+bytecode.
 AI_REPRESENTATION = PREFIX + "aiRepresentation"
-# Invent string values during Hypothesis. Off: a string column may hold a
-# date, JSON, or a number, so random text is not evidence.
+# Also run the built-in adversarial strings ("1_000", "nan", "ß", ...) during
+# Hypothesis. Random text is drawn either way. Off: a string column may hold
+# a date, JSON, or a number, and these values reject rewrites on inputs the
+# column may never hold.
 PARTY_ON_STRINGS = PREFIX + "partyOnStrings"
 # Fail verification when a string parameter was compared on fewer than this
 # many rows where both sides returned a value and that parameter was not NULL.

@@ -7,6 +7,21 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### String parameters always draw random text (2026-12-11)
+
+With `partyOnStrings` off (the default), a string parameter drew only `NULL`,
+so without samples a string UDF was verified on no string content at all and
+an identity rewrite of a string reversal passed. Hypothesis now always draws
+random text beside `NULL`, and sampled rows still run as explicit examples.
+`partyOnStrings` now only adds the built-in adversarial strings (`1_000`,
+`nan`, `ß`, ...), one parameter at a time and across parameters. A JSON or
+query-string parameter mixes in random text too. Half its JSON draws now keep
+every sampled key, nested keys included, so a parser that indexes them is
+compared instead of raising `KeyError`. `_strategy_for` no longer takes
+`party_on_strings`. More rewrites can now fail verification: any rewrite that
+differs from the Python on arbitrary text, such as `regexp_extract` returning
+`''` where the Python returns `None`.
+
 ### The gate and prompts cover the bugs filed against Spark's own transpiler (2026-12-11)
 
 The bugs and fixes filed under SPARK-54783 (Spark's static Python UDF
