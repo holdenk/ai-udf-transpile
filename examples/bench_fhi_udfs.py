@@ -35,11 +35,10 @@ expression with a higher-order-function lambda in it is dropped at plan
 time and the python UDF runs instead, silently. Each arm's physical plan is
 checked before it is timed.
 
-With --ai, strings are the values under test, so partyOnStrings is on by
-default; --sampled-strings-only verifies on the seeded rows alone. The
-string_gate column says which gate this run verified a rewrite under, or
-`cached` when the rewrite was already in $AI_UDF_TRANSPILE_SQLITE and this
-run verified nothing.
+With --ai, partyOnStrings is on: string inputs are refused without it. The
+string_gate column is `party` when this run verified a rewrite, or `cached`
+when the rewrite was already in $AI_UDF_TRANSPILE_SQLITE and this run
+verified nothing.
 
   export SPARK_HOME=~/spark
   python examples/bench_fhi_udfs.py [rows] [--rounds N] [--csv PATH]
@@ -281,15 +280,16 @@ def fill_from_ai(
     sqlite = os.environ.get("AI_UDF_TRANSPILE_SQLITE") or os.path.join(
         tempfile.mkdtemp(prefix="ai-udf-fhi-"), "cache.sqlite"
     )
+    # Before enable(): the inline worker may poll at once, and string inputs
+    # are refused without partyOnStrings.
+    conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
     catalog = enable(spark, sqlite_path=sqlite, backend=ai_backend(spark), inline_worker=True)
     spark.conf.set(PY_TRANSPLIERS_CONF, "ai")
     spark.conf.set(TRANSPILE_CONF, "true")
-    conf.set_value(conf.PARTY_ON_STRINGS, "false" if args.sampled_strings_only else "true", spark)
     # The seed rows below reach verification only through real-row sampling,
-    # which is off by default; without it --sampled-strings-only would verify
-    # on no strings at all.
+    # which is off by default.
     conf.set_value(conf.SAMPLING, "true", spark)
-    string_gate = "sampled" if args.sampled_strings_only else "party"
+    string_gate = "party"
     version = str(spark.version)
     sources = {n: canonical_source_from_func(funcs[n]) for n in names}
     # A row already terminal in a reused catalog is served as it is: this run
@@ -351,11 +351,6 @@ def main() -> int:
         help="which input column to time each arm over (default: both)",
     )
     parser.add_argument("--ai", action="store_true", help="also time whatever the AI chain serves, live")
-    parser.add_argument(
-        "--sampled-strings-only",
-        action="store_true",
-        help="with --ai: verify on the seeded domain rows alone (partyOnStrings off): a weaker gate",
-    )
     parser.add_argument("--timeout", type=int, default=900, help="with --ai: seconds to wait for each fill")
     args = parser.parse_args()
     unknown = [n for n in args.only if n not in FHI_UDFS]

@@ -300,9 +300,44 @@ def _spark_version(spark: Any) -> str:
         return "unknown"
 
 
-def _inputs_allowed(in_cats: list[str], spark: Any) -> bool:
+_ALLOW_STRING_INPUTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ai_udf_allow_string_inputs", default=False
+)
+
+
+@contextlib.contextmanager
+def allow_string_inputs() -> Iterator[None]:
+    """Lift the ``partyOnStrings`` gate inside the block, in this context only.
+
+    For the reconstruction smoke test: the worker and ``register_impl`` verify
+    string rows with the flag off too, and a probe the gate declined would
+    report no opinion and let the row be promoted unchecked. Queries on other
+    threads still see the gate.
+    """
+    token = _ALLOW_STRING_INPUTS.set(True)
+    try:
+        yield
+    finally:
+        _ALLOW_STRING_INPUTS.reset(token)
+
+
+def inputs_refused(in_cats: list[str], spark: Any) -> Optional[str]:
+    """Why a UDF with these input categories is not transpiled here, or None.
+
+    String inputs need ``partyOnStrings``: random text is weak evidence for
+    a string UDF, so with the flag off (the default) the Python UDF runs.
+    """
     allowed = conf.get_csv(conf.INPUT_CATEGORIES, spark, conf.DEFAULTS[conf.INPUT_CATEGORIES])
-    return all(cat in allowed for cat in in_cats)
+    gated = [cat for cat in in_cats if cat not in allowed]
+    if gated:
+        return f"inputs {sorted(set(gated))} not enabled by {conf.INPUT_CATEGORIES}"
+    if (
+        "string" in in_cats
+        and not _ALLOW_STRING_INPUTS.get()
+        and not conf.get_bool(conf.PARTY_ON_STRINGS, spark, False)
+    ):
+        return f"string inputs need {conf.PARTY_ON_STRINGS}=true"
+    return None
 
 
 def _maybe_wrap_sampling(spark: Any, key: str, in_cats: list[str], params: list[str]) -> None:
@@ -371,8 +406,9 @@ def get_transpiler_class() -> type[Any]:
                 out_type = return_spark_type(returnType)
                 if in_types is None or in_cats is None or out_type is None:
                     return None
-                if not _inputs_allowed(in_cats, spark):
-                    logger.debug("input categories %s gated out by conf", in_cats)
+                refused = inputs_refused(in_cats, spark)
+                if refused:
+                    logger.debug("input categories %s gated out: %s", in_cats, refused)
                     return None
                 captures = extract_captures(func, function_ast, params)
                 if captures is None:

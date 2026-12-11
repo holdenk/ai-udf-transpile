@@ -5,8 +5,10 @@ A string parameter often holds JSON or a ``k=v&k=v`` query string. Random
 text makes the parser raise, and a row where Python raises is never
 compared. ``detect_format`` and ``infer_shape`` read the format and the keys
 off sampled values; ``strategy_for_format`` draws valid documents of that
-format that sometimes drift from the sample (a missing key, a nested value,
-a prefixed key) so a wrong rewrite has a chance to differ.
+format that drift from the sample (a missing key, a value of another type,
+a nested value, a prefixed key) so a wrong rewrite has a chance to differ.
+For JSON, half the draws keep every top-level sampled key, so a parser that
+indexes those keys does not just raise and the row is actually compared.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from hypothesis import strategies as st
 from hypothesis.strategies import SearchStrategy
@@ -163,11 +165,13 @@ def _any_json_value() -> SearchStrategy[Any]:
     )
 
 
-def _value_for(types: set[str], children: Optional[Shape], depth: int) -> SearchStrategy[Any]:
-    """A value for a key: about half the draws use an observed type, the rest anything."""
-    anything = _any_json_value()
-    if len(types) == 0:
-        return anything
+def _observed_value(
+    types: set[str],
+    children: Optional[Shape],
+    depth: int,
+    nested: Callable[[Shape, int], SearchStrategy[dict]],
+) -> SearchStrategy[Any]:
+    """A value of one of the observed ``types``; a nested object is drawn by ``nested``."""
     observed: list[SearchStrategy[Any]] = []
     scalars = _scalar_by_type()
     for name in sorted(types):
@@ -176,10 +180,48 @@ def _value_for(types: set[str], children: Optional[Shape], depth: int) -> Search
         elif name == "list":
             observed.append(st.lists(_any_json_value(), max_size=3))
         elif children is not None:
-            observed.append(_object_for(children, depth + 1))
+            observed.append(nested(children, depth + 1))
         else:
             observed.append(st.dictionaries(_key(), _any_json_value(), max_size=3))
-    return st.one_of(st.one_of(*observed), anything)
+    if len(observed) == 0:
+        return _any_json_value()
+    return st.one_of(*observed)
+
+
+def _value_for(
+    types: set[str],
+    children: Optional[Shape],
+    depth: int,
+    nested: Optional[Callable[[Shape, int], SearchStrategy[dict]]] = None,
+) -> SearchStrategy[Any]:
+    """A value for a key: about half the draws use an observed type, the rest anything.
+
+    An observed nested object is drawn by ``nested`` (default ``_object_for``).
+    """
+    anything = _any_json_value()
+    if len(types) == 0:
+        return anything
+    return st.one_of(_observed_value(types, children, depth, nested or _object_for), anything)
+
+
+def _object_with_known_keys(shape: Shape, depth: int) -> SearchStrategy[dict]:
+    """An object with every known key; values as in ``_object_for``.
+
+    A parser that indexes the sampled keys does not raise ``KeyError`` on
+    these, so Python returns a value and the row is actually compared,
+    while each value still leaves its observed type about half the time.
+    A nested object keeps its own known keys only when its value is drawn
+    from the observed object type; the other half may be any JSON value,
+    ``{}`` included.
+    """
+    if len(shape.types) == 0:
+        return st.dictionaries(_key(), _any_json_value(), max_size=3)
+    return st.fixed_dictionaries(
+        {
+            key: _value_for(types, shape.children.get(key), depth, _object_with_known_keys)
+            for key, types in shape.types.items()
+        }
+    )
 
 
 def _object_for(shape: Shape, depth: int) -> SearchStrategy[dict]:
@@ -226,14 +268,17 @@ def _query_strategy(shape: Shape) -> SearchStrategy[str]:
 def strategy_for_format(format_name: str, shape: Shape) -> SearchStrategy[str]:
     """Strings of ``format_name`` that start from ``shape`` and often leave it.
 
-    JSON: each known key is independently present or missing; its value is
-    of an observed type about half the time and any JSON value (null, bool,
-    number, text, list, nested object) otherwise; sometimes one extra key.
+    JSON: each value is of an observed type about half the time and any
+    JSON value (null, bool, number, text, list, nested object) otherwise.
+    Half the draws keep every top-level known key (a nested object keeps its
+    keys when its value takes the observed type); in the other half each
+    known key is independently present or missing and sometimes one extra
+    key is added.
     Query: pairs of known, prefixed and random keys, with repeated keys and
     empty values.
     """
     if format_name == FORMAT_JSON:
-        return _object_for(shape, 1).map(json.dumps)
+        return st.one_of(_object_with_known_keys(shape, 1), _object_for(shape, 1)).map(json.dumps)
     if format_name == FORMAT_QUERY:
         return _query_strategy(shape)
     raise ValueError(f"unknown string format: {format_name}")

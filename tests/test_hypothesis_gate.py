@@ -7,6 +7,8 @@ so each negative test asserts a specific error string, not just ``not ok``.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 pytest.importorskip("pyspark")
@@ -173,11 +175,10 @@ def test_java_udf_correct_passes(spark):
     assert ok, err
 
 
-def test_string_contents_ignored_unless_party_on(spark):
-    # Identity is not a reversal, but None matches None. Without the flag
-    # there is no string content to disagree on.
-    ok, err = _check(BACKWARDS_PY, _sql("_udf_param_0"), ["string"], "string", spark, max_examples=5)
-    assert ok, err
+# Identity is not a reversal. Random text is drawn with or without
+# partyOnStrings, so string content disagrees either way, with no samples.
+@pytest.mark.parametrize("party_on_strings", [False, True])
+def test_string_contents_drawn_with_or_without_party(spark, party_on_strings):
     ok, err = _check(
         BACKWARDS_PY,
         _sql("_udf_param_0"),
@@ -185,7 +186,7 @@ def test_string_contents_ignored_unless_party_on(spark):
         "string",
         spark,
         max_examples=20,
-        party_on_strings=True,
+        party_on_strings=party_on_strings,
     )
     assert not ok
     assert "mismatch" in (err or "")
@@ -223,13 +224,10 @@ def test_java_udf_verify_requires_spark():
 
 def test_strategies_generate_null_zero_and_text():
     from hypothesis import find
-    from hypothesis.errors import NoSuchExample
 
     # find() raises NoSuchExample if the value cannot be generated.
     assert find(_strategy_for("string"), lambda v: v is None) is None
-    with pytest.raises(NoSuchExample):
-        find(_strategy_for("string"), lambda v: isinstance(v, str))
-    assert find(_strategy_for("string", party_on_strings=True), lambda v: isinstance(v, str) and len(v) > 3)
+    assert find(_strategy_for("string"), lambda v: isinstance(v, str) and len(v) > 3)
     assert find(_strategy_for("bigint"), lambda v: v == 0) == 0
     assert find(_strategy_for("boolean"), lambda v: v is False) is False
 
@@ -277,13 +275,14 @@ def _check_structured(source, sql, return_type, samples, spark, **kwargs):
     )
 
 
-# min_string_evidence rejects a string UDF that was compared on no non-NULL string row.
+# min_string_evidence rejects a string UDF compared on too few non-NULL string
+# rows: one random draw and no samples is at most one row.
 def test_min_string_evidence_rejects_without_samples(spark):
     ok, err = _check_evidence("reverse(_udf_param_0)", None, spark)
     assert ok, err
     ok, err = _check_evidence("reverse(_udf_param_0)", None, spark, min_string_evidence=3)
     assert not ok
-    assert "string parameter 0 was compared on 0 rows" in (err or "")
+    assert re.search(r"string parameter 0 was compared on [01] rows", err or ""), err
     assert "at least 3" in (err or "")
 
 
@@ -308,7 +307,10 @@ def test_wrong_json_rewrite_rejected_by_structured_draws(spark):
     assert "mismatch on" in (err or "")
 
 
-# With structured_strings off the same wrong JSON rewrite passes.
+# With structured_strings off the same wrong JSON rewrite passes: random text
+# is never a JSON object with a "plan" key, so Python raises on every draw.
+# (No query-string twin: random text like "=" makes the parser return None
+# where regexp_extract returns '', so random draws alone sometimes catch it.)
 def test_wrong_json_rewrite_passes_without_structured_draws(spark):
     ok, err = _check_structured(
         JSON_PLAN_PY, JSON_PLAN_BAD_SQL, "string", JSON_SAMPLES, spark, structured_strings=False
@@ -321,14 +323,6 @@ def test_wrong_query_rewrite_rejected_by_structured_draws(spark):
     ok, err = _check_structured(QUERY_UTM_PY, QUERY_UTM_BAD_SQL, "string", QUERY_SAMPLES, spark)
     assert not ok
     assert "mismatch on" in (err or "")
-
-
-# With structured_strings off the same wrong query-string rewrite passes.
-def test_wrong_query_rewrite_passes_without_structured_draws(spark):
-    ok, err = _check_structured(
-        QUERY_UTM_PY, QUERY_UTM_BAD_SQL, "string", QUERY_SAMPLES, spark, structured_strings=False
-    )
-    assert ok, err
 
 
 # A correct query-string rewrite still verifies with structured draws on.
@@ -399,7 +393,9 @@ def test_catalog_annotation_drives_generation_without_samples(spark, tmp_path):
         verdicts = []
 
         def verify(**kwargs):
-            verdicts.append(hypothesis_check(**kwargs))
+            # The worker always runs the built-in strings, and '{"a": 1}' alone
+            # catches this rewrite; drop them to isolate the annotation's effect.
+            verdicts.append(hypothesis_check(**{**kwargs, "party_on_strings": False}))
             return verdicts[-1]
 
         assert catalog.claim("k", "stub")
