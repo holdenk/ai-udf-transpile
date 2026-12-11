@@ -50,6 +50,31 @@ tests for them and the prompts warn about them:
 `tests/test_property_mutants.py` has a mutant for each class, and on the old
 gate five of them survived or a correct rewrite was rejected.
 
+### register_impl no longer overwrites rows it should leave alone (2026-12-10)
+
+`register_impl` replaced the catalog row in any status. If its reconstruction
+smoke test then failed, the rewrite that had been serving was gone: the key
+was left failed with nothing to serve. It also overwrote a row a worker was
+still transpiling, and re-registering the exact rewrite a reviewer had
+rejected, or that was awaiting approval, put it in service, since human rows
+are never gated. Now a failed smoke test puts the previous local success
+back, publish state included (a shared-table row is never copied in this
+way), and `register_impl` raises `ValueError` for a `running` or
+`provisional` row whose claim is younger than `claimTimeoutSeconds`, and for
+the same payload that is awaiting approval or was rejected (also after a
+retry cleared the review stamp, through `rejected_digests`). A different
+payload still replaces the row and clears its review. Catalogs gain
+`get_local()`, which never falls through to the shared table.
+
+### Library approve and reject require the reviewed digest (2026-12-10)
+
+The 2026-12-07 pin was opt-in: `catalog.approve(key, reviewer)` with no
+`expected_digest` still signed off whatever payload sat on the row by then,
+on SQLite, Delta and the write-back wrapper. `expected_digest` is now a
+required keyword on `approve` and `reject`, and an empty one raises
+`ValueError`. Breaking for key-only callers: pass `payload_digest(row)` of the
+row you reviewed. The CLI's `--approve`/`--reject` without `--digest` pin the
+row they resolve, so a payload swapped in after that is still refused.
 ### A shared-table row cannot claim it needs no review (2026-12-10)
 
 `requireApproval` exempts rewrites with origin `human` or `bytecode`, and the

@@ -22,6 +22,7 @@ from ai_udf_transpile.catalog import (
     payload_digest,
     provisional_visible,
     rejection_error,
+    require_digest,
     tolerance_serves,
 )
 from ai_udf_transpile.targets import TranspileResult
@@ -188,6 +189,9 @@ class DeltaCatalog:
         return _row_from_spark(rows[0])
 
     def get(self, udf_key: str) -> Optional[CacheRow]:
+        return self._select(udf_key)
+
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
         return self._select(udf_key)
 
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]:
@@ -402,7 +406,11 @@ class DeltaCatalog:
         tolerance: Optional[float] = None,
         reviewed_by: Optional[str] = None,
         reviewed_at: Optional[str] = None,
+        publish_ready: bool = False,
+        written_back_at: Optional[str] = None,
     ) -> None:
+        # publish_ready / written_back_at are SQLite staging flags; a Delta
+        # catalog has no write-back staging to restore.
         if not return_type or not input_types:
             raise ValueError("upsert_success requires known types")
         now = iso_now()
@@ -488,11 +496,12 @@ class DeltaCatalog:
         ).collect()
         return [_row_from_spark(r) for r in rows]
 
-    def _review(self, udf_key: str, sets: str, reviewer: str, expected_digest: Optional[str]) -> bool:
+    def _review(self, udf_key: str, sets: str, reviewer: str, expected_digest: str) -> bool:
+        require_digest(expected_digest)
         before = self._select(udf_key)
         if before is None or before.status != AWAITING_APPROVAL:
             return False
-        if expected_digest is not None and payload_digest(before) != expected_digest:
+        if payload_digest(before) != expected_digest:
             return False
         now = iso_now()
         # Pin the row we digested: updated_at is only second-resolution, so pin the payload too.
@@ -529,12 +538,10 @@ class DeltaCatalog:
         after = self._select(udf_key)
         return after is not None and after.reviewed_by == reviewer and after.reviewed_at == now
 
-    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool:
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: str) -> bool:
         return self._review(udf_key, "status = 'success', error = NULL", reviewer, expected_digest)
 
-    def reject(
-        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
-    ) -> bool:
+    def reject(self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: str) -> bool:
         now = iso_now()
         sets = (
             f"status = 'failed', error = {_sql_str(rejection_error(reviewer, reason))}, "

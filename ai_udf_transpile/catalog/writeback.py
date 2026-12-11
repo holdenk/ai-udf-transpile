@@ -283,6 +283,9 @@ class WritebackCatalog:
         row = self._staging.get(udf_key)
         return row if row is not None else self._remote_success(udf_key)
 
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
+        return self._staging.get(udf_key)
+
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]:
         kind, row = self._staging.lookup(udf_key, spark=spark)
         if kind == HIT:
@@ -359,7 +362,7 @@ class WritebackCatalog:
     def awaiting_approval(self) -> list[CacheRow]:
         return self._staging.awaiting_approval()
 
-    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool:
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: str) -> bool:
         # The approved row is publish-ready; append it to the shared table
         # (threshold permitting) so other readers see the sign-off too.
         if not self._staging.approve(udf_key, reviewer, expected_digest=expected_digest):
@@ -367,9 +370,7 @@ class WritebackCatalog:
         self._maybe_flush()
         return True
 
-    def reject(
-        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
-    ) -> bool:
+    def reject(self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: str) -> bool:
         return self._staging.reject(udf_key, reviewer, reason, expected_digest=expected_digest)
 
     def note_verified(self, udf_key: str) -> None:

@@ -56,6 +56,12 @@ def publish_verified(catalog: Any, udf_key: str) -> None:
         note(udf_key)
 
 
+def require_digest(expected_digest: str) -> None:
+    """A review must name the payload the reviewer saw: ``payload_digest(row)``."""
+    if not expected_digest:
+        raise ValueError("approve/reject need expected_digest=payload_digest(row) of the row you reviewed")
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -125,6 +131,9 @@ class CacheRow:
     # Local SQLite staging flag: set once this success row has been appended
     # to the configured write-back table. Not a shared-table column.
     written_back_at: Optional[str] = None
+    # Local SQLite staging flag: the success passed every check and may be
+    # appended to the write-back table. Not a shared-table column.
+    publish_ready: bool = False
     # Manual approval (requireApproval). Set when a person approved the
     # current payload, or rejected it (then status is failed). Cleared
     # whenever a new payload is written: a fresh rewrite needs a fresh review.
@@ -183,6 +192,10 @@ class CacheRow:
 
 class Catalog(Protocol):
     def get(self, udf_key: str) -> Optional[CacheRow]: ...
+
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
+        """This catalog's own row: never a shared-table row (``get`` may fall through)."""
+        ...
 
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]: ...
 
@@ -246,17 +259,17 @@ class Catalog(Protocol):
         tolerance: Optional[float] = None,
         reviewed_by: Optional[str] = None,
         reviewed_at: Optional[str] = None,
+        publish_ready: bool = False,
+        written_back_at: Optional[str] = None,
     ) -> None: ...
 
     def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None: ...
 
     def awaiting_approval(self) -> list[CacheRow]: ...
 
-    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool: ...
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: str) -> bool: ...
 
-    def reject(
-        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
-    ) -> bool: ...
+    def reject(self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: str) -> bool: ...
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int: ...
 

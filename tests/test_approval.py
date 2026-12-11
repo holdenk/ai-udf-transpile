@@ -14,7 +14,7 @@ from ai_udf_transpile.approval import (
     parse_triggers,
 )
 from ai_udf_transpile.backends.fake import FakeBackend, greet, kms_encrypt, plus_one
-from ai_udf_transpile.catalog import AWAITING_APPROVAL, HIT, WAIT
+from ai_udf_transpile.catalog import AWAITING_APPROVAL, HIT, WAIT, payload_digest
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.catalog.writeback import WritebackCatalog
 from ai_udf_transpile.keys import canonical_source_from_func
@@ -127,13 +127,15 @@ def test_worker_parks_string_udf_and_approve_serves_it(tmp_path):
     assert cat.get("k").status == AWAITING_APPROVAL
 
     assert [r.udf_key for r in cat.awaiting_approval()] == ["k"]
-    assert cat.approve("k", "alice")
+    assert cat.approve("k", "alice", expected_digest=payload_digest(cat.get("k")))
     kind, row = cat.lookup("k")
     assert kind == HIT
     assert (row.reviewed_by, row.status) == ("alice", "success")
     assert row.reviewed_at
     assert [r.udf_key for r in cat.staged_successes()] == ["k"]
-    assert not cat.approve("k", "alice"), "second approve is a no-op"
+    assert not cat.approve("k", "alice", expected_digest=payload_digest(cat.get("k"))), (
+        "second approve is a no-op"
+    )
 
 
 def test_worker_does_not_park_ungated_types(tmp_path):
@@ -148,7 +150,7 @@ def test_reject_fails_with_reason_and_keeps_candidate(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
     _pending(cat, "k", plus_one, ["bigint"], "bigint")
     _run(cat, "k")
-    assert cat.reject("k", "bob", "off by one on negatives")
+    assert cat.reject("k", "bob", "off by one on negatives", expected_digest=payload_digest(cat.get("k")))
     row = cat.get("k")
     assert row.status == "failed"
     assert row.error == "rejected by reviewer bob: off by one on negatives"
@@ -162,7 +164,7 @@ def test_new_payload_clears_review(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
     _pending(cat, "k", plus_one, ["bigint"], "bigint")
     _run(cat, "k")
-    cat.approve("k", "alice")
+    cat.approve("k", "alice", expected_digest=payload_digest(cat.get("k")))
     cat.mark_success("k", TranspileResult(kind="catalyst", sql="1 + _udf_param_0"), "fake")
     row = cat.get("k")
     assert row.reviewed_at is None and row.reviewed_by is None
@@ -178,7 +180,7 @@ def test_turning_approval_on_parks_existing_unreviewed_success(tmp_path):
     conf.set_value(conf.REQUIRE_APPROVAL, "string")
     assert cat.lookup("k")[0] == WAIT
     assert cat.get("k").status == AWAITING_APPROVAL
-    cat.approve("k", "alice")
+    cat.approve("k", "alice", expected_digest=payload_digest(cat.get("k")))
     assert cat.lookup("k")[0] == HIT, "an approved row stays served"
 
 
@@ -229,7 +231,7 @@ def test_writeback_unreviewed_remote_is_parked_locally(tmp_path):
     kind, row = reader.lookup("k")
     assert kind == WAIT
     assert row.status == AWAITING_APPROVAL
-    assert reader.approve("k", "alice")
+    assert reader.approve("k", "alice", expected_digest=payload_digest(reader.get("k")))
     local = reader._staging.get("k")
     assert local.status == "success" and local.written_back_at is None, "approval is re-published"
     assert reader.lookup("k")[0] == HIT
@@ -240,7 +242,7 @@ def test_writeback_reviewed_remote_is_served(tmp_path):
     conf.set_value(conf.REQUIRE_APPROVAL, "string")
     _pending(writer, "k", greet, ["string"], "string")
     _run(writer, "k")
-    writer.approve("k", "alice")
+    writer.approve("k", "alice", expected_digest=payload_digest(writer.get("k")))
     remote = writer.get("k")
     reader = _bare_writeback(SqliteCatalog(tmp_path / "r.sqlite"), remote)
     kind, row = reader.lookup("k")
@@ -265,7 +267,7 @@ def test_writeback_remote_exempt_origin_is_not_trusted(tmp_path, origin):
     local = reader._staging.get("k")
     assert local.origin == f"writeback:{origin}", "the backfilled copy keeps provenance, not the exemption"
     assert reader.lookup("k")[0] == WAIT
-    assert reader.approve("k", "alice")
+    assert reader.approve("k", "alice", expected_digest=payload_digest(reader.get("k")))
     assert reader.lookup("k")[0] == HIT
 
 
@@ -277,11 +279,11 @@ def test_writeback_local_rejection_beats_remote_approval(tmp_path):
     conf.set_value(conf.REQUIRE_APPROVAL, "string")
     reader = _bare_writeback(SqliteCatalog(tmp_path / "r.sqlite"), unreviewed)
     assert reader.lookup("k")[0] == WAIT
-    assert reader.reject("k", "bob", "wrong on unicode")
+    assert reader.reject("k", "bob", "wrong on unicode", expected_digest=payload_digest(reader.get("k")))
 
     # Another reader then approves and publishes the very same payload.
     writer.mark_awaiting_approval("k")
-    assert writer.approve("k", "alice")
+    assert writer.approve("k", "alice", expected_digest=payload_digest(writer.get("k")))
     reader._remote_success = lambda key: writer.get(key)
     kind, row = reader.lookup("k")
     assert kind == WAIT and row.status == "failed", "local rejection must hold"
@@ -293,7 +295,7 @@ def test_writeback_local_rejection_beats_remote_approval(tmp_path):
     # A different approved payload is a different candidate: served.
     writer.mark_success("k", TranspileResult(kind="catalyst", sql="'hi ' || _udf_param_0"), "fake")
     writer.mark_awaiting_approval("k")
-    assert writer.approve("k", "alice")
+    assert writer.approve("k", "alice", expected_digest=payload_digest(writer.get("k")))
     assert reader.lookup("k")[0] == HIT
 
 
@@ -315,9 +317,9 @@ def test_writeback_local_rejection_outlives_a_retry(tmp_path, retry_verifies):
     conf.set_value(conf.REQUIRE_APPROVAL, "string")
     reader = _bare_writeback(SqliteCatalog(tmp_path / "r.sqlite"), unreviewed)
     assert reader.lookup("k")[0] == WAIT
-    assert reader.reject("k", "bob", "wrong on unicode")
+    assert reader.reject("k", "bob", "wrong on unicode", expected_digest=payload_digest(reader.get("k")))
     writer.mark_awaiting_approval("k")
-    assert writer.approve("k", "alice")
+    assert writer.approve("k", "alice", expected_digest=payload_digest(writer.get("k")))
     reader._remote_success = lambda key: writer.get(key)
 
     # The cooldown expires and the reader's worker retries with a different

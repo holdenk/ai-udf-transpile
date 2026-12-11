@@ -26,8 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Install
@@ -52,7 +52,7 @@ jobs:
       MAVEN_OPTS: "-Xmx4g -XX:ReservedCodeCacheSize=1g"
     steps:
       - name: Checkout Apache Spark (pinned)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: apache/spark
           path: spark
@@ -61,18 +61,18 @@ jobs:
       - name: Spark SHA
         id: spark
         run: echo "sha=$(git -C spark rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
       - name: Cache Maven repo
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.m2/repository
           key: m2-${{ steps.spark.outputs.sha }}-${{ runner.os }}
           restore-keys: m2-
       - name: Cache Spark build outputs
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         id: spark-cache
         with:
           path: |
@@ -104,9 +104,9 @@ jobs:
       AI_UDF_TRANSPILE_BACKEND: fake
       AI_UDF_TRANSPILE_MAX_EXAMPLES: "5"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Checkout Apache Spark (pinned)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: apache/spark
           path: spark
@@ -115,15 +115,15 @@ jobs:
       - name: Spark SHA
         id: spark
         run: echo "sha=$(git -C spark rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Restore Spark build
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             spark/assembly/target
@@ -158,9 +158,9 @@ jobs:
       AI_UDF_TRANSPILE_BACKEND: fake
       AI_UDF_TRANSPILE_MAX_EXAMPLES: "5"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Checkout Apache Spark (pinned)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: apache/spark
           path: spark
@@ -170,7 +170,7 @@ jobs:
         id: spark
         run: echo "sha=$(git -C spark rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Checkout DataFusion Comet (pinned)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: apache/datafusion-comet
           path: comet
@@ -179,18 +179,18 @@ jobs:
       - name: Comet SHA
         id: comet
         run: echo "sha=$(git -C comet rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
       - name: Install build deps
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler maven
       - name: Restore Spark build
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             spark/assembly/target
@@ -207,7 +207,7 @@ jobs:
             spark/launcher/target
           key: spark-${{ steps.spark.outputs.sha }}-${{ runner.os }}-java17-sql-core
       - name: Cache Comet build
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         id: comet-cache
         with:
           path: |
@@ -219,7 +219,7 @@ jobs:
           key: comet-portable-${{ steps.comet.outputs.sha }}-${{ env.SPARK_REF }}-${{ runner.os }}
           restore-keys: comet-portable-
       - name: Restore Maven repo
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.m2/repository
           key: m2-${{ steps.spark.outputs.sha }}-${{ runner.os }}
@@ -250,7 +250,7 @@ jobs:
       # content-addressed (SDK identity is part of every name), so it only
       # needs to move when Comet does.
       - name: Cache Rust UDF builds
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/ai_udf_transpile/rust
           key: rust-udf-${{ steps.comet.outputs.sha }}-${{ runner.os }}-${{ hashFiles('ai_udf_transpile/rustc.py') }}
