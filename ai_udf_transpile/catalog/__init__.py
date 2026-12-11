@@ -130,6 +130,10 @@ class CacheRow:
     # whenever a new payload is written: a fresh rewrite needs a fresh review.
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
+    # Set by claim(), cleared when the attempt ends or is reclaimed. Worker
+    # writes carry it, so an attempt that was reclaimed cannot touch the row
+    # a newer attempt owns. Not a shared-table column.
+    claim_token: Optional[str] = None
 
     def reconstructable(self) -> bool:
         if self.status != "success":
@@ -192,7 +196,7 @@ class Catalog(Protocol):
         captures: dict[str, Any],
     ) -> None: ...
 
-    def claim(self, udf_key: str, backend: str) -> bool: ...
+    def claim(self, udf_key: str, backend: str) -> Optional[str]: ...
 
     def mark_success(
         self,
@@ -203,9 +207,10 @@ class Catalog(Protocol):
         hypothesis_passed: bool = True,
         visible: bool = True,
         tolerance: Optional[float] = None,
+        claim_token: Optional[str] = None,
     ) -> None: ...
 
-    def promote_success(self, udf_key: str) -> None: ...
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool: ...
 
     def mark_failed(
         self,
@@ -215,6 +220,7 @@ class Catalog(Protocol):
         origin: Optional[str] = None,
         model: Optional[str] = None,
         result: Optional[TranspileResult] = None,
+        claim_token: Optional[str] = None,
     ) -> None: ...
 
     def upsert_success(
@@ -238,7 +244,7 @@ class Catalog(Protocol):
         reviewed_at: Optional[str] = None,
     ) -> None: ...
 
-    def mark_awaiting_approval(self, udf_key: str) -> None: ...
+    def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None: ...
 
     def awaiting_approval(self) -> list[CacheRow]: ...
 

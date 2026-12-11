@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -53,7 +54,8 @@ CREATE TABLE IF NOT EXISTS cache (
     failed_at TEXT,
     claimed_at TEXT,
     created_at TEXT,
-    updated_at TEXT
+    updated_at TEXT,
+    claim_token TEXT
 )
 """
 
@@ -110,7 +112,15 @@ def _row_from_sql(raw: sqlite3.Row) -> CacheRow:
         written_back_at=raw["written_back_at"] if "written_back_at" in keys else None,
         reviewed_by=raw["reviewed_by"] if "reviewed_by" in keys else None,
         reviewed_at=raw["reviewed_at"] if "reviewed_at" in keys else None,
+        claim_token=raw["claim_token"] if "claim_token" in keys else None,
     )
+
+
+def _owned(claim_token: Optional[str]) -> tuple[str, tuple]:
+    """WHERE suffix for a worker write: only while its claim still holds the row."""
+    if claim_token is None:
+        return "", ()
+    return " AND claim_token = ?", (claim_token,)
 
 
 class SqliteCatalog:
@@ -149,6 +159,8 @@ class SqliteCatalog:
                 self._conn.execute("ALTER TABLE cache ADD COLUMN reviewed_by TEXT")
             if "reviewed_at" not in cols:
                 self._conn.execute("ALTER TABLE cache ADD COLUMN reviewed_at TEXT")
+            if "claim_token" not in cols:
+                self._conn.execute("ALTER TABLE cache ADD COLUMN claim_token TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -245,8 +257,10 @@ class SqliteCatalog:
                 ),
             )
 
-    def claim(self, udf_key: str, backend: str) -> bool:
+    def claim(self, udf_key: str, backend: str) -> Optional[str]:
+        """CAS a pending row to running; the attempt's claim token, or None if not claimed."""
         now = iso_now()
+        token = uuid.uuid4().hex
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -257,13 +271,14 @@ class SqliteCatalog:
                         claimed_at = ?,
                         backend = ?,
                         attempt_count = attempt_count + 1,
+                        claim_token = ?,
                         updated_at = ?
                     WHERE udf_key = ? AND status = 'pending'
                     """,
-                    (now, backend, now, udf_key),
+                    (now, backend, token, now, udf_key),
                 )
                 self._conn.execute("COMMIT")
-                return cur.rowcount == 1
+                return token if cur.rowcount == 1 else None
             except Exception:
                 try:
                     self._conn.execute("ROLLBACK")
@@ -280,10 +295,14 @@ class SqliteCatalog:
         hypothesis_passed: bool = True,
         visible: bool = True,
         tolerance: Optional[float] = None,
+        claim_token: Optional[str] = None,
     ) -> None:
         now = iso_now()
         # Hidden until promote_success: lookup on other threads keeps the Python UDF.
         status = "success" if visible else "provisional"
+        owned, owned_args = _owned(claim_token)
+        # A provisional row restarts its claim clock (as in Delta): kept from
+        # claim(), a slow verify left the smoke test no time before reclaim.
         with self._lock:
             self._conn.execute(
                 """
@@ -305,10 +324,11 @@ class SqliteCatalog:
                     written_back_at = NULL,
                     reviewed_by = NULL,
                     reviewed_at = NULL,
-                    claimed_at = CASE WHEN ? THEN NULL ELSE COALESCE(claimed_at, ?) END,
+                    claimed_at = CASE WHEN ? THEN NULL ELSE ? END,
+                    claim_token = CASE WHEN ? THEN NULL ELSE claim_token END,
                     updated_at = ?
-                WHERE udf_key = ?
-                """,
+                WHERE udf_key = ?"""
+                + owned,
                 (
                     status,
                     result.kind,
@@ -323,22 +343,27 @@ class SqliteCatalog:
                     tolerance,
                     1 if visible else 0,
                     now,
+                    1 if visible else 0,
                     now,
                     udf_key,
+                    *owned_args,
                 ),
             )
 
-    def promote_success(self, udf_key: str) -> None:
-        """Make a provisional row visible. No-op unless status is provisional."""
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool:
+        """Make a provisional row visible. No-op (False) unless status is provisional
+        and, with a token, the claim still holds the row."""
         now = iso_now()
+        owned, owned_args = _owned(claim_token)
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
-                UPDATE cache SET status = 'success', claimed_at = NULL, updated_at = ?
-                WHERE udf_key = ? AND status = 'provisional'
-                """,
-                (now, udf_key),
+                UPDATE cache SET status = 'success', claimed_at = NULL, claim_token = NULL, updated_at = ?
+                WHERE udf_key = ? AND status = 'provisional'"""
+                + owned,
+                (now, udf_key, *owned_args),
             )
+            return cur.rowcount == 1
 
     def mark_publish_ready(self, udf_key: str) -> None:
         with self._lock:
@@ -358,10 +383,12 @@ class SqliteCatalog:
         origin: Optional[str] = None,
         model: Optional[str] = None,
         result: Optional[TranspileResult] = None,
+        claim_token: Optional[str] = None,
     ) -> None:
         """Failed rows keep the rejected candidate: a decline produced nothing,
         but a rewrite that failed Hypothesis is half the story."""
         now = iso_now()
+        owned, owned_args = _owned(claim_token)
         with self._lock:
             self._conn.execute(
                 """
@@ -370,6 +397,7 @@ class SqliteCatalog:
                     error = ?,
                     failed_at = ?,
                     claimed_at = NULL,
+                    claim_token = NULL,
                     hypothesis_passed = 0,
                     publish_ready = 0,
                     origin = COALESCE(?, origin),
@@ -379,8 +407,8 @@ class SqliteCatalog:
                     impl_source = COALESCE(?, impl_source),
                     impl_class = COALESCE(?, impl_class),
                     updated_at = ?
-                WHERE udf_key = ?
-                """,
+                WHERE udf_key = ?"""
+                + owned,
                 (
                     error,
                     now,
@@ -392,6 +420,7 @@ class SqliteCatalog:
                     result.class_name if result else None,
                     now,
                     udf_key,
+                    *owned_args,
                 ),
             )
 
@@ -458,6 +487,7 @@ class SqliteCatalog:
                     publish_ready = 0,
                     written_back_at = NULL,
                     claimed_at = excluded.claimed_at,
+                    claim_token = NULL,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -491,19 +521,22 @@ class SqliteCatalog:
 
     # -- manual approval ---------------------------------------------------
 
-    def _park_for_approval(self, udf_key: str, *, from_status: str) -> None:
+    def _park_for_approval(
+        self, udf_key: str, *, from_status: str, claim_token: Optional[str] = None
+    ) -> None:
         now = iso_now()
+        owned, owned_args = _owned(claim_token)
         self._conn.execute(
-            "UPDATE cache SET status = ?, claimed_at = NULL, publish_ready = 0, updated_at = ? "
-            "WHERE udf_key = ? AND status = ?",
-            (AWAITING_APPROVAL, now, udf_key, from_status),
+            "UPDATE cache SET status = ?, claimed_at = NULL, claim_token = NULL, publish_ready = 0, "
+            "updated_at = ? WHERE udf_key = ? AND status = ?" + owned,
+            (AWAITING_APPROVAL, now, udf_key, from_status, *owned_args),
         )
 
-    def mark_awaiting_approval(self, udf_key: str) -> None:
+    def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
         """Park a verified rewrite for review. Accepts provisional (worker) or success rows."""
         with self._lock:
-            self._park_for_approval(udf_key, from_status="provisional")
-            self._park_for_approval(udf_key, from_status="success")
+            self._park_for_approval(udf_key, from_status="provisional", claim_token=claim_token)
+            self._park_for_approval(udf_key, from_status="success", claim_token=claim_token)
 
     def awaiting_approval(self) -> list[CacheRow]:
         with self._lock:
@@ -567,7 +600,7 @@ class SqliteCatalog:
             pending = self._conn.execute(
                 """
                 UPDATE cache
-                SET status = 'pending', claimed_at = NULL, updated_at = ?
+                SET status = 'pending', claimed_at = NULL, claim_token = NULL, updated_at = ?
                 WHERE status IN ('running', 'provisional')
                   AND (claimed_at IS NULL OR claimed_at < ?)
                   AND attempt_count < ?
@@ -577,7 +610,7 @@ class SqliteCatalog:
             failed = self._conn.execute(
                 """
                 UPDATE cache
-                SET status = 'failed', failed_at = ?, claimed_at = NULL, updated_at = ?,
+                SET status = 'failed', failed_at = ?, claimed_at = NULL, claim_token = NULL, updated_at = ?,
                     error = COALESCE(error, 'stale running claim exhausted retries')
                 WHERE status IN ('running', 'provisional')
                   AND (claimed_at IS NULL OR claimed_at < ?)
