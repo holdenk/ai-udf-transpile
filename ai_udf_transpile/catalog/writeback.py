@@ -258,6 +258,11 @@ class WritebackCatalog:
             return None
         return _row_from_spark(rows[0]) if rows else None
 
+    def remote_success(self, udf_key: str) -> Optional[CacheRow]:
+        """The shared-table row lookup would act on for ``udf_key``; no local side effects."""
+        remote = self._remote_success(udf_key)
+        return None if remote is None else _untrusted_origin(remote)
+
     def _backfill(self, remote: CacheRow) -> None:
         """Warm the local cache with a remote success; marked written-back so it never echoes."""
         result = remote.as_result()
