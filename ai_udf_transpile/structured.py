@@ -7,8 +7,8 @@ compared. ``detect_format`` and ``infer_shape`` read the format and the keys
 off sampled values; ``strategy_for_format`` draws valid documents of that
 format that drift from the sample (a missing key, a value of another type,
 a nested value, a prefixed key) so a wrong rewrite has a chance to differ.
-For JSON, half the draws keep every sampled key, so a parser that indexes
-those keys does not just raise and the row is actually compared.
+For JSON, half the draws keep every top-level sampled key, so a parser that
+indexes those keys does not just raise and the row is actually compared.
 """
 
 from __future__ import annotations
@@ -205,11 +205,14 @@ def _value_for(
 
 
 def _object_with_known_keys(shape: Shape, depth: int) -> SearchStrategy[dict]:
-    """An object with every known key, nested objects included; values as in ``_object_for``.
+    """An object with every known key; values as in ``_object_for``.
 
     A parser that indexes the sampled keys does not raise ``KeyError`` on
     these, so Python returns a value and the row is actually compared,
     while each value still leaves its observed type about half the time.
+    A nested object keeps its own known keys only when its value is drawn
+    from the observed object type; the other half may be any JSON value,
+    ``{}`` included.
     """
     if len(shape.types) == 0:
         return st.dictionaries(_key(), _any_json_value(), max_size=3)
@@ -267,8 +270,10 @@ def strategy_for_format(format_name: str, shape: Shape) -> SearchStrategy[str]:
 
     JSON: each value is of an observed type about half the time and any
     JSON value (null, bool, number, text, list, nested object) otherwise.
-    Half the draws keep every known key; in the other half each known key is
-    independently present or missing and sometimes one extra key is added.
+    Half the draws keep every top-level known key (a nested object keeps its
+    keys when its value takes the observed type); in the other half each
+    known key is independently present or missing and sometimes one extra
+    key is added.
     Query: pairs of known, prefixed and random keys, with repeated keys and
     empty values.
     """

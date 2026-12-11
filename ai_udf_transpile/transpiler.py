@@ -300,6 +300,27 @@ def _spark_version(spark: Any) -> str:
         return "unknown"
 
 
+_ALLOW_STRING_INPUTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ai_udf_allow_string_inputs", default=False
+)
+
+
+@contextlib.contextmanager
+def allow_string_inputs() -> Iterator[None]:
+    """Lift the ``partyOnStrings`` gate inside the block, in this context only.
+
+    For the reconstruction smoke test: the worker and ``register_impl`` verify
+    string rows with the flag off too, and a probe the gate declined would
+    report no opinion and let the row be promoted unchecked. Queries on other
+    threads still see the gate.
+    """
+    token = _ALLOW_STRING_INPUTS.set(True)
+    try:
+        yield
+    finally:
+        _ALLOW_STRING_INPUTS.reset(token)
+
+
 def inputs_refused(in_cats: list[str], spark: Any) -> Optional[str]:
     """Why a UDF with these input categories is not transpiled here, or None.
 
@@ -310,7 +331,11 @@ def inputs_refused(in_cats: list[str], spark: Any) -> Optional[str]:
     gated = [cat for cat in in_cats if cat not in allowed]
     if gated:
         return f"inputs {sorted(set(gated))} not enabled by {conf.INPUT_CATEGORIES}"
-    if "string" in in_cats and not conf.get_bool(conf.PARTY_ON_STRINGS, spark, False):
+    if (
+        "string" in in_cats
+        and not _ALLOW_STRING_INPUTS.get()
+        and not conf.get_bool(conf.PARTY_ON_STRINGS, spark, False)
+    ):
         return f"string inputs need {conf.PARTY_ON_STRINGS}=true"
     return None
 

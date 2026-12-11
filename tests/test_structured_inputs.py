@@ -129,8 +129,8 @@ def _conforms(obj):
     )
 
 
-# Many JSON draws keep every sampled key, so a parser that indexes them does not
-# just raise; some of those also keep every observed type, nested keys included.
+# Many JSON draws keep every top-level sampled key, so a parser that indexes them
+# does not just raise; some of those also keep every observed type, nested keys too.
 def test_json_draws_keep_the_sample_keys():
     parsed = [
         json.loads(text) for text in _draws(strategy_for_format("json", infer_shape(JSON_SAMPLES, "json")))

@@ -98,13 +98,17 @@ of that format instead ([`structured.py`](../ai_udf_transpile/structured.py)).
 The gate reads the keys and per-key value types off the samples. A JSON draw
 takes each value from an observed type about half the time and from any JSON
 value otherwise (null, boolean, number, text, list, nested object). Half the
-JSON draws keep every known key, nested keys included, so a parser that
-indexes them does not just raise `KeyError` and the row is compared; the
-other half make each known key present or missing and sometimes add an
-unknown key. A query draw mixes known, `x`-prefixed and random keys, repeats
-keys, and leaves values empty. Plain random text and `NULL` stay in the mix,
-about one draw in six each; `NULL` is the first branch, so Hypothesis's
-simplest draw always tries it. These are the inputs
+JSON draws keep every top-level known key, so a parser that indexes them
+does not just raise `KeyError` and the row is compared. A nested object in
+those draws keeps its own keys only when its value takes the observed
+object type; otherwise it may be any JSON value, `{}` included. The other
+half make each known key present or missing and sometimes add an unknown
+key. A query draw mixes known, `x`-prefixed and random keys, repeats keys,
+and leaves values empty. Most draws are documents; plain random text and
+`NULL` are mixed in. The selector picks a document four times in six and
+text or `NULL` once each (it is explicit because `st.one_of` drops repeated
+branches). Hypothesis's own search still shapes the actual mix: `NULL` is
+a single value, so it is tried once, as the simplest draw. These are the inputs
 that tell `get_json_object` or a regex from the Python parser. Callers can
 name a format per parameter (`string_formats={index: "json"}`, stored in the
 catalog by `python -m ai_udf_transpile.annotate`), which works

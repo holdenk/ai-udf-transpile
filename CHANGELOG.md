@@ -25,10 +25,14 @@ with the flag off, because only a session with the flag on serves the row.
 `hypothesis_check` itself now draws random text for strings with or without
 `party_on_strings`, and `_strategy_for` no longer takes `party_on_strings`.
 
-A JSON or query-string parameter mixes in plain text and `NULL`. Half its JSON
-draws now keep every sampled key, nested keys included, so a parser that indexes
-them is compared instead of raising `KeyError`. Values still switch to another
-type about half the time.
+A JSON or query-string parameter mixes in plain text and `NULL`. The old
+`one_of(documents, documents, documents, none)` did not weight documents,
+because `st.one_of` drops repeated branches, so an explicit selector now picks
+a document four times in six and text or `NULL` once each. Half the
+JSON draws now keep every top-level sampled key, so a parser that indexes them
+is compared instead of raising `KeyError`. A nested object keeps its keys only
+when its value takes the observed type. Values still switch to another type
+about half the time.
 
 Every benchmark sets `partyOnStrings=true` before `enable()`, because the inline
 worker may poll at once. That covers `bench_catalog`, `bench_micro`,

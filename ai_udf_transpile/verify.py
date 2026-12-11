@@ -1787,7 +1787,7 @@ def _smoke_test_reconstruction(
         from pyspark.sql.types import StructField, StructType
         from pyspark.sql.udf import UserDefinedFunction
 
-        from ai_udf_transpile.transpiler import register_transpiler
+        from ai_udf_transpile.transpiler import allow_string_inputs, register_transpiler
 
         register_transpiler()
         f = func
@@ -1795,7 +1795,10 @@ def _smoke_test_reconstruction(
             f = load_python_udf(source_text, captures)
         fields = [StructField(f"arg{i}", _spark_type(t), True) for i, t in enumerate(input_types)]
         df = spark.createDataFrame([], StructType(fields))
-        udf = UserDefinedFunction(f, _spark_type(return_type))
+        # String rows are verified even with partyOnStrings off; the probe
+        # must not read that gate's decline as "nothing to reconstruct".
+        with allow_string_inputs():
+            udf = UserDefinedFunction(f, _spark_type(return_type))
         transpiled = list(getattr(udf, "transpiled", None) or [])
         if not transpiled:
             return None  # hook declined / nothing reconstructed: no opinion
@@ -2046,17 +2049,26 @@ def _structured_string_strategy(
     format_name: str, samples: Optional[list], index: int, arity: int
 ) -> SearchStrategy[Any]:
     """Mostly documents of ``format_name`` shaped like the sampled values,
-    sometimes plain random text, sometimes NULL.
+    sometimes plain random text, and NULL.
 
-    NULL is the first branch, so Hypothesis's simplest draw always tries it.
+    The selector picks a document four times in six and text or NULL once
+    each. It is explicit because ``st.one_of`` drops repeated branches, so
+    listing a strategy twice does not weight it. Hypothesis's own search
+    still shapes the actual mix: NULL is a single value, so it is tried once,
+    and as the selector's first choice it is the simplest draw.
     """
     from hypothesis import strategies as st
 
     from ai_udf_transpile.structured import infer_shape, strategy_for_format
 
     shape = infer_shape(_sampled_values(samples, index, arity), format_name)
-    documents = strategy_for_format(format_name, shape)
-    return st.one_of(st.none(), documents, documents, documents, documents, _random_text())
+    branches = {
+        "null": st.none(),
+        "document": strategy_for_format(format_name, shape),
+        "text": _random_text(),
+    }
+    weighted = ["null", "document", "document", "document", "document", "text"]
+    return st.sampled_from(weighted).flatmap(branches.__getitem__)
 
 
 def hypothesis_check(
