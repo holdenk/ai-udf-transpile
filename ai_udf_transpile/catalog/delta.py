@@ -191,6 +191,9 @@ class DeltaCatalog:
     def get(self, udf_key: str) -> Optional[CacheRow]:
         return self._select(udf_key)
 
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
+        return self._select(udf_key)
+
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]:
         row = self._select(udf_key)
         if row is None:
@@ -403,7 +406,11 @@ class DeltaCatalog:
         tolerance: Optional[float] = None,
         reviewed_by: Optional[str] = None,
         reviewed_at: Optional[str] = None,
+        publish_ready: bool = False,
+        written_back_at: Optional[str] = None,
     ) -> None:
+        # publish_ready / written_back_at are SQLite staging flags; a Delta
+        # catalog has no write-back staging to restore.
         if not return_type or not input_types:
             raise ValueError("upsert_success requires known types")
         now = iso_now()

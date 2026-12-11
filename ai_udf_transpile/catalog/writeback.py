@@ -283,6 +283,9 @@ class WritebackCatalog:
         row = self._staging.get(udf_key)
         return row if row is not None else self._remote_success(udf_key)
 
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
+        return self._staging.get(udf_key)
+
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]:
         kind, row = self._staging.lookup(udf_key, spark=spark)
         if kind == HIT:

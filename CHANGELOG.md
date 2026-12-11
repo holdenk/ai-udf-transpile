@@ -7,6 +7,22 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### register_impl no longer overwrites rows it should leave alone (2026-12-10)
+
+`register_impl` replaced the catalog row in any status. If its reconstruction
+smoke test then failed, the rewrite that had been serving was gone: the key
+was left failed with nothing to serve. It also overwrote a row a worker was
+still transpiling, and re-registering the exact rewrite a reviewer had
+rejected, or that was awaiting approval, put it in service, since human rows
+are never gated. Now a failed smoke test puts the previous local success
+back, publish state included (a shared-table row is never copied in this
+way), and `register_impl` raises `ValueError` for a `running` or
+`provisional` row whose claim is younger than `claimTimeoutSeconds`, and for
+the same payload that is awaiting approval or was rejected (also after a
+retry cleared the review stamp, through `rejected_digests`). A different
+payload still replaces the row and clears its review. Catalogs gain
+`get_local()`, which never falls through to the shared table.
+
 ### Library approve and reject require the reviewed digest (2026-12-10)
 
 The 2026-12-07 pin was opt-in: `catalog.approve(key, reviewer)` with no
