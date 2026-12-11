@@ -12,7 +12,7 @@ from pyspark.sql.udf import UserDefinedFunction
 
 from ai_udf_transpile import conf, enable, register_impl
 from ai_udf_transpile.backends.fake import plus_one
-from ai_udf_transpile.catalog import iso_now
+from ai_udf_transpile.catalog import iso_now, payload_digest
 from ai_udf_transpile.catalog.writeback import WritebackCatalog
 from ai_udf_transpile.transpiler import get_catalog
 
@@ -97,7 +97,7 @@ def test_register_impl_does_not_stand_in_for_the_reviewer(spark, sqlite_path):
     cat.mark_awaiting_approval(key)
     with pytest.raises(ValueError, match="awaiting approval"):
         _register(spark, "_udf_param_0 + 1")
-    assert cat.reject(key, "alice", "no")
+    assert cat.reject(key, "alice", "no", expected_digest=payload_digest(cat.get(key)))
     with pytest.raises(ValueError, match="alice rejected"):
         _register(spark, "_udf_param_0 + 1")
     assert cat.get(key).status == "failed"
@@ -176,7 +176,7 @@ def test_register_impl_refuses_a_rejected_rewrite_after_a_retry(spark, sqlite_pa
     key = _register(spark, "_udf_param_0 + 1")
     cat = get_catalog()
     cat.mark_awaiting_approval(key)
-    assert cat.reject(key, "alice", "no")
+    assert cat.reject(key, "alice", "no", expected_digest=payload_digest(cat.get(key)))
     # The cooldown let a retry run: its failed candidate replaced the rejected
     # one and the review stamp is gone. rejected_digests still has it.
     cat._conn.execute(
