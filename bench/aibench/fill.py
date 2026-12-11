@@ -23,7 +23,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repr", default="source", choices=["source", "bytecode", "source+bytecode"])
     ap.add_argument("--kind", default="catalyst", choices=["catalyst", "java_udf"])
-    ap.add_argument("--backend", default="claude", help="plugin backend name")
+    ap.add_argument("--backend", default="claude", choices=["claude", "codex", "cursor", "coco", "pi"])
     ap.add_argument("--model", required=True, help="model id passed to the backend")
     ap.add_argument("--binary", default="", help="backend CLI binary (default: the plugin's)")
     ap.add_argument("--only", nargs="*")
@@ -45,7 +45,8 @@ def main() -> int:
     from ai_udf_transpile import conf, enable
     from ai_udf_transpile.backends import get_backend
     from ai_udf_transpile.keys import canonical_source_from_func
-    from ai_udf_transpile.worker import poll_once
+    from ai_udf_transpile.transpiler import _spark_version
+    from ai_udf_transpile.worker import process_row
     from aibench.corpus import corpus
 
     funcs = corpus()
@@ -79,22 +80,27 @@ def main() -> int:
         (conf.AI_REPRESENTATION, args.repr),
         (conf.PARTY_ON_STRINGS, "true"),
     ]
-    if args.backend == "claude":
-        settings.append((conf.MODEL_CLAUDE, args.model))
-        if args.binary:
-            settings.append((conf.BINARY_CLAUDE, args.binary))
+    settings.append((getattr(conf, f"MODEL_{args.backend.upper()}"), args.model))
+    if args.binary:
+        settings.append((getattr(conf, f"BINARY_{args.backend.upper()}"), args.binary))
     for k, v in settings:
         conf.set_value(k, v, spark)
     backend = get_backend(spark=spark)
+    version = _spark_version(spark)
+
+    def one(cols, src, key=None):  # the row for this Spark version's key (or just-queued udf_key)
+        where, args_ = (
+            ("udf_key = ?", (key,)) if key else ("source_text = ? AND spark_version = ?", (src, version))
+        )
+        with catalog._lock:
+            return catalog._conn.execute(f"SELECT {cols} FROM cache WHERE {where}", args_).fetchone()
+
     log = open(os.path.join(cat_dir, f"fill-{args.kind}.jsonl"), "a")
     new = 0
     for name in names:
         fn, rt = funcs[name][0], funcs[name][1]
         key_src = canonical_source_from_func(fn)
-        with catalog._lock:
-            row = catalog._conn.execute(
-                "SELECT status FROM cache WHERE source_text = ?", (key_src,)
-            ).fetchone()
+        row = one("status", key_src)
         if row is not None and row[0] in ("success", "failed"):
             continue
         if args.limit and new >= args.limit:
@@ -102,18 +108,25 @@ def main() -> int:
         tag = f"{args.repr}{args.tag}/{args.kind}/{name}"
         os.environ["AIBENCH_FILL_TAG"] = tag
         t0 = time.time()
+        key = None
         try:
             UserDefinedFunction(fn, rt)  # queues the pending row
-            poll_once(catalog, backend, spark)
-            err = ""
+            queued = one("udf_key", key_src)
+            key = queued[0] if queued else None
+            err = "not queued (the plugin hook declined this UDF)"
+            if key:
+                catalog.reclaim_stale(
+                    conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT])),
+                    conf.get_int(conf.MAX_RETRIES, spark, int(conf.DEFAULTS[conf.MAX_RETRIES])),
+                )
+                token = catalog.claim(key, backend.name)
+                err = "" if token else "row not claimable (running or parked)"
+                if token:
+                    process_row(catalog, catalog.get(key), backend, spark, claim_token=token)
         except Exception as e:
             err = f"{type(e).__name__}: {e}"[:300]
         wall = time.time() - t0
-        with catalog._lock:
-            row = catalog._conn.execute(
-                "SELECT status, error, model, attempt_count, target_kind FROM cache WHERE source_text = ?",
-                (key_src,),
-            ).fetchone()
+        row = one("status, error, model, attempt_count, target_kind", key_src, key)
         rec = {
             "tag": tag,
             "function": name,

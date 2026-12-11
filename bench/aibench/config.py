@@ -84,6 +84,8 @@ def load(path: str | None, overrides: list[str]) -> dict:
     for item in overrides:
         key, _, val = item.partition("=")
         parts = key.split(".")
+        if key.startswith("spark.conf."):  # the suffix is one Spark property name, dots included
+            parts = ["spark", "conf", key[len("spark.conf.") :]]
         node = cfg
         for p in parts[:-1]:
             node = node.setdefault(p, {})

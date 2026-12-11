@@ -45,5 +45,6 @@ def corpus() -> dict:
         if rt is None or any(_spark_type(p) is None for p in params):
             continue
         kinds = [_KIND.get(p) for p in params]
-        out[name] = (fn, rt, None if None in kinds else kinds, True, False)
+        # not null-tolerant unless the registry (aibench.functions) says so
+        out[name] = (fn, rt, None if None in kinds else kinds, False, False)
     return out

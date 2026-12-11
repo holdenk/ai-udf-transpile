@@ -14,7 +14,7 @@ REF=$1; NAME=$2; OUT=${3:-$PWD/spark-builds}
 REPO=${SPARK_REPO:-https://github.com/apache/spark.git}
 PY=${PYTHON:-python3}
 WORK=$(mktemp -d)
-mkdir -p "$OUT"
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)  # absolute: the build cd's away
 exec > >(tee -a "$WORK/build.log") 2>&1
 
 git init -q "$WORK/src" && cd "$WORK/src"

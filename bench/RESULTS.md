@@ -37,6 +37,8 @@ Java UDFs after Spark's built-in rules have handled the simple ones?
 
 **Timing method.** Setup is excluded. Each query's no-UDF baseline is subtracted ("net").
 Speedup = net rows/s versus the same UDF type's Python run (or versus Arrow where stated).
+The TPC-DS and regex sections come from the `examples/` scripts instead: they time the raw `noop`
+write (best of the repeats) with no baseline subtracted, so their speedups are raw, not net.
 
 **Noise.** `~` marks a noise-sensitive cell: its net time is below the query baseline. This hits
 almost every rewritten `plus_one` cell and every cell in the 100k and 1M-row runs. Per-cell
@@ -60,8 +62,7 @@ spread (max-min over median) ranges 0.001-1.231 over all runs, and many cells ex
   still at 0.8x. At 100k rows the naive ones looked faster (up to 2.1x).
 - Outside local mode (standalone, 4 executors, 10M rows) speedups hold and mostly grow.
   The Python UDF did not scale with the extra executors, so part of the gain is a flat baseline.
-- Time payback: median AI fill 7.0 s. Median time break-even 9.3M rows overall
-  (SQL 7.5M, Java 9.3M).
+- Time payback: median AI fill 7.0 s. Break-even is not reported: see "Time payback".
 - Haiku 5.5 matched Sonnet 5.5 on SQL coverage (12/15 each). Java: 14 versus 13 of 15.
 
 ## Results by run group
@@ -182,8 +183,8 @@ Run on 4.3.0 and the prototype. The run list holds 66 UDF ids. Speedups at 100k 
 |---|---|---|
 | UDF ids in run | 66 | 66 |
 | Skipped (no data generator) | 8 | 8 |
-| Python runtime error | 8 | 8 |
-| Runnable | 58 | 58 |
+| Python runtime error (inside the 58) | 8 | 8 |
+| Runnable (66 - 8 skipped) | 58 | 58 |
 | Rules-AST accepted (plain) | 10 | 17 |
 | Rules-AST accepted (Arrow) | n/a | 17 |
 | AI SQL accepted | 48 | 48 |
@@ -200,17 +201,20 @@ Run on 4.3.0 and the prototype. The run list holds 66 UDF ids. Speedups at 100k 
 
 ### Time payback
 Break-even is the number of rows after which the one-time fill wall time is won back by the
-faster run: fill time / (1 / Python rate - 1 / rewrite rate). It is time-based only.
-Source input. Performance comes from the 100k catalog run plus the 10M micro run, so the
-speedups are `~`. Computed with `tools/breakeven.py`.
+faster run: fill time / (1 / Python rate - 1 / rewrite rate). It is time-based only. Computed
+with `tools/breakeven.py`, source input.
 
-| Target | Fills | Accepted | Median fill | Median speedup | Break-even median / p90 (rows) |
-|---|---|---|---|---|---|
-| SQL | 74 | 52 | 6.2 s | 20.3x | 7.5M / 25.0M |
-| Java | 74 | 53 | 7.4 s | 16.4x | 9.3M / 25.2M |
-| All inputs and targets | 208 | 157 | 7.0 s | n/a | 9.3M (median) |
+| Target | Fills | Accepted | Median fill |
+|---|---|---|---|
+| SQL | 74 | 52 | 6.2 s |
+| Java | 74 | 53 | 7.4 s |
+| All inputs and targets | 208 | 157 | 7.0 s |
 
-Slower than Python: 0 of 147 rewrites with performance data.
+No break-even or speedup is reported here. The earlier figures mixed in 100k-row timings, which
+are coverage-only (net times below baseline), and joined rates by function and arm rather than
+by catalog. `tools/breakeven.py` now ignores timings under
+`--min-rows` (default 5M) and matches each fill to the rate measured against that catalog, per UDF
+type. Re-run it on 10M-row replay runs to get numbers.
 
 ### TPC-DS patterns, 5M rows, 4.3.0 (`examples/bench_tpcds_udfs.py`)
 32 functions, run through the plugin.
@@ -232,7 +236,8 @@ regexes (25k / 10k at the 100k run, 12.5M / 5M at the 50M run).
 | tuned rewrite | 0.8-4.2x, 1 of 12 | 0.8-10.4x, 2 of 12 |
 | not served (naive) | 2 (`fhi_parse_verdict`, lambda) | 2 |
 
-Worst case at both sizes: `fhi_deidentify_text` (0.4x naive, 0.8x tuned at 50M).
+Tuned worst case at 50M: `fhi_deidentify_text`, 0.8x. The 0.3x naive minimum at 50M was recorded
+without its function name.
 
 ### Haiku 5.5 versus Sonnet 5.5 (15 UDFs, source input, 1M rows)
 Each model made 30 fills. All speeds `~`. 280/280 cells, 4 declines.
@@ -286,9 +291,9 @@ extra executors, so part of the larger ratio is the flat baseline.
 - Prototype `bytecode_sql` catalog miss: on the prototype build it declines every function,
   including `plus_one`, which works on 4.3.0. The cause is not investigated, so prototype
   rules-bytecode numbers are absent.
-- 8 catalog UDFs hit Python runtime errors, identical on both builds, and are excluded from the
-  58 runnable. For 7 of them the generated data does not match the UDF input format
-  (`ValueError` / `IndexError`: `udfb_converttoeuro`, `udfb_extractclass`, `udfb_extractday`,
+- 8 catalog UDFs hit Python runtime errors, identical on both builds. They are inside the 58
+  but have no Python timing, so no speedup. For 7 of them the generated data does not match the
+  UDF input format (`ValueError` / `IndexError`: `udfb_converttoeuro`, `udfb_extractclass`, `udfb_extractday`,
   `udfb_extractid`, `udfb_extractmonth`, `udfb_extractyear`, `widget_name`). `kms_encrypt`
   needs a dependency that was not installed. A further 8 ids are skipped for lack of a data
   generator.

@@ -1,9 +1,12 @@
 """Arm construction. Each arm -> Arm(df, status, note). Built in phases so session confs never mix."""
 
 import os
+import sqlite3
 import tempfile
 import time
+from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 TRANSPILE = "spark.sql.experimental.optimizer.transpilePyUDFs"
@@ -91,6 +94,15 @@ def fork_adapter(cfg: dict) -> str:
 
     PluginForkAdapter.register()
     return "on"
+
+
+def _private_copy(src: str, dst: str) -> None:
+    """Copy a catalog with the backup API (a file copy misses rows still in the -wal); src is not written."""
+    with (
+        closing(sqlite3.connect(f"{Path(src).resolve().as_uri()}?mode=ro", uri=True)) as s_conn,
+        closing(sqlite3.connect(dst)) as d_conn,
+    ):
+        s_conn.backup(d_conn)
 
 
 def arm_key(arm: str, udf_type: str) -> str:
@@ -218,8 +230,6 @@ def build(spark, cfg: dict, funcs: dict, inputs: dict) -> dict:
             each("bytecode_eval_java", jv, "none", types=["plain"])
     ai_arms = [(a, k) for a, k in (("ai_sql", "catalyst"), ("ai_java", "java_udf")) if a in wanted]
     if ai_arms:
-        import shutil
-
         from ai_udf_transpile import conf, enable, shutdown
 
         cat_dir = cfg["ai"].get("catalog_dir", "")
@@ -235,7 +245,7 @@ def build(spark, cfg: dict, funcs: dict, inputs: dict) -> dict:
             # replay only: a private copy of the catalog (SQLite on a network mount is unsafe),
             # no worker, no backend calls
             tmp = os.path.join(tempfile.mkdtemp(prefix=f"aibench-{kind}-"), f"{kind}.sqlite")
-            shutil.copy(src, tmp)
+            _private_copy(src, tmp)
             shutdown()
             enable(spark, sqlite_path=tmp, inline_worker=False)
             fork_adapter(cfg)

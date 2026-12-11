@@ -6,6 +6,7 @@ import json
 import os
 import statistics
 import sys
+import threading
 import time
 
 from aibench import config as cfgmod
@@ -39,15 +40,39 @@ def _gc(spark, enabled: bool):
         spark._jvm.System.gc()
 
 
-def _timed(spark, df, group: str, do_gc: bool) -> tuple[float, float | None, float | None]:
-    """Phase 4 only: one noop write. Returns (wall s, executor run s, executor cpu s)."""
+def _timed(spark, df, group: str, do_gc: bool, timeout_s: float = 0):
+    """One noop write, cancelled after timeout_s (0 = no limit). Returns (wall s, executor run s, cpu s)."""
     sc = spark.sparkContext
     _gc(spark, do_gc)
-    sc.setJobGroup(group, group)
+    sc.setJobGroup(group, group, interruptOnCancel=True)
+    fired = threading.Event()
+
+    def expire():
+        fired.set()
+        sc.cancelJobGroup(group)
+
+    timer = threading.Timer(timeout_s, expire) if timeout_s > 0 else None
+    if timer:
+        timer.start()
     t = time.perf_counter()
-    df.write.format("noop").mode("overwrite").save()
+    try:
+        df.write.format("noop").mode("overwrite").save()
+    except Exception as e:
+        if fired.is_set():  # report the deadline, not Spark's cancel text
+            raise TimeoutError(f"exceeded run.timeout_s={timeout_s}") from e
+        raise
+    finally:
+        if timer:
+            timer.cancel()
+            timer.join()  # a callback already running must not cancel the next job in this group
     secs = time.perf_counter() - t
     return (secs, *_executor_times(spark, group))
+
+
+def _failure(e: Exception) -> tuple[str, str]:
+    return (
+        "timeout" if isinstance(e, TimeoutError) else "runtime_error"
+    ), f"{type(e).__name__}: {str(e)[:250]}"
 
 
 def _executor_times(spark, group: str):
@@ -217,6 +242,7 @@ def main(argv) -> int:
     path = os.path.join(out_dir, "results.jsonl")
     rows_n = int(d["rows"])
     do_gc = bool(run["gc"])
+    timeout_s = float(run["timeout_s"])
     records: list[dict] = []
 
     def rec(kind, bench, fn, arm, rep, a=None, **kw):
@@ -261,9 +287,9 @@ def main(argv) -> int:
             for w in range(int(run["warmup"])):
                 for arm, a in list(runnable):
                     try:
-                        _timed(spark, a.df, f"warmup-{fn}", do_gc)
+                        _timed(spark, a.df, f"warmup-{bench}-{fn}", do_gc, timeout_s)
                     except Exception as e:  # e.g. the Python body raises on generated input
-                        a.status, a.note = "runtime_error", f"{type(e).__name__}: {str(e)[:250]}"
+                        a.status, a.note = _failure(e)
                         rec("prep", bench, fn, arm, -1, a)
                         runnable.remove((arm, a))
             # ---- phase 4: timed execution only
@@ -276,9 +302,9 @@ def main(argv) -> int:
                 if a.status != "ok":
                     continue
                 try:
-                    secs, ex_run, ex_cpu = _timed(spark, a.df, f"t-{fn}-{arm}-{r}", do_gc)
+                    secs, ex_run, ex_cpu = _timed(spark, a.df, f"t-{bench}-{fn}-{arm}-{r}", do_gc, timeout_s)
                 except Exception as e:
-                    a.status, a.note = "runtime_error", f"{type(e).__name__}: {str(e)[:250]}"
+                    a.status, a.note = _failure(e)
                     rec("prep", bench, fn, arm, -1, a)
                     continue
                 rec("timed", bench, fn, arm, r, a, seconds=secs, executor_run_s=ex_run, executor_cpu_s=ex_cpu)

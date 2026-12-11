@@ -11,21 +11,26 @@ import sys
 
 
 def load(path):
+    rs = [json.loads(line) for line in open(path)]
+    failed = {
+        (d["bench"], d["function"], d["arm"]) for d in rs if d.get("status") in ("runtime_error", "timeout")
+    }
     rows = {}
-    for line in open(path):
-        d = json.loads(line)
+    for d in rs:
         if d.get("kind") == "timed" and d.get("rows_per_s") and d.get("status") == "ok":
-            rows.setdefault((d["function"], d["arm"]), []).append(d["rows_per_s"])
+            if (d["bench"], d["function"], d["arm"]) not in failed:
+                rows.setdefault((d["function"], d["arm"]), []).append(d["rows_per_s"])
     return {k: statistics.median(v) for k, v in rows.items()}
 
 
 def table(name, path, arms=None):
-    m = {k: v for k, v in load(path).items() if arms is None or k[1] in arms}
+    m = load(path)
     print(f"\n**{name}**\n")
     print("| function | arm | net rows/s (M) | vs python | vs arrow |")
     print("|---|---|---:|---:|---:|")
-    for f, a in sorted(m):
-        py = m.get((f, "python")) or m.get((f, "python@arrow"))
+    for f, a in sorted(k for k in m if arms is None or k[1] in arms):
+        suffix = a.partition("@")[2]
+        py = m.get((f, f"python@{suffix}" if suffix else "python"))  # the same UDF type's baseline
         ar = m.get((f, "arrow")) or m.get((f, "python@arrow"))
         vs_py = f"{m[(f, a)] / py:.1f}x" if py else "-"
         vs_ar = f"{m[(f, a)] / ar:.1f}x" if ar and a not in ("arrow", "python@arrow") else "-"

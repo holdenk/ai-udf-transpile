@@ -2,8 +2,10 @@
 # No plugin or harness code is baked in: mount or copy the repo and run `python -m aibench` from bench/.
 #
 #   docker build -t aibench:local bench/docker
-#   docker run --rm -v "$PWD":/work -w /work/bench aibench:local \
+#   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v /etc/passwd:/etc/passwd:ro \
+#       -v /etc/group:/etc/group:ro -v "$PWD":/work -w /work/bench aibench:local \
 #       python -m aibench run -c configs/smoke.toml
+# (--user lets the container write results into the checkout; Spark needs the passwd entry for that uid.)
 FROM apache/spark:4.3.0-scala2.13-java21-python3-ubuntu
 
 USER root

@@ -8,6 +8,7 @@ set -u -o pipefail
 CFG=$1; shift
 PY=${PYTHON:-python}
 : "${SPARK_HOME:?set SPARK_HOME to a Spark binary release or build}"
+CFG=$(realpath "$CFG") || exit 2  # before the cd below
 cd "$(dirname "$0")/.."
 
 read -r mode cores mem < <("$PY" -m aibench standalone-args -c "$CFG" "$@")

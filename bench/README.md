@@ -103,6 +103,10 @@ by Spark version; `tools/rekey_catalog.py SRC DST <version>` copies one to anoth
 
     ../.venv-313/bin/python tools/breakeven.py out/breakeven catalogs out/micro5-ai-replay/results.jsonl
 
+Pass runs that timed the `python` and AI arms together; a fill is paired only with rates measured against
+its own `ai.catalog_dir`, per UDF type, and runs under `--min-rows` (default 5M) are ignored as coverage-only.
+`aibench.fill --backend` takes `claude`, `codex`, `cursor`, `coco` or `pi` and sets that backend's model/binary conf.
+
 ## Standalone mode
 
 `spark.master = "standalone"` runs against `spark.master_url` with `executors` x `executor_cores`
@@ -126,7 +130,7 @@ config). `kind` says what a row is:
 
 - `setup`: `session_s`, `data_s`, `setup_s`, `prep_total_s`, `partitions` (one-time costs).
 - `prep`: per `function` x `arm`: `status` (`ok`, `declined`, `plan_mismatch`, `error`,
-  `runtime_error`, `skipped`, `not_implemented`), `plan_ok`, `plan_note`, `udf_type`, `prep_s`,
+  `runtime_error`, `timeout` (`run.timeout_s` exceeded), `skipped`, `not_implemented`), `plan_ok`, `plan_note`, `udf_type`, `prep_s`,
   `fill_s`, `lookup_s`.
 - `timed`: per repeat: `seconds_raw`, `baseline_median_s`, `net_seconds`, `rows_per_s` (net),
   `rows_per_s_raw`, `executor_run_s`, `executor_cpu_s`.
