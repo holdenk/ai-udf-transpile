@@ -56,6 +56,12 @@ def publish_verified(catalog: Any, udf_key: str) -> None:
         note(udf_key)
 
 
+def require_digest(expected_digest: str) -> None:
+    """A review must name the payload the reviewer saw: ``payload_digest(row)``."""
+    if not expected_digest:
+        raise ValueError("approve/reject need expected_digest=payload_digest(row) of the row you reviewed")
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -130,6 +136,14 @@ class CacheRow:
     # whenever a new payload is written: a fresh rewrite needs a fresh review.
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
+    # Local SQLite only: payload_digest of every payload a reviewer here
+    # rejected. Kept across retries, unlike reviewed_*, so the shared table
+    # cannot serve a rejected payload back. Not a shared-table column.
+    rejected_digests: list[str] = field(default_factory=list)
+    # Set by claim(), cleared when the attempt ends or is reclaimed. Worker
+    # writes carry it, so an attempt that was reclaimed cannot touch the row
+    # a newer attempt owns. Not a shared-table column.
+    claim_token: Optional[str] = None
 
     def reconstructable(self) -> bool:
         if self.status != "success":
@@ -192,7 +206,7 @@ class Catalog(Protocol):
         captures: dict[str, Any],
     ) -> None: ...
 
-    def claim(self, udf_key: str, backend: str) -> bool: ...
+    def claim(self, udf_key: str, backend: str) -> Optional[str]: ...
 
     def mark_success(
         self,
@@ -203,9 +217,10 @@ class Catalog(Protocol):
         hypothesis_passed: bool = True,
         visible: bool = True,
         tolerance: Optional[float] = None,
+        claim_token: Optional[str] = None,
     ) -> None: ...
 
-    def promote_success(self, udf_key: str) -> None: ...
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool: ...
 
     def mark_failed(
         self,
@@ -215,6 +230,7 @@ class Catalog(Protocol):
         origin: Optional[str] = None,
         model: Optional[str] = None,
         result: Optional[TranspileResult] = None,
+        claim_token: Optional[str] = None,
     ) -> None: ...
 
     def upsert_success(
@@ -238,15 +254,13 @@ class Catalog(Protocol):
         reviewed_at: Optional[str] = None,
     ) -> None: ...
 
-    def mark_awaiting_approval(self, udf_key: str) -> None: ...
+    def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None: ...
 
     def awaiting_approval(self) -> list[CacheRow]: ...
 
-    def approve(self, udf_key: str, reviewer: str, *, expected_digest: Optional[str] = None) -> bool: ...
+    def approve(self, udf_key: str, reviewer: str, *, expected_digest: str) -> bool: ...
 
-    def reject(
-        self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: Optional[str] = None
-    ) -> bool: ...
+    def reject(self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: str) -> bool: ...
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int: ...
 

@@ -285,6 +285,11 @@ def get_transpiler_class() -> type[Any]:
         ) -> Optional[Any]:
             del src, ast_info, param_categories
             spark = get_session()
+            # ANSI was checked at enable(); a session that turned it off since
+            # keeps its Python UDFs. Rewrites are verified under ANSI only.
+            if spark is not None and not conf.ansi_enabled(spark):
+                logger.debug("spark.sql.ansi.enabled is off; declining")
+                return None
             try:
                 func = func_from_spark_stack()
                 function_ast = udf_function_ast(func, function_ast)

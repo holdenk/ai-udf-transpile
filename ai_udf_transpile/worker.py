@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import logging
 import os
+import sys
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -103,9 +104,16 @@ def process_row(
     spark: Any = None,
     *,
     verify_fn: Optional[Callable[..., tuple[bool, Optional[str]]]] = None,
+    claim_token: Optional[str] = None,
 ) -> None:
-    """Run one claimed row to success or failed. Never leaves status=running."""
+    """Run one claimed row to success or failed. Never leaves status=running.
+
+    Writes carry the claim token (claim()'s return, else the row's): if this
+    attempt was reclaimed and the row handed to another worker, they change
+    nothing.
+    """
     key = row.udf_key
+    token = claim_token if claim_token is not None else row.claim_token
     verify_fn = verify_fn or hypothesis_check
     origin = getattr(backend, "name", "unknown")
     model: Optional[str] = None
@@ -150,7 +158,12 @@ def process_row(
         rejected = rejected_rewrite(result) or _rust_refusal(spark, result, row) or unasked
         if rejected:
             catalog.mark_failed(
-                key, rejected, origin=origin, model=model or _reported_model(backend), result=result
+                key,
+                rejected,
+                origin=origin,
+                model=model or _reported_model(backend),
+                result=result,
+                claim_token=token,
             )
             logger.info("transpile rejected key=%s: %s", key[:12], rejected)
             return
@@ -214,7 +227,13 @@ def process_row(
             # Provisional until the smoke test passes, so a concurrent query
             # does not pick up a rewrite that fails plan analysis.
             catalog.mark_success(
-                key, result, origin, hypothesis_passed=True, visible=False, tolerance=tolerance
+                key,
+                result,
+                origin,
+                hypothesis_passed=True,
+                visible=False,
+                tolerance=tolerance,
+                claim_token=token,
             )
             # The reconstruction hook reads the process-global catalog/session.
             # The standalone worker does not go through enable(), so pin both
@@ -242,14 +261,14 @@ def process_row(
                     return_type=row.return_type,
                 )
             if smoke_err:
-                catalog.mark_failed(key, smoke_err, origin=origin, model=model)
+                catalog.mark_failed(key, smoke_err, origin=origin, model=model, claim_token=token)
                 logger.info("transpile failed (reconstruction) key=%s: %s", key[:12], smoke_err)
                 return
             reasons = row_approval_reasons(row, spark, origin=origin)
             if reasons:
                 # Passed every automated check, but requireApproval says a
                 # person signs off first: not served, not published.
-                catalog.mark_awaiting_approval(key)
+                catalog.mark_awaiting_approval(key, claim_token=token)
                 logger.info(
                     "transpile awaiting approval key=%s origin=%s model=%s (%s); "
                     "review with python -m ai_udf_transpile.approve",
@@ -259,7 +278,11 @@ def process_row(
                     "; ".join(reasons),
                 )
                 return
-            catalog.promote_success(key)
+            if not catalog.promote_success(key, claim_token=token):
+                # Reclaimed meanwhile: the row is another attempt's (or a
+                # register_impl's) now; publishing it is not this attempt's call.
+                logger.info("transpile attempt superseded key=%s; not promoted", key[:12])
+                return
             publish_verified(catalog, key)
             logger.info(
                 "transpile success key=%s origin=%s model=%s kind=%s",
@@ -269,13 +292,19 @@ def process_row(
                 result.kind,
             )
             return
-        catalog.mark_failed(key, err or "hypothesis failed", origin=origin, model=model, result=result)
+        catalog.mark_failed(
+            key, err or "hypothesis failed", origin=origin, model=model, result=result, claim_token=token
+        )
         logger.info("transpile failed key=%s origin=%s: %s", key[:12], origin, err)
     except BackendDecline as exc:
         try:
             detected = getattr(exc, "model", None)
             catalog.mark_failed(
-                key, f"declined: {exc}", origin=origin, model=detected or _reported_model(backend)
+                key,
+                f"declined: {exc}",
+                origin=origin,
+                model=detected or _reported_model(backend),
+                claim_token=token,
             )
         except Exception:
             logger.exception("failed to mark declined row %s", key)
@@ -288,10 +317,14 @@ def process_row(
                 origin=origin,
                 model=model or _reported_model(backend),
                 result=result,  # e.g. the java UDF that failed to compile
+                claim_token=token,
             )
         except Exception:
             logger.exception("failed to mark error row %s", key)
         logger.exception("process_row failed key=%s", key)
+
+
+_ansi_warned = False
 
 
 def poll_once(
@@ -304,17 +337,30 @@ def poll_once(
     """Reclaim stale claims, CAS-claim the oldest pending row, process it.
 
     Returns True if a row was claimed (whether it ended success or failed).
+    A session with ANSI mode off claims nothing: its rows stay pending, with
+    no retry burned, until ANSI is back on (or another worker takes them).
     """
+    global _ansi_warned
+    if spark is not None and not conf.ansi_enabled(spark):
+        if not _ansi_warned:
+            logger.error(
+                "%s is off on this session; the worker will not transpile or verify until it is on",
+                conf.ANSI_ENABLED,
+            )
+            _ansi_warned = True
+        return False
+    _ansi_warned = False
     timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT]))
     max_retries = conf.get_int(conf.MAX_RETRIES, spark, int(conf.DEFAULTS[conf.MAX_RETRIES]))
     catalog.reclaim_stale(timeout, max_retries)
     row = catalog.oldest_pending()
     if row is None:
         return False
-    if not catalog.claim(row.udf_key, getattr(backend, "name", "unknown")):
+    token = catalog.claim(row.udf_key, getattr(backend, "name", "unknown"))
+    if not token:
         return False
     claimed = catalog.get(row.udf_key) or row
-    process_row(catalog, claimed, backend, spark, verify_fn=verify_fn)
+    process_row(catalog, claimed, backend, spark, verify_fn=verify_fn, claim_token=token)
     return True
 
 
@@ -391,6 +437,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         except Exception:
             logger.exception("could not start SparkSession; verify will fail closed")
             spark = None
+        # An already-active session is reused as-is: refuse it rather than
+        # verify rewrites under semantics they will never be served under.
+        if spark is not None and not conf.ansi_enabled(spark):
+            print(
+                f"ai_udf_transpile.worker requires ANSI mode: the active SparkSession has "
+                f"{conf.ANSI_ENABLED} off; set it to true.",
+                file=sys.stderr,
+            )
+            return 2
 
     catalog = open_catalog(spark, sqlite_path=args.sqlite_path)
     backend = get_backend(args.backend, spark)

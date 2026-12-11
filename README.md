@@ -18,6 +18,20 @@ Targets **classic Spark 4.3+**: the 4.3 release, `branch-4.x`, or master
 (the `AbstractTranspiler` hook first shipped in 4.3.0). Connect is not
 supported. This is experimental.
 
+**Requires ANSI mode** (`spark.sql.ansi.enabled=true`, Spark 4's default).
+Every rewrite is written and verified against ANSI semantics, where integer
+overflow, invalid casts and divide-by-zero raise; with ANSI off Spark returns
+`NULL` or wraps instead, so a verified rewrite would no longer match the Python
+UDF it replaces. The plugin refuses to run without it:
+
+- `enable()` and `register_impl()` raise `AnsiModeRequired` (a
+  `RuntimeError`) and leave the session untouched.
+- `python -m ai_udf_transpile.worker` and `python -m ai_udf_transpile.prefill`
+  exit with status 2 if the session they get has ANSI off.
+- A session that turns ANSI off after `enable()` keeps its Python UDFs: the
+  hook declines, the inline worker stops claiming rows (they stay `pending`,
+  with no retry spent), and verification fails closed.
+
 ## Don't use this code (yet)
 
 A working experiment, not a dependency:
@@ -68,9 +82,10 @@ A working experiment, not a dependency:
 - **Benchmarks are honest but narrow.** Single node, one AI backend, five
   functions, min of 3. The graph below is that run, not a promise about
   your cluster.
-- **Fail-open everywhere (except Rust).** A misconfigured catalog or
+- **Fail-open everywhere (except Rust and ANSI).** A misconfigured catalog or
   unreachable backend never breaks UDF definition — which also means
-  misconfiguration is silent.
+  misconfiguration is silent. The exception at setup: `enable()` raises on a
+  session with ANSI mode off (see above).
 
 ## Install
 
@@ -104,7 +119,7 @@ from pyspark.sql import SparkSession
 from ai_udf_transpile import enable, register_impl
 
 spark = SparkSession.builder.getOrCreate()
-spark.conf.set("spark.sql.ansi.enabled", "true")
+spark.conf.set("spark.sql.ansi.enabled", "true")  # required: enable() raises without it
 enable(spark, backend="coco")  # or pi / claude / codex / cursor / auto
 
 from pyspark.sql.functions import udf
@@ -896,13 +911,14 @@ a reader that requires approval; it is copied locally as
 `awaiting_approval`, and approving it re-publishes it with the sign-off.
 Human rewrites (`register_impl`) and the deterministic `bytecode` backend
 are never gated. The CLI talks to the SQLite catalog; for `catalog=delta`,
-use `catalog.awaiting_approval()`, `catalog.approve(key, reviewer)`, and
-`catalog.reject(key, reviewer, reason)`, or `ai_udf_transpile.approve.review(catalog, reviewer=...)`.
+use `catalog.awaiting_approval()`, `catalog.approve(key, reviewer, expected_digest=...)`, and
+`catalog.reject(key, reviewer, reason, expected_digest=...)`, or `ai_udf_transpile.approve.review(catalog, reviewer=...)`.
 
-Approving and rejecting are pinned to what the reviewer saw only when you
-pass a digest; without one they act on the key alone. `--list` and the
+Approving and rejecting are pinned to what the reviewer saw. `--list` and the
 interactive view print a `digest` of the UDF and rewrite, and the interactive
-loop pins it for you. In scripts:
+loop pins it for you. The library calls require it (a missing or empty
+`expected_digest` raises); `--approve`/`--reject` without `--digest` pin the
+row the CLI resolves. In scripts:
 
 ```bash
 # CLI: the 16 characters --list prints; refused if the payload changed since

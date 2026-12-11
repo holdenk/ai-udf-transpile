@@ -170,6 +170,39 @@ def default_max_examples() -> str:
     return DEFAULTS[MAX_EXAMPLES]
 
 
+ANSI_ENABLED = "spark.sql.ansi.enabled"
+
+
+class AnsiModeRequired(RuntimeError):
+    """Raised when this plugin is asked to run on a session with ANSI mode off."""
+
+
+def ansi_enabled(spark: Any) -> bool:
+    """True only when ``spark.sql.ansi.enabled`` reads back as ``true``.
+
+    An unreadable conf counts as off: every rewrite is written and verified
+    against ANSI semantics (overflow and bad casts raise, divide-by-zero
+    raises), so a session we cannot confirm is ANSI is one we do not run in.
+    """
+    try:
+        value = spark.conf.get(ANSI_ENABLED)
+    except Exception:
+        return False
+    return value is not None and str(value).strip().lower() == "true"
+
+
+def require_ansi(spark: Any, what: str = "ai_udf_transpile") -> None:
+    """Raise :class:`AnsiModeRequired` unless ``spark`` has ANSI mode on."""
+    if not ansi_enabled(spark):
+        raise AnsiModeRequired(
+            f"{what} requires ANSI mode: set {ANSI_ENABLED}=true on the session. "
+            "Rewrites are generated and verified under ANSI semantics, where "
+            "overflow, invalid casts and divide-by-zero raise; with ANSI off "
+            "Spark returns NULL or wraps instead, so a verified rewrite would "
+            "not match the Python UDF."
+        )
+
+
 def set_value(key: str, value: Any, spark: Any = None) -> None:
     text = str(value)
     _RUNTIME[key] = text

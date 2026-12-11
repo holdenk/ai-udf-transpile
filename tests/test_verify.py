@@ -54,7 +54,7 @@ def test_numeric_tolerance_does_not_fuzzy_match_strings():
     assert not _within_tolerance(True, False, 10.0)
 
 
-def test_out_of_contract_only_examples_do_not_verify():
+def test_out_of_contract_only_examples_do_not_verify(ansi_session):
     from ai_udf_transpile.targets import TranspileResult
     from ai_udf_transpile.verify import hypothesis_check
 
@@ -64,14 +64,14 @@ def test_out_of_contract_only_examples_do_not_verify():
         result=TranspileResult(kind="catalyst", sql="NULL"),
         input_types=["bigint"],
         return_type="bigint",
-        spark=object(),
+        spark=ansi_session,
         max_examples=5,
     )
     assert not ok
     assert "no signal" in (err or "")
 
 
-def test_batched_sql_result_must_fit_return_type(monkeypatch):
+def test_batched_sql_result_must_fit_return_type(monkeypatch, ansi_session):
     import ai_udf_transpile.verify as verify
     from ai_udf_transpile.targets import TranspileResult
 
@@ -86,7 +86,7 @@ def test_batched_sql_result_must_fit_return_type(monkeypatch):
         result=TranspileResult(kind="catalyst", sql="_udf_param_0"),
         input_types=["bigint"],
         return_type="bigint",
-        spark=object(),
+        spark=ansi_session,
         max_examples=1,
         tolerance=1.0,
     )

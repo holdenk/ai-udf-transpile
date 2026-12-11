@@ -14,6 +14,71 @@ arms over the same seeded data with setup excluded, a per-query baseline subtrac
 check per arm. It reports coverage, speedup, slower-than-Python cases and time payback of the
 one-time rewrite cost. Code only: no results and no AI catalogs. See `bench/README.md`.
 
+### Library approve and reject require the reviewed digest (2026-12-10)
+
+The 2026-12-07 pin was opt-in: `catalog.approve(key, reviewer)` with no
+`expected_digest` still signed off whatever payload sat on the row by then,
+on SQLite, Delta and the write-back wrapper. `expected_digest` is now a
+required keyword on `approve` and `reject`, and an empty one raises
+`ValueError`. Breaking for key-only callers: pass `payload_digest(row)` of the
+row you reviewed. The CLI's `--approve`/`--reject` without `--digest` pin the
+row they resolve, so a payload swapped in after that is still refused.
+### A shared-table row cannot claim it needs no review (2026-12-10)
+
+`requireApproval` exempts rewrites with origin `human` or `bytecode`, and the
+write-back read trusted the origin stored on the shared-table row, then copied
+it into the local catalog. Anyone who could append to the shared table could
+write `origin='human'` and have an unreviewed rewrite served under
+`requireApproval=all`. A remote row with an exempt origin is now read as
+`writeback:human` (or `writeback:bytecode`): it is served only once reviewed
+or when no trigger applies, and the backfilled copy keeps that origin. Rows
+registered or translated locally stay exempt.
+### A rewrite rejected here stays rejected after a retry (2026-12-10)
+
+With a write-back table, a reader's rejection of a shared rewrite held only
+while its local row still carried that candidate and its review stamp. Once
+the cooldown let the UDF retry, a failed retry wrote its own candidate over
+the rejected one, and a passing retry cleared the stamp, so the next lookup
+served the rejected payload from the shared table again. `reject()` now also
+records the rejected payload's digest in a local `rejected_digests` column
+that retries leave alone, and the shared-table fallthrough refuses any row
+whose payload digest is in it.
+### A reclaimed worker attempt can no longer overwrite the next one (2026-12-10)
+
+`mark_success`, `mark_failed` and `promote_success` matched on `udf_key`
+alone, and `reclaim_stale` never stopped the attempt it reclaimed. So a late
+attempt could fail another worker's published success, put its payload on
+the other worker's row, or promote a payload it never smoke-tested.
+`claim()` now stamps a `claim_token` on the row and returns it (`None` when
+not claimed); the worker's writes require it, and reclaiming, failing,
+parking or promoting the row clears it. `promote_success` returns whether it
+promoted, and an attempt that was superseded neither publishes the row nor
+logs success. Calls without a token (`register_impl`) behave as before. A provisional SQLite row
+also restarts its claim clock, as Delta rows already did, so the smoke test
+is not reclaimed the moment verification ends.
+### Built-in examples mix NULLs and pair integer edges (2026-12-10)
+
+Verification accepted `_udf_param_1 <= _udf_param_0 AND _udf_param_0 <=
+_udf_param_1 + _udf_param_2` for `tpcds_in_quarter`, which is wrong twice: on
+`moy=0, start_moy=1, span=NULL` SQL's `false AND NULL` is `false` where Python
+returns `None`, and `start_moy + span` overflows bigint where Python's int does
+not. No built-in example reached either case: a row had one non-NULL param or
+none NULL, and the type's min and max sat last in each param's list, past the
+160-row cap for three bigints. Each param now also gets three rows with it
+`NULL` beside the first value combos of the others, ahead of the full combos,
+and the integer edges come first. Combos with fewer than two values (they
+repeat a one-param example) no longer spend the cap.
+
+### ANSI mode is required, not just recommended (2026-12-10)
+
+`enable()` used to warn and carry on when `spark.sql.ansi.enabled` was off.
+Rewrites are generated and verified under ANSI semantics, so it now raises
+`AnsiModeRequired` (a `RuntimeError`) before registering anything, and so does
+`register_impl()`. The standalone worker and `prefill` exit with status 2 on a
+non-ANSI session. If ANSI is switched off after `enable()`, the hook declines
+(UDFs stay Python), the worker leaves rows `pending` without spending a retry,
+and `hypothesis_check` fails closed. An unreadable conf counts as off.
+
 ### Annotate the format of a string parameter (2026-12-09)
 
 `python -m ai_udf_transpile.annotate set <key-prefix> <index> json|query` stores
