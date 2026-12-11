@@ -7,13 +7,21 @@
   python -m ai_udf_transpile.approve --sqlite-path ... --approve 3fa2c1 --reviewer alice
   python -m ai_udf_transpile.approve --sqlite-path ... --reject 3fa2c1 --reason "drops the tz"
   python -m ai_udf_transpile.approve --sqlite-path ... --approve 3fa2c1 --digest 9c1e...   # from --list
+  python -m ai_udf_transpile.approve --sqlite-path ... --annotate 3fa2c1 annotations.json
+  python -m ai_udf_transpile.approve --sqlite-path ... --approve 3fa2c1 --scope code       # this rewrite only
 
 Rows land here when ``spark.sql.experimental.aiUdfTranspile.requireApproval``
-covers them (see ``ai_udf_transpile.approval``). Approving serves the rewrite
+covers them (see ``ai_udf_transpile.approval``). By default a decision is on
+the row's *tests* (``--scope tests``): approving them serves this rewrite and
+any later rewrite that passes the same tests, in this project. ``--scope code``
+approves or rejects only the exact rewrite shown. Approving serves the rewrite
 (and, with a write-back table, re-publishes it carrying the sign-off on the
 next flush); rejecting fails it with the reviewer's reason, keeping the
 candidate for the record. A rejected UDF goes back through the backend after
 the usual failCooldownSeconds, bounded by maxRetries.
+
+``--annotate`` records what a string input holds (see ``ai_udf_transpile.review``);
+the parked rewrite is re-verified against the new tests.
 
 Keys may be given as any unique prefix of the full udf_key.
 """
@@ -22,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import sys
 import textwrap
@@ -29,6 +38,15 @@ from typing import Any, Callable, Optional, TextIO
 
 from ai_udf_transpile.approval import approval_reasons, parse_triggers
 from ai_udf_transpile.catalog import CacheRow, payload_digest
+from ai_udf_transpile.review import (
+    APPROVE,
+    DEFAULT_PROJECT,
+    REJECT,
+    SCOPE_CODE,
+    SCOPE_TESTS,
+    signal,
+    validate_annotations,
+)
 
 _SAMPLES_SHOWN = 3
 
@@ -41,7 +59,7 @@ NO_SAMPLES_WARNING = (
 )
 
 
-def _sampleable(input_types: list[str]) -> bool:
+def sampleable(input_types: list[str]) -> bool:
     """Input types the sampler captures (mirrors transpiler._maybe_wrap_sampling)."""
     for t in input_types:
         t = (t or "").strip().lower()
@@ -53,7 +71,7 @@ def _sampleable(input_types: list[str]) -> bool:
 def _unsampled(rows: list[CacheRow], catalog: Any) -> int:
     count = 0
     for row in rows:
-        if not _sampleable(row.input_types):
+        if not sampleable(row.input_types):
             continue
         try:
             if not catalog.samples_for(row.udf_key, limit=1):
@@ -89,9 +107,9 @@ def _indent(text: str) -> str:
     return textwrap.indent((text or "").rstrip() or "(empty)", "    ")
 
 
-def _reasons(row: CacheRow, triggers: Any) -> list[str]:
-    # Reasons under the triggers the reviewer passed (or "hard" by default),
-    # so a row parked under requireApproval=all still says what is risky about it.
+def risk_flags(row: CacheRow, triggers: Any = None) -> list[str]:
+    """Why a row is risky under ``triggers`` (default "hard"), even if it was parked under =all."""
+    triggers = parse_triggers("hard") if triggers is None else triggers
     return approval_reasons(
         input_types=row.input_types,
         return_type=row.return_type,
@@ -102,22 +120,62 @@ def _reasons(row: CacheRow, triggers: Any) -> list[str]:
     )
 
 
-def describe(row: CacheRow, catalog: Any = None, *, triggers: Any = None) -> str:
+def _spec_lines(row: CacheRow) -> list[str]:
+    spec = row.test_spec
+    if not spec:
+        return []
+    annotations = spec.get("annotations") or {}
+    shown = json.dumps(annotations, indent=2, sort_keys=True) if annotations else "(no annotations)"
+    return [
+        "tests it was verified against:",
+        _indent(shown),
+        f"    tolerance {spec.get('tolerance', 0)}  partyOnStrings {spec.get('party_on_strings', False)}"
+        f"  pinned examples {len(annotations.get('examples', []))}",
+    ]
+
+
+def _history_lines(row: CacheRow, catalog: Any, project: str) -> list[str]:
+    records = catalog.approvals_for(row.code_digest)
+    mine = [a for a in records if a.project == project]
+    lines = [f"approvals in project {project}:"]
+    for a in mine:
+        what = (a.test_digest if a.scope == SCOPE_TESTS else a.payload_digest) or ""
+        why = f" -- {a.reason}" if a.reason else ""
+        lines.append(f"    {(a.created_at or '?')[:10]} {a.reviewer} {a.decision} {a.scope} {what[:16]}{why}")
+    if not mine:
+        lines[0] += " none"
+    pdigest = payload_digest(row)
+    for a in records:
+        if a.project != project:
+            verb = "approved" if a.decision == APPROVE else "rejected"
+            lines.append(
+                f"signal: {verb} in project {a.project} by {a.reviewer} {(a.created_at or '?')[:10]} "
+                f"({signal(a, row.test_digest, pdigest)})"
+            )
+    return lines
+
+
+def describe(
+    row: CacheRow, catalog: Any = None, *, triggers: Any = None, project: str = DEFAULT_PROJECT
+) -> str:
     """Human-readable summary of one parked rewrite."""
-    triggers = parse_triggers("hard") if triggers is None else triggers
     params = ", ".join(f"{p}: {t}" for p, t in zip(row.param_names, row.input_types))
+    tests = row.test_digest[:16] if row.test_digest else "none recorded (--scope code approves this rewrite)"
     lines = [
         f"udf_key   {row.udf_key}",
         f"digest    {payload_digest(row)[:16]}",
+        f"code      {row.code_digest[:16]}",
+        f"tests     {tests}",
         f"signature ({params}) -> {row.return_type}",
         f"origin    {row.origin or '?'}  backend {row.backend or '?'}  model {row.model or '?'}",
-        f"attempts  {row.attempt_count}  tolerance {row.tolerance if row.tolerance is not None else 0}"
-        f"  verified-at {row.updated_at or '?'}",
+        f"attempts  {row.attempt_count}  verification retries {row.verification_retries}",
+        f"tolerance {row.tolerance if row.tolerance is not None else 0}  verified-at {row.updated_at or '?'}",
     ]
-    reasons = [r for r in _reasons(row, triggers) if r != "requireApproval=all"]
+    reasons = [r for r in risk_flags(row, triggers) if r != "requireApproval=all"]
     lines.append("flags     " + ("; ".join(reasons) if reasons else "none (requireApproval=all)"))
     if row.captures:
         lines.append(f"captures  {row.captures}")
+    lines.extend(_spec_lines(row))
     lines.append("python:")
     lines.append(_indent(row.source_text))
     if row.target_kind == "java_udf":
@@ -138,8 +196,9 @@ def describe(row: CacheRow, catalog: Any = None, *, triggers: Any = None) -> str
         if samples:
             lines.append(f"real inputs it was checked on (latest {len(samples)}):")
             lines.extend(f"    {s!r}" for s in samples)
-        elif _sampleable(row.input_types):
+        elif sampleable(row.input_types):
             lines.append(NO_SAMPLES_WARNING)
+        lines.extend(_history_lines(row, catalog, project))
     return "\n".join(lines)
 
 
@@ -152,6 +211,34 @@ def resolve(rows: list[CacheRow], prefix: str, kind: str = "row awaiting approva
     return matches[0]
 
 
+def decide(
+    catalog: Any,
+    udf_key: str,
+    approved: bool,
+    *,
+    scope: str,
+    reviewer: str,
+    project: str,
+    reason: str = "",
+    tests: str = "",
+    pinned: Optional[str] = None,
+) -> bool:
+    """Record a decision. Tests scope pins ``tests`` (test digest); ``pinned`` is a payload digest."""
+    if scope == SCOPE_TESTS:
+        return catalog.review_tests(
+            udf_key,
+            reviewer,
+            APPROVE if approved else REJECT,
+            project=project,
+            expected_test_digest=tests,
+            expected_digest=pinned,
+            reason=reason,
+        )
+    if approved:
+        return catalog.approve(udf_key, reviewer, expected_digest=pinned, project=project, reason=reason)
+    return catalog.reject(udf_key, reviewer, reason, expected_digest=pinned, project=project)
+
+
 def review(
     catalog: Any,
     *,
@@ -159,11 +246,13 @@ def review(
     input_fn: Callable[[str], str] = input,
     out: TextIO = sys.stdout,
     triggers: Any = None,
+    project: str = DEFAULT_PROJECT,
 ) -> dict[str, int]:
     """Interactive loop over every parked rewrite. Returns counts per decision.
 
-    Each row prompts y (approve) / n (reject, optional reason) / skip (also
-    Enter); q stops early. a / r are accepted as aliases for y / n.
+    Each row prompts y (tests are sufficient) / n (reject, optional reason) /
+    skip (also Enter); q stops early. a / r are accepted as aliases for y / n.
+    A row with no recorded tests is decided on the exact rewrite instead.
     """
     counts = {"approved": 0, "rejected": 0, "skipped": 0}
     rows = catalog.awaiting_approval()
@@ -174,14 +263,26 @@ def review(
     _no_samples_banner(rows, catalog, out)
     for index, row in enumerate(rows, 1):
         print(f"\n=== [{index}/{len(rows)}] ===", file=out)
-        print(describe(row, catalog, triggers=triggers), file=out)
+        print(describe(row, catalog, triggers=triggers, project=project), file=out)
+        scope = SCOPE_TESTS if row.test_digest else SCOPE_CODE
+        question = "are these tests sufficient?" if scope == SCOPE_TESTS else "approve this rewrite?"
+        pinned = payload_digest(row)
         while True:
             try:
-                answer = input_fn("approve this rewrite? [y/n/skip] (q quits) ").strip().lower()
+                answer = input_fn(f"{question} [y/n/skip] (q quits) ").strip().lower()
             except EOFError:
                 answer = "q"
             if answer in {"a", "approve", "y", "yes"}:
-                if catalog.approve(row.udf_key, reviewer, expected_digest=payload_digest(row)):
+                if decide(
+                    catalog,
+                    row.udf_key,
+                    True,
+                    scope=scope,
+                    reviewer=reviewer,
+                    project=project,
+                    tests=row.test_digest or "",
+                    pinned=pinned,
+                ):
                     counts["approved"] += 1
                     print("approved", file=out)
                 else:
@@ -192,7 +293,17 @@ def review(
                     reason = input_fn("reason (optional): ").strip()
                 except EOFError:
                     reason = ""
-                if catalog.reject(row.udf_key, reviewer, reason, expected_digest=payload_digest(row)):
+                if decide(
+                    catalog,
+                    row.udf_key,
+                    False,
+                    scope=scope,
+                    reviewer=reviewer,
+                    project=project,
+                    reason=reason,
+                    tests=row.test_digest or "",
+                    pinned=pinned,
+                ):
                     counts["rejected"] += 1
                     print("rejected", file=out)
                 else:
@@ -216,6 +327,7 @@ def browse(
     input_fn: Callable[[str], str] = input,
     out: TextIO = sys.stdout,
     triggers: Any = None,
+    project: str = DEFAULT_PROJECT,
 ) -> int:
     """Read-only interactive view of parked rewrites: page through, change nothing.
 
@@ -235,7 +347,7 @@ def browse(
         if show:
             seen.add(index)
             print(f"\n=== [{index + 1}/{len(rows)}] ===", file=out)
-            print(describe(rows[index], catalog, triggers=triggers), file=out)
+            print(describe(rows[index], catalog, triggers=triggers, project=project), file=out)
         show = True
         try:
             answer = input_fn(f"[n]ext / [p]rev / 1-{len(rows)} / [q]uit? ").strip().lower()
@@ -269,12 +381,37 @@ def _summary(counts: dict[str, int], out: TextIO) -> None:
     )
 
 
+def _annotate(catalog: Any, prefix: str, path: str, *, reviewer: str, project: str, out: TextIO) -> int:
+    try:
+        row = resolve(catalog.list_rows(limit=sys.maxsize), prefix)
+        with open(path) as f:
+            data = json.load(f)
+        annotations = validate_annotations(data, row.param_names, row.input_types)
+    except (KeyError, OSError, ValueError) as exc:  # AnnotationError and JSONDecodeError are ValueErrors
+        print(f"error: {exc.args[0] if isinstance(exc, KeyError) else exc}", file=out)
+        return 1
+    catalog.set_annotations(project, row.code_digest, annotations, reviewer)
+    print(f"annotated {row.udf_key} (project {project}); parked rewrites of it will be re-verified", file=out)
+    return 0
+
+
 def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
     parser = argparse.ArgumentParser(
         description="Approve or reject AI UDF rewrites parked by requireApproval",
     )
     parser.add_argument("--sqlite-path", default=os.environ.get("AI_UDF_TRANSPILE_SQLITE"))
     parser.add_argument("--reviewer", default=None, help="name recorded on the row (default: $USER)")
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("AI_UDF_TRANSPILE_PROJECT") or DEFAULT_PROJECT,
+        help="project the decision is for (default: $AI_UDF_TRANSPILE_PROJECT, else 'default')",
+    )
+    parser.add_argument(
+        "--scope",
+        choices=[SCOPE_TESTS, SCOPE_CODE],
+        default=SCOPE_TESTS,
+        help="tests: the tests are sufficient, any rewrite passing them is served; code: this rewrite only",
+    )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--list", action="store_true", help="print parked rewrites and exit")
     action.add_argument(
@@ -284,11 +421,18 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
     )
     action.add_argument("--approve", nargs="+", metavar="KEY", help="approve these keys (prefixes ok)")
     action.add_argument("--reject", nargs="+", metavar="KEY", help="reject these keys (prefixes ok)")
-    parser.add_argument("--reason", default="", help="rejection reason (with --reject)")
+    action.add_argument(
+        "--annotate",
+        nargs=2,
+        metavar=("KEY", "FILE"),
+        help="record input annotations (JSON file) for this UDF and re-verify its parked rewrites",
+    )
+    parser.add_argument("--reason", default="", help="recorded with the decision (with --approve/--reject)")
     parser.add_argument(
         "--digest",
         default=None,
-        help="digest shown by --list; act only if the row still has it (one key, with --approve/--reject)",
+        help="digest shown by --list (tests scope: tests; code scope: digest); act only if the row "
+        "still has it (one key, with --approve/--reject)",
     )
     parser.add_argument(
         "--flags",
@@ -298,8 +442,8 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
     args = parser.parse_args(argv)
     if not args.sqlite_path:
         parser.error("--sqlite-path (or $AI_UDF_TRANSPILE_SQLITE) is required")
-    if args.reason and not args.reject:
-        parser.error("--reason only applies with --reject")
+    if args.reason and not (args.approve or args.reject):
+        parser.error("--reason only applies with --approve or --reject")
     if args.digest is not None and len(args.approve or args.reject or []) != 1:
         parser.error("--digest needs exactly one key with --approve or --reject")
     if args.digest is not None and len(args.digest) < 16:
@@ -310,10 +454,14 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
     catalog = SqliteCatalog(args.sqlite_path)
     reviewer = args.reviewer or default_reviewer()
     triggers = parse_triggers(args.flags)
+    project = args.project
     try:
         if args.browse:
-            browse(catalog, out=out, triggers=triggers)
+            browse(catalog, out=out, triggers=triggers, project=project)
             return 0
+        if args.annotate:
+            key, path = args.annotate
+            return _annotate(catalog, key, path, reviewer=reviewer, project=project, out=out)
         if args.list:
             rows = catalog.awaiting_approval()
             if not rows:
@@ -321,7 +469,7 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
             else:
                 _no_samples_banner(rows, catalog, out)
             for row in rows:
-                print(describe(row, catalog, triggers=triggers), file=out)
+                print(describe(row, catalog, triggers=triggers, project=project), file=out)
                 print(file=out)
             return 0
         if args.approve or args.reject:
@@ -334,24 +482,37 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
                     print(f"error: {exc.args[0]}", file=out)
                     status = 1
                     continue
+                if args.scope == SCOPE_TESTS and not row.test_digest:
+                    print(f"error: {row.udf_key} has no recorded tests; use --scope code", file=out)
+                    status = 1
+                    continue
                 digest = payload_digest(row)
-                if args.digest is not None and not digest.startswith(args.digest.lower()):
+                shown = row.test_digest if args.scope == SCOPE_TESTS else digest
+                if args.digest is not None and not (shown or "").startswith(args.digest.lower()):
                     print(
                         f"unchanged {row.udf_key}: digest differs from {args.digest}; re-run --list", file=out
                     )
                     status = 1
                     continue
-                # Without --digest the operator named only the key: pin the row
-                # resolved here, so a payload swapped since is still refused.
-                if args.approve:
-                    ok = catalog.approve(row.udf_key, reviewer, expected_digest=digest)
-                else:
-                    ok = catalog.reject(row.udf_key, reviewer, args.reason, expected_digest=digest)
+                # Without --digest the operator named only the key: pin the row resolved here, so a
+                # payload swapped since is still refused. Tests scope pins its own digest.
+                pin = digest if args.scope == SCOPE_CODE else None
+                ok = decide(
+                    catalog,
+                    row.udf_key,
+                    bool(args.approve),
+                    scope=args.scope,
+                    reviewer=reviewer,
+                    project=project,
+                    reason=args.reason,
+                    tests=row.test_digest or "",
+                    pinned=pin,
+                )
                 verb = "approved" if args.approve else "rejected"
                 print(f"{verb if ok else 'unchanged'} {row.udf_key}", file=out)
                 status = status if ok else 1
             return status
-        review(catalog, reviewer=reviewer, out=out, triggers=triggers)
+        review(catalog, reviewer=reviewer, out=out, triggers=triggers, project=project)
         return 0
     finally:
         catalog.close()

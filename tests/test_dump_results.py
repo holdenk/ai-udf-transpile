@@ -494,7 +494,8 @@ def test_dump_writes_perf_bullets(spark, tmp_path):
     assert " — 2.5M rows/s (1.3x vs python)" in plus_one
     assert (
         "- **AI (coco / coco-model)**: `_udf_param_0 + 1`"
-        " (attempt_count=1, hypothesis_passed=True) — 8.0M rows/s (4.0x vs python)" in plus_one
+        " (attempt_count=1, verification_retries=0, hypothesis_passed=True) — 8.0M rows/s (4.0x vs python)"
+        in plus_one
     )
     always = text.split("## always_decline")[1].split("## ")[0]
     assert "interpreted python 1.0M rows/s" in always

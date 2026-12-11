@@ -1,0 +1,27 @@
+{% extends "review/base.html" %}
+{% block content %}
+<form method="get">
+<label>project <input name="project" value="{{ project }}"></label>
+<input type="hidden" name="status" value="{{ status }}">
+<button>switch</button>
+</form>
+<p class="tabs">
+{% for name, n in tabs %}<a href="?status={{ name|urlencode }}&amp;project={{ project|urlencode }}"{% if name == status %} class="on"{% endif %}>{{ name }} ({{ n }})</a>{% endfor %}
+</p>
+{% if rows|length < total %}<p>showing {{ rows|length }} of {{ total }}</p>{% endif %}
+<table>
+<tr><th>key</th><th>signature</th><th>origin / model</th><th>status</th><th>tests</th><th>reviewed by</th></tr>
+{% for r in rows %}
+<tr>
+<td><a href="{% url 'row' r.udf_key %}?project={{ project|urlencode }}"><code>{{ r.udf_key|slice:":12" }}</code></a></td>
+<td>{{ r.signature }}</td>
+<td>{{ r.origin|default:"?" }} / {{ r.model|default:"?" }}</td>
+<td>{{ r.status }}</td>
+<td><code>{{ r.test_digest|default:""|slice:":12" }}</code></td>
+<td>{{ r.reviewed_by|default:"" }}</td>
+</tr>
+{% empty %}
+<tr><td colspan="6">no rows with status {{ status }}</td></tr>
+{% endfor %}
+</table>
+{% endblock %}

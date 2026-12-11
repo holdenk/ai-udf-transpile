@@ -27,6 +27,7 @@ from ai_udf_transpile.catalog import (
     tolerance_serves,
     utc_now,
 )
+from ai_udf_transpile.review import DEFAULT_PROJECT, AnnotationRecord, Approval, row_code_digest
 from ai_udf_transpile.targets import TranspileResult
 
 _TABLE_NAME = re.compile(r"^[A-Za-z_][\w.]*$")
@@ -84,7 +85,7 @@ def _row_from_spark(rec: Any) -> CacheRow:
     binary = as_dict.get("impl_binary")
     if binary is not None and not isinstance(binary, bytes):
         binary = bytes(binary)
-    return CacheRow(
+    row = CacheRow(
         udf_key=as_dict["udf_key"],
         source_text=as_dict.get("source_text") or "",
         param_names=loads_list(as_dict.get("param_names")),
@@ -114,8 +115,13 @@ def _row_from_spark(rec: Any) -> CacheRow:
         updated_at=as_dict.get("updated_at"),
         reviewed_by=as_dict.get("reviewed_by"),
         reviewed_at=as_dict.get("reviewed_at"),
+        code_digest=as_dict.get("code_digest") or "",
+        test_digest=as_dict.get("test_digest"),
+        test_spec=loads_dict(as_dict.get("test_spec_json")),
         claim_token=as_dict.get("claim_token"),
     )
+    row.code_digest = row_code_digest(row)  # a shared row cannot ride another UDF's approvals
+    return row
 
 
 class DeltaCatalog:
@@ -207,9 +213,9 @@ class DeltaCatalog:
         if row.reconstructable():
             session = spark if spark is not None else self.spark
             if tolerance_serves(row.tolerance, session):
-                from ai_udf_transpile.approval import blocks_serving
+                from ai_udf_transpile.approval import SERVE, gate
 
-                if blocks_serving(row, session):
+                if gate(row, session, self) != SERVE:
                     self._park_for_approval(udf_key, ("success",))
                     return WAIT, self._select(udf_key)
                 return HIT, row
@@ -309,6 +315,8 @@ class DeltaCatalog:
         hypothesis_passed: bool = True,
         visible: bool = True,
         tolerance: Optional[float] = None,
+        test_digest: Optional[str] = None,  # no Delta columns for tests: accepted, ignored
+        test_spec: Optional[dict] = None,
         claim_token: Optional[str] = None,
     ) -> None:
         now = iso_now()
@@ -358,6 +366,15 @@ class DeltaCatalog:
         after = self._select(udf_key)
         return after is not None and after.status == "success"
 
+    def requeue(self, udf_key: str) -> None:
+        self.spark.sql(
+            f"""
+            UPDATE {self.table}
+            SET status = 'pending', claimed_at = NULL, updated_at = {_sql_str(iso_now())}
+            WHERE udf_key = {_sql_str(udf_key)} AND status IN ('running', 'provisional')
+            """
+        )
+
     def mark_failed(
         self,
         udf_key: str,
@@ -366,6 +383,7 @@ class DeltaCatalog:
         origin: Optional[str] = None,
         model: Optional[str] = None,
         result: Optional[TranspileResult] = None,
+        verification_failed: bool = False,  # no Delta column for it: accepted, ignored
         claim_token: Optional[str] = None,
     ) -> None:
         now = iso_now()
@@ -408,6 +426,8 @@ class DeltaCatalog:
         tolerance: Optional[float] = None,
         reviewed_by: Optional[str] = None,
         reviewed_at: Optional[str] = None,
+        test_digest: Optional[str] = None,
+        test_spec: Optional[dict] = None,
         publish_ready: bool = False,
         written_back_at: Optional[str] = None,
     ) -> None:
@@ -540,10 +560,26 @@ class DeltaCatalog:
         after = self._select(udf_key)
         return after is not None and after.reviewed_by == reviewer and after.reviewed_at == now
 
-    def approve(self, udf_key: str, reviewer: str, *, expected_digest: str) -> bool:
+    def approve(
+        self,
+        udf_key: str,
+        reviewer: str,
+        *,
+        expected_digest: str,
+        project: str = DEFAULT_PROJECT,
+        reason: str = "",
+    ) -> bool:
         return self._review(udf_key, "status = 'success', error = NULL", reviewer, expected_digest)
 
-    def reject(self, udf_key: str, reviewer: str, reason: str = "", *, expected_digest: str) -> bool:
+    def reject(
+        self,
+        udf_key: str,
+        reviewer: str,
+        reason: str = "",
+        *,
+        expected_digest: str,
+        project: str = DEFAULT_PROJECT,
+    ) -> bool:
         now = iso_now()
         sets = (
             f"status = 'failed', error = {_sql_str(rejection_error(reviewer, reason))}, "
@@ -594,6 +630,30 @@ class DeltaCatalog:
 
     def count(self) -> int:
         return int(self.spark.sql(f"SELECT COUNT(*) AS n FROM {self.table}").collect()[0][0])
+
+    def list_rows(self, status: Optional[str] = None, limit: int = 500) -> list[CacheRow]:
+        where = f"WHERE status = {_sql_str(status)} " if status else ""
+        rows = self.spark.sql(
+            f"SELECT * FROM {self.table} {where}ORDER BY updated_at DESC, udf_key ASC LIMIT {int(limit)}"
+        ).collect()
+        return [_row_from_spark(r) for r in rows]
+
+    def status_counts(self) -> dict[str, int]:
+        rows = self.spark.sql(f"SELECT status, COUNT(*) AS n FROM {self.table} GROUP BY status").collect()
+        return {r[0]: int(r[1]) for r in rows}
+
+    # Annotations, approvals and seeds are SQLite and write-back only.
+    def annotations_for(self, project: str, code_digest: str) -> Optional[AnnotationRecord]:
+        return None
+
+    def seed_for(self, project: str, code_digest: str) -> Optional[TranspileResult]:
+        return None
+
+    def approvals_for(self, code_digest: str, project: Optional[str] = None) -> list[Approval]:
+        return []
+
+    def fail_seed(self, project: str, code_digest: str) -> None:
+        return
 
     def record_samples(self, udf_key: str, samples: list[list]) -> None:
         # Executor-side capture writes to the sqlite file directly; for Delta

@@ -781,6 +781,18 @@ after `maxRetries` (default 3). Transient `BackendError` failures (CLI crashes,
 timeouts, rate limits) instead retry immediately during that initial burst and
 become eligible again after each cooldown; they are never cached permanently.
 
+Two counters per row say what the tries were. `attempt_count` is how many
+times a worker claimed the row (it is what `maxRetries` checks).
+`verification_retries` is how many of those got an AI rewrite back that
+verification rejected (Hypothesis, the static checks, or the reconstruction
+smoke test); declines, backend errors, a rewrite that does not compile and a
+human payload failing re-verification are not counted. Both show
+in `approve --list`, the UI row page and `/api/rows`, and in
+`docs/EXAMPLES_TRANSPILED.md` (the next regeneration; the checked-in copy
+predates the second counter). `verification_retries` is local to the
+catalog that ran the worker (the shared write-back table carries successes
+only) and restarts with the budget when annotations change.
+
 ## Real-row sampling
 
 Off by default. Hypothesis is weakest on string, map, timestamp and array
@@ -853,7 +865,7 @@ python -m ai_udf_transpile.annotate --sqlite-path ... clear 3fa2c1 0
 
 An annotation wins over detection and applies the next time the UDF is
 verified; it does not requeue a rewrite that is already served. SQLite and
-write-back catalogs store annotations; `catalog=delta` refuses them.
+write-back catalogs store these string-format annotations; `catalog=delta` refuses them.
 
 ## Manual approval
 
@@ -899,7 +911,9 @@ checked only on built-in and generated values. Turn on
 approving it. `--browse` is the same view without the decisions: page through
 with Enter/`n`, `p`, a row number, or `q`, and nothing in the catalog
 changes. The reviewer (`--reviewer`, else `$AI_UDF_TRANSPILE_REVIEWER`, else
-`$USER`) and time are recorded on the row (`reviewed_by`, `reviewed_at`).
+`$USER`) and time are recorded with the decision (and, for `--scope code`,
+on the row as `reviewed_by`, `reviewed_at`; see
+[Approve the tests](#approve-the-tests-not-the-code)).
 Approve serves it; reject fails it with the reason (candidate kept), and it
 goes back to the backend after the normal cooldown, bounded by
 `maxRetries`. Any new payload for a key clears its review.
@@ -915,19 +929,21 @@ use `catalog.awaiting_approval()`, `catalog.approve(key, reviewer, expected_dige
 `catalog.reject(key, reviewer, reason, expected_digest=...)`, or `ai_udf_transpile.approve.review(catalog, reviewer=...)`.
 
 Approving and rejecting are pinned to what the reviewer saw. `--list` and the
-interactive view print a `digest` of the UDF and rewrite, and the interactive
-loop pins it for you. The library calls require it (a missing or empty
+interactive view print a `digest` of the UDF and rewrite and the `tests` digest
+(the default `--scope tests` takes the `tests` one, `--scope code` the
+`digest` one), and the interactive loop pins them for you. The library calls
+`approve` and `reject` require the payload digest (a missing or empty
 `expected_digest` raises); `--approve`/`--reject` without `--digest` pin the
 row the CLI resolves. In scripts:
 
 ```bash
-# CLI: the 16 characters --list prints; refused if the payload changed since
-python -m ai_udf_transpile.approve --sqlite-path ... --approve 3fa2c1 --digest 9b1d4e7a02c5f836
-python -m ai_udf_transpile.approve --sqlite-path ... --reject 3fa2c1 --digest 9b1d4e7a02c5f836 --reason "drops the tz"
+# CLI: the 16 characters --list prints; refused if the row changed since
+python -m ai_udf_transpile.approve --sqlite-path ... --approve 3fa2c1 --digest <tests>
+python -m ai_udf_transpile.approve --sqlite-path ... --reject 3fa2c1 --scope code --digest <digest> --reason "drops the tz"
 ```
 
 ```python
-# Python: the full SHA-256, computed from the row you reviewed (not the CLI prefix)
+# Python, code scope: the full SHA-256, computed from the row you reviewed (not the CLI prefix)
 from ai_udf_transpile.catalog import payload_digest
 
 digest = payload_digest(row)  # row from catalog.awaiting_approval()
@@ -935,9 +951,61 @@ catalog.approve(row.udf_key, "alice", expected_digest=digest)
 catalog.reject(row.udf_key, "alice", "drops the tz", expected_digest=digest)
 ```
 
-Both refuse (return `False` / exit 1) a row whose payload changed after you
-read it, e.g. a worker re-writing it. An empty `--digest` is an error, not "no
-digest".
+Code scope refuses (returns `False` / exits 1) a row whose payload changed
+after you read it, e.g. a worker re-writing it. Tests scope refuses when the
+tests changed, not when the rewrite did: any rewrite that passes approved tests
+is served, which is the point. (The interactive loop pins both.) An empty
+`--digest` is an error, not "no digest".
+
+### Approve the tests, not the code
+
+By default (`--scope tests`) an approval says "these tests are sufficient
+for this UDF in this project": any rewrite that passes them is served without
+another review, so the backend can keep iterating. `--scope code` is the
+exact-payload sign-off described above. Decisions are append-only records of
+who, what, why, and which tests (`test_digest`), per project
+(`spark.sql.experimental.aiUdfTranspile.project`, `--project`, or
+`$AI_UDF_TRANSPILE_PROJECT`; default `default`). The same code approved in
+another project shows up as a signal, never as an approval. The newest
+decision in the current project wins, so a reject revokes a served row at its
+next lookup.
+
+Annotations tell Hypothesis what a string input really holds -- JSON with
+fields present always or sometimes, a date pattern, a number, an enum -- plus
+example rows that always run:
+
+```bash
+python -m ai_udf_transpile.approve --sqlite-path ... --annotate 3fa2c1 annotations.json
+```
+
+Changing them changes the test digest and sends parked rows back through
+verification. A reviewer annotation wins over a format set with
+`ai_udf_transpile.annotate` or learned from samples (above); those two are
+evidence like the samples themselves, so they are not part of the test digest.
+A parked row is served at its next lookup once the current project's newest
+decision approves its current tests, however that decision arrived (review
+file, shared store, another process). To check one project's annotations, approvals, and verified
+rewrites in next to the code:
+
+```bash
+python -m ai_udf_transpile.export --sqlite-path ... --project etl --output ai_udf_review.json
+```
+
+and point `spark.sql.experimental.aiUdfTranspile.reviewFiles` (comma-separated)
+at it; `enable()` imports it, and imported rewrites are still verified before
+they are served.
+
+A Django review UI (catalog browser, annotate, approve tests, export) lives in
+[`ui/`](ui/) as its own package:
+
+```bash
+pip install -e ui
+cd ui && AI_UDF_UI_DEBUG=1 AI_UDF_TRANSPILE_SQLITE=/tmp/ai_udf_transpile.sqlite \
+  python manage.py migrate && python manage.py createsuperuser && python manage.py runserver
+```
+
+Reviewers are the `reviewers` group. Design, the gate rule, and what is not
+done: [BASIC_UI.md](BASIC_UI.md).
 
 ## Tests
 

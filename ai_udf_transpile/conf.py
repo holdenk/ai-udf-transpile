@@ -88,6 +88,12 @@ VERIFY_QUERY_TIMEOUT = PREFIX + "verifyQueryTimeoutSeconds"
 # Offer, verify, and serve CUDA row kernels (gpu_kernel) when the session runs
 # Spark RAPIDS. Off: a gpu_kernel row is served as its java UDF.
 GPU_KERNEL = PREFIX + "gpuKernel"
+# Approvals and annotations are per project: the same UDF approved elsewhere
+# is a signal, not an approval. See review.py.
+PROJECT = PREFIX + "project"
+# Comma-separated review files (python -m ai_udf_transpile.export) imported
+# into the catalog at enable(): checked-in annotations, approvals, rewrites.
+REVIEW_FILES = PREFIX + "reviewFiles"
 
 DEFAULTS: dict[str, str] = {
     CATALOG: "sqlite",
@@ -132,6 +138,8 @@ DEFAULTS: dict[str, str] = {
     RUST_SHARED_BUILD_DIR: "false",
     VERIFY_QUERY_TIMEOUT: "300",
     GPU_KERNEL: "false",
+    PROJECT: "default",
+    REVIEW_FILES: "",
 }
 
 # Side channel so tests and the worker thread can read values even if the JVM

@@ -244,7 +244,11 @@ def test_writeback_reviewed_remote_is_served(tmp_path):
     _run(writer, "k")
     writer.approve("k", "alice", expected_digest=payload_digest(writer.get("k")))
     remote = writer.get("k")
+    blind = _bare_writeback(SqliteCatalog(tmp_path / "b.sqlite"), remote)
+    assert blind.lookup("k")[0] == WAIT, "the row says reviewed, but no decision is visible here"
+    assert blind._staging.get("k").reviewed_by is None, "a parked copy carries no stamp"
     reader = _bare_writeback(SqliteCatalog(tmp_path / "r.sqlite"), remote)
+    reader._staging.merge_remote(writer.approvals_for(remote.code_digest), [])
     kind, row = reader.lookup("k")
     assert kind == HIT
     assert reader._staging.get("k").reviewed_by == "alice"
@@ -398,10 +402,10 @@ def test_cli_shows_samples_instead_of_warning(tmp_path):
 
 
 def test_no_samples_warning_skips_unsampleable_types():
-    assert not approve._sampleable(["bigint", "double"])
-    assert approve._sampleable(["bigint", "map<string,string>"])
-    assert approve._sampleable(["array<string>"])
-    assert approve._sampleable(["timestamp"])
+    assert not approve.sampleable(["bigint", "double"])
+    assert approve.sampleable(["bigint", "map<string,string>"])
+    assert approve.sampleable(["array<string>"])
+    assert approve.sampleable(["timestamp"])
 
 
 def test_cli_approve_and_reject_by_prefix(tmp_path):
@@ -416,7 +420,8 @@ def test_cli_approve_and_reject_by_prefix(tmp_path):
     )
     assert approve.main(["--sqlite-path", path, "--approve", "zzz"], out=out) == 1
     cat = SqliteCatalog(path)
-    assert cat.get(keys[0]).reviewed_by == "alice" and cat.get(keys[0]).status == "success"
+    assert cat.get(keys[0]).status == "success"
+    assert "alice" in [a.reviewer for a in cat.approvals_for(cat.get(keys[0]).code_digest)]
     assert cat.get(keys[1]).status == "failed" and "nope" in cat.get(keys[1]).error
 
 
