@@ -277,9 +277,10 @@ def _prefill_udf(
         return outcome("in-flight", f"status={row.status}")
     if queue_only:
         return outcome("queued")
-    if not catalog.claim(key, getattr(backend, "name", "unknown")):
+    token = catalog.claim(key, getattr(backend, "name", "unknown"))
+    if not token:
         return outcome("in-flight", "claimed by another worker")
-    process_row(catalog, catalog.get(key) or row, backend, spark, verify_fn=verify_fn)
+    process_row(catalog, catalog.get(key) or row, backend, spark, verify_fn=verify_fn, claim_token=token)
     final = catalog.get(key)
     if final is not None and final.status == "success":
         return outcome("transpiled", f"{final.target_kind} via {final.origin}/{final.model or '?'}")

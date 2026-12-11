@@ -53,7 +53,7 @@ def test_cas_two_threads_one_winner(tmp_path):
         barrier.wait()
         won = cat.claim("k1", "fake")
         with lock:
-            winners.append(won)
+            winners.append(bool(won))
 
     t1 = threading.Thread(target=claim)
     t2 = threading.Thread(target=claim)
