@@ -7,6 +7,20 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Serving honours `targets` (2026-12-10)
+
+The worker asked for and accepted only the kinds in `targets`, but serving
+took any cached row: the key has no kind, so a session pinned to `java_udf`
+was served a Catalyst rewrite another session had filled. A row this session
+would never serve now sends the UDF to a twin key, the way a Rust row a
+session cannot run already did: `spark_version` gains one `+no-<kind>` per
+excluded kind, in sorted order (`+no-rust` is the one-kind case, unchanged).
+The twin gets its own rewrite, and the worker offers it only the kinds its
+sessions serve. The other row is never touched: routing is decided on
+side-effect-free reads (the write-back table's row included) before lookup,
+which may park or re-queue a row. Provisional and awaiting-approval rows count
+too. A `gpu_kernel` row counts as `java_udf`, as in the worker.
+
 ### Write-back readers agree on a key's newest row (2026-12-10)
 
 A reader picked a key's row from the shared table with `ORDER BY updated_at
