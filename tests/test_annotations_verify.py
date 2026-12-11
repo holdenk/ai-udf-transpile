@@ -149,6 +149,24 @@ def test_annotated_string_param_draws_from_the_annotation_without_party(spark, s
 
 
 @pytest.mark.spark
+@pytest.mark.parametrize("sampled", [True, False])
+def test_a_reviewer_annotation_wins_over_a_set_or_learned_string_format(spark, seen, sampled):
+    samples = [['{"a": 1}'], ['{"a": 2}']] if sampled else None
+    ok, err = _recording(
+        seen,
+        "_udf_param_0",
+        spark,
+        samples=samples,
+        string_formats={0: "json"},
+        annotations={"params": {"a0": ENUM}},
+        param_names=["a0"],
+    )
+    assert ok, err
+    drawn = {args for args in seen if args not in {tuple(row) for row in samples or []}}
+    assert drawn <= {(v,) for v in ENUM["values"]} | {(None,)}
+
+
+@pytest.mark.spark
 def test_without_param_names_only_examples_apply(spark, seen):
     ann = {"params": {"a0": ENUM}, "examples": [["pinned"]]}
     ok, err = _recording(seen, "_udf_param_0", spark, annotations=ann)

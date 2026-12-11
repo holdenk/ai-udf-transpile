@@ -18,6 +18,20 @@ Targets **classic Spark 4.3+**: the 4.3 release, `branch-4.x`, or master
 (the `AbstractTranspiler` hook first shipped in 4.3.0). Connect is not
 supported. This is experimental.
 
+**Requires ANSI mode** (`spark.sql.ansi.enabled=true`, Spark 4's default).
+Every rewrite is written and verified against ANSI semantics, where integer
+overflow, invalid casts and divide-by-zero raise; with ANSI off Spark returns
+`NULL` or wraps instead, so a verified rewrite would no longer match the Python
+UDF it replaces. The plugin refuses to run without it:
+
+- `enable()` and `register_impl()` raise `AnsiModeRequired` (a
+  `RuntimeError`) and leave the session untouched.
+- `python -m ai_udf_transpile.worker` and `python -m ai_udf_transpile.prefill`
+  exit with status 2 if the session they get has ANSI off.
+- A session that turns ANSI off after `enable()` keeps its Python UDFs: the
+  hook declines, the inline worker stops claiming rows (they stay `pending`,
+  with no retry spent), and verification fails closed.
+
 ## Don't use this code (yet)
 
 A working experiment, not a dependency:
@@ -68,9 +82,10 @@ A working experiment, not a dependency:
 - **Benchmarks are honest but narrow.** Single node, one AI backend, five
   functions, min of 3. The graph below is that run, not a promise about
   your cluster.
-- **Fail-open everywhere (except Rust).** A misconfigured catalog or
+- **Fail-open everywhere (except Rust and ANSI).** A misconfigured catalog or
   unreachable backend never breaks UDF definition — which also means
-  misconfiguration is silent.
+  misconfiguration is silent. The exception at setup: `enable()` raises on a
+  session with ANSI mode off (see above).
 
 ## Install
 
@@ -104,7 +119,7 @@ from pyspark.sql import SparkSession
 from ai_udf_transpile import enable, register_impl
 
 spark = SparkSession.builder.getOrCreate()
-spark.conf.set("spark.sql.ansi.enabled", "true")
+spark.conf.set("spark.sql.ansi.enabled", "true")  # required: enable() raises without it
 enable(spark, backend="coco")  # or pi / claude / codex / cursor / auto
 
 from pyspark.sql.functions import udf
@@ -835,6 +850,23 @@ also when the rewrite is queued. With the inline worker, verification can
 start before any rows land; run the UDF once more (or use a standalone
 worker) if you want the first verification to see them.
 
+## Annotating string formats
+
+When every sampled value of a string parameter is a JSON object or a
+`k=v&k=v` query string, verification draws that parameter in the same
+format. With no samples (or samples of one odd shape), name the format
+yourself in the SQLite catalog:
+
+```
+python -m ai_udf_transpile.annotate --sqlite-path /tmp/ai_udf_transpile.sqlite list
+python -m ai_udf_transpile.annotate --sqlite-path ... set 3fa2c1 0 json    # key prefix, parameter index, json|query
+python -m ai_udf_transpile.annotate --sqlite-path ... clear 3fa2c1 0
+```
+
+An annotation wins over detection and applies the next time the UDF is
+verified; it does not requeue a rewrite that is already served. SQLite and
+write-back catalogs store these string-format annotations; `catalog=delta` refuses them.
+
 ## Manual approval
 
 Hypothesis is weakest exactly where UDFs get interesting: string columns
@@ -945,7 +977,10 @@ python -m ai_udf_transpile.approve --sqlite-path ... --annotate 3fa2c1 annotatio
 ```
 
 Changing them changes the test digest and sends parked rows back through
-verification. To check one project's annotations, approvals, and verified
+verification. A reviewer annotation wins over a format set with
+`ai_udf_transpile.annotate` or learned from samples (above); those two are
+evidence like the samples themselves, so they are not part of the test digest.
+To check one project's annotations, approvals, and verified
 rewrites in next to the code:
 
 ```bash

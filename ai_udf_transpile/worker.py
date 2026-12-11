@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import logging
 import os
+import sys
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -191,6 +192,11 @@ def process_row(
             samples = catalog.samples_for(key)
         except Exception:
             logger.debug("samples_for failed for %s", key[:12], exc_info=True)
+        string_formats: dict[int, str] = {}
+        try:
+            string_formats = catalog.string_formats_for(key)
+        except Exception:
+            logger.debug("string_formats_for failed for %s", key[:12], exc_info=True)
         # A gpu_kernel result comes back gpu_kernel only if its kernel also
         # matched on a GPU; otherwise it is the java_udf it contains.
         ok, err = verify_result(
@@ -207,6 +213,9 @@ def process_row(
             party_on_strings=party_on_strings,
             annotations=annotations,
             param_names=row.param_names,
+            min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
+            structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
+            string_formats=string_formats,
         )
         if ok:
             if (
@@ -329,6 +338,9 @@ def process_row(
         logger.exception("process_row failed key=%s", key)
 
 
+_ansi_warned = False
+
+
 def poll_once(
     catalog: Catalog,
     backend: Any,
@@ -339,7 +351,19 @@ def poll_once(
     """Reclaim stale claims, CAS-claim the oldest pending row, process it.
 
     Returns True if a row was claimed (whether it ended success or failed).
+    A session with ANSI mode off claims nothing: its rows stay pending, with
+    no retry burned, until ANSI is back on (or another worker takes them).
     """
+    global _ansi_warned
+    if spark is not None and not conf.ansi_enabled(spark):
+        if not _ansi_warned:
+            logger.error(
+                "%s is off on this session; the worker will not transpile or verify until it is on",
+                conf.ANSI_ENABLED,
+            )
+            _ansi_warned = True
+        return False
+    _ansi_warned = False
     timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT]))
     max_retries = conf.get_int(conf.MAX_RETRIES, spark, int(conf.DEFAULTS[conf.MAX_RETRIES]))
     catalog.reclaim_stale(timeout, max_retries)
@@ -432,6 +456,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         except Exception:
             logger.exception("could not start SparkSession; verify will fail closed")
             spark = None
+        # An already-active session is reused as-is: refuse it rather than
+        # verify rewrites under semantics they will never be served under.
+        if spark is not None and not conf.ansi_enabled(spark):
+            print(
+                f"ai_udf_transpile.worker requires ANSI mode: the active SparkSession has "
+                f"{conf.ANSI_ENABLED} off; set it to true.",
+                file=sys.stderr,
+            )
+            return 2
 
     catalog = open_catalog(spark, sqlite_path=args.sqlite_path)
     backend = get_backend(args.backend, spark)

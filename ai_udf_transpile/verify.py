@@ -1932,6 +1932,59 @@ def _within_tolerance(py_value: Any, sql_value: Any, tolerance: float) -> bool:
         return False
 
 
+def _string_formats(
+    input_types: list[str],
+    samples: Optional[list],
+    string_formats: Optional[dict[int, str]],
+    structured_strings: bool,
+) -> dict[int, str]:
+    """Format ("json" / "query") per string parameter index that has one.
+
+    An explicit entry in ``string_formats`` wins; otherwise the format is
+    detected from the parameter's sampled values.
+    """
+    from ai_udf_transpile.structured import detect_format
+
+    if not structured_strings:
+        return {}
+    formats: dict[int, str] = {}
+    for i, spark_type in enumerate(input_types):
+        if spark_type.strip().lower() != "string":
+            continue
+        format_name = (string_formats or {}).get(i)
+        if format_name is None:
+            format_name = detect_format(_sampled_values(samples, i, len(input_types)))
+        if format_name is not None:
+            formats[i] = format_name
+    return formats
+
+
+def _sampled_values(samples: Optional[list], index: int, arity: int) -> list:
+    """Sampled values of parameter ``index`` from the rows that have ``arity`` values."""
+    values: list = []
+    for sample in samples or []:
+        try:
+            row = tuple(sample)
+        except TypeError:
+            continue
+        if len(row) == arity:
+            values.append(row[index])
+    return values
+
+
+def _structured_string_strategy(
+    format_name: str, samples: Optional[list], index: int, arity: int
+) -> SearchStrategy[Any]:
+    """Mostly documents of ``format_name`` shaped like the sampled values, sometimes NULL."""
+    from hypothesis import strategies as st
+
+    from ai_udf_transpile.structured import infer_shape, strategy_for_format
+
+    shape = infer_shape(_sampled_values(samples, index, arity), format_name)
+    documents = strategy_for_format(format_name, shape)
+    return st.one_of(documents, documents, documents, st.none())
+
+
 def hypothesis_check(
     *,
     source_text: str,
@@ -1947,6 +2000,9 @@ def hypothesis_check(
     party_on_strings: bool = False,
     annotations: Optional[dict] = None,
     param_names: Optional[list[str]] = None,
+    min_string_evidence: int = 0,
+    structured_strings: bool = True,
+    string_formats: Optional[dict[int, str]] = None,
 ) -> tuple[bool, Optional[str]]:
     """Return (ok, error). Analysis failure / mismatch → (False, msg). Never raises to the worker.
 
@@ -1957,6 +2013,15 @@ def hypothesis_check(
     ``annotations`` (``review.validate_annotations`` form): annotated params are
     generated from it whatever ``party_on_strings`` says, and its ``examples`` rows
     always run. Params match by ``param_names``; without them only ``examples`` apply.
+
+    ``min_string_evidence`` (0 = off) fails the check when a string
+    parameter was compared on fewer rows than this. A row counts when both
+    sides returned a value and that parameter was not NULL.
+
+    ``structured_strings`` draws a string parameter as JSON or a query string
+    when its sampled values all have that format (``string_formats`` names
+    the format of a parameter index explicitly, and wins over detection). It
+    applies whether or not ``party_on_strings`` is set.
     """
     rejected = rejected_rewrite(result)
     if rejected:
@@ -1967,6 +2032,14 @@ def hypothesis_check(
         return False, f"{type(exc).__name__}: {exc}"
     except Exception as exc:
         return False, f"sandbox exec failed: {exc}"
+
+    from ai_udf_transpile import conf
+
+    if spark is not None and not conf.ansi_enabled(spark):
+        # Serving only happens under ANSI; a pass under legacy semantics
+        # (NULL on overflow / bad cast / divide-by-zero) proves nothing.
+        # Checked before java/rust setup so a refused session compiles nothing.
+        return False, f"hypothesis_check requires ANSI mode ({conf.ANSI_ENABLED}=true)"
 
     kind = getattr(result, "kind", "catalyst")
     sql = getattr(result, "sql", None)
@@ -2014,8 +2087,19 @@ def hypothesis_check(
         # e.g. register_impl input_types with an unknown simple string;
         # the docstring says never raises.
         return False, f"{type(exc).__name__}: {exc}"
+    try:
+        for i, format_name in _string_formats(
+            input_types, samples, string_formats, structured_strings
+        ).items():
+            if i not in annotated:  # a reviewer's annotation wins over a learned or set format
+                strategies[i] = _structured_string_strategy(format_name, samples, i, len(input_types))
+    except ValueError as exc:
+        # e.g. an unknown name in string_formats; the docstring says never raises.
+        return False, f"{type(exc).__name__}: {exc}"
     mismatch: list[str] = []
     py_successes = [0]  # a rewrite is only verified if python succeeds somewhere
+    string_indexes = [i for i, t in enumerate(input_types) if t.strip().lower() == "string"]
+    string_evidence = {i: 0 for i in string_indexes}  # rows compared, per string param
     # (args, python value, python exception). SQL runs later, ~100 rows per job.
     queued: list[tuple[tuple, Any, Optional[BaseException]]] = []
     example_count = 0
@@ -2039,6 +2123,9 @@ def hypothesis_check(
         if not _representable(sql_value, return_type):
             mismatch.append(f"sql result {sql_value!r} does not fit {return_type} on {args!r}")
             return
+        for i in string_indexes:
+            if args[i] is not None:
+                string_evidence[i] += 1
         if not _within_tolerance(py_value, sql_value, tolerance):
             mismatch.append(f"mismatch on {args!r}: python={py_value!r} sql={sql_value!r}")
 
@@ -2229,6 +2316,12 @@ def hypothesis_check(
     _log_timing()
     if mismatch:
         return False, mismatch[0]
+    for i, count in string_evidence.items():
+        if min_string_evidence > 0 and count < min_string_evidence:
+            return False, (
+                f"string parameter {i} was compared on {count} rows where both sides returned "
+                f"a value and it was not NULL; need at least {min_string_evidence}"
+            )
     if py_successes[0] == 0:
         # python raised on EVERY example (e.g. a boto3/KMS UDF in an
         # environment without credentials): under "python raise + sql value

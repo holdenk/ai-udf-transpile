@@ -7,6 +7,25 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Reviewer annotations beat string formats (2026-12-11)
+
+A reviewer's annotation for a parameter wins over a format set with
+`ai_udf_transpile.annotate` or learned from samples; without this the learned
+format replaced it, so the approved tests were not the tests that ran. Those
+two stay outside the test digest, like samples. Not done: `string_formats`,
+`structuredStrings` and `minStringEvidence` in the test spec (it would stale
+existing approvals, and `maxExamples` is outside it too).
+
+### ANSI mode is required, not just recommended (2026-12-10)
+
+`enable()` used to warn and carry on when `spark.sql.ansi.enabled` was off.
+Rewrites are generated and verified under ANSI semantics, so it now raises
+`AnsiModeRequired` (a `RuntimeError`) before registering anything, and so does
+`register_impl()`. The standalone worker and `prefill` exit with status 2 on a
+non-ANSI session. If ANSI is switched off after `enable()`, the hook declines
+(UDFs stay Python), the worker leaves rows `pending` without spending a retry,
+and `hypothesis_check` fails closed. An unreadable conf counts as off.
+
 ### `verification_retries` next to `attempt_count` (2026-12-09)
 
 `attempt_count` mixed every worker claim: declines, CLI crashes and rewrites
@@ -18,6 +37,33 @@ generated `docs/EXAMPLES_TRANSPILED.md` (after its next regeneration).
 SQLite column added by migration; Delta accepts and ignores it; the
 write-back table does not carry it. Not done: a counter for performance
 regressions (`regress.py` stays report-only).
+
+### Annotate the format of a string parameter (2026-12-09)
+
+`python -m ai_udf_transpile.annotate set <key-prefix> <index> json|query` stores
+a format per UDF and string parameter in the SQLite catalog (`list` and
+`clear` too). The worker and `register_impl` pass it to verification as
+`string_formats`, so a UDF with no samples still gets valid JSON or query
+strings drawn. The Delta catalog refuses annotations.
+
+### Opt-in minimum of real string comparisons (2026-12-09)
+
+Verification passed a string UDF once Python succeeded on any one row, even an
+all-`NULL` row, and a row where Python raises is never compared. New
+`minStringEvidence` (default 0, off) fails a string parameter compared on
+fewer than N rows where both sides returned a value and that parameter was
+not `NULL`. A real mismatch is still reported first.
+
+### Random string draws follow the sampled format (2026-12-09)
+
+Random text makes a JSON or query-string parser raise, and a row where Python
+raises is never compared, so a wrong rewrite verified on same-shape samples.
+When every sampled value of a string parameter is a JSON object or a
+`k=v&k=v` string, Hypothesis now draws that parameter as documents of the
+format: known keys present or missing, values of an observed type or any JSON
+value, extra, prefixed and repeated keys. On by default
+(`structuredStrings`, `structured_strings=`). `string_formats={index: "json"}`
+names a format without samples.
 
 ### Approve the tests, per project; annotations; review files; a UI (2026-12-08)
 

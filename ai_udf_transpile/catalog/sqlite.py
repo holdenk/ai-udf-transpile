@@ -83,6 +83,16 @@ CREATE TABLE IF NOT EXISTS samples (
 )
 """
 
+_STRING_FORMATS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS string_formats (
+    udf_key TEXT NOT NULL,
+    param_index INTEGER NOT NULL,
+    format TEXT NOT NULL,
+    updated_at TEXT,
+    PRIMARY KEY (udf_key, param_index)
+)
+"""
+
 
 _APPROVALS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS approvals (
@@ -219,6 +229,7 @@ class SqliteCatalog:
         self._conn.execute(_SAMPLES_SCHEMA)
         for ddl in _REVIEW_DDL:
             self._conn.execute(ddl)
+        self._conn.execute(_STRING_FORMATS_SCHEMA)
         self._migrate()
 
     def _migrate(self) -> None:
@@ -1017,6 +1028,45 @@ class SqliteCatalog:
                 "UPDATE cache SET written_back_at = ? WHERE udf_key = ?",
                 [(now, key) for key in udf_keys],
             )
+
+    def set_string_format(self, udf_key: str, index: int, format_name: str) -> None:
+        """Record that string parameter ``index`` of a UDF holds ``format_name`` documents.
+
+        Raises KeyError for an unknown key and ValueError for an unsupported
+        format or a parameter that is not a string.
+        """
+        from ai_udf_transpile.structured import STRING_FORMATS
+
+        if format_name not in STRING_FORMATS:
+            raise ValueError(f"unknown string format {format_name!r}; use one of {', '.join(STRING_FORMATS)}")
+        with self._lock:
+            row = self._fetch(udf_key)
+            if row is None:
+                raise KeyError(f"no catalog row for {udf_key!r}")
+            if not 0 <= index < len(row.input_types) or row.input_types[index].strip().lower() != "string":
+                raise ValueError(f"parameter {index} of {udf_key} is not a string parameter")
+            self._conn.execute(
+                "INSERT INTO string_formats (udf_key, param_index, format, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(udf_key, param_index) DO UPDATE SET format = excluded.format, "
+                "updated_at = excluded.updated_at",
+                (udf_key, index, format_name, iso_now()),
+            )
+
+    def clear_string_format(self, udf_key: str, index: int) -> bool:
+        """Remove the annotation for a string parameter; True when one existed."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM string_formats WHERE udf_key = ? AND param_index = ?", (udf_key, index)
+            )
+            return cur.rowcount == 1
+
+    def string_formats_for(self, udf_key: str) -> dict[int, str]:
+        """Annotated format per string parameter index of a UDF."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT param_index, format FROM string_formats WHERE udf_key = ?", (udf_key,)
+            )
+            return {int(index): name for index, name in cur.fetchall()}
 
     def record_samples(self, udf_key: str, samples: list[list]) -> None:
         from ai_udf_transpile.sampling import record_samples

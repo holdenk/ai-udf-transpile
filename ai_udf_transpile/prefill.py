@@ -420,8 +420,8 @@ def _spark_session(master: str, confs: list[tuple[str, str]]) -> Any:
         SparkSession.builder.master(master)
         .appName("ai-udf-transpile-prefill")
         .config("spark.ui.enabled", "false")
-        # The runtime only transpiles under ANSI, and the smoke test
-        # reconstructs through that same path.
+        # Required: enable() refuses a non-ANSI session, and the runtime
+        # only transpiles and verifies under ANSI.
         .config("spark.sql.ansi.enabled", "true")
     )
     for key, value in confs:
@@ -490,6 +490,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     from ai_udf_transpile.backends import get_backend
 
     spark = _spark_session(args.master, confs)
+    try:
+        # --conf spark.sql.ansi.enabled=false, or a getOrCreate() that
+        # returned an existing non-ANSI session.
+        conf.require_ansi(spark, "ai_udf_transpile.prefill")
+    except conf.AnsiModeRequired as exc:
+        parser.error(str(exc))
     if args.writeback_table:
         conf.set_value(conf.WRITEBACK_TABLE, args.writeback_table, spark)
     if args.writeback_format:

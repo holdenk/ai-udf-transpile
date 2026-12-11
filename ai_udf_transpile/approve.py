@@ -202,10 +202,10 @@ def describe(
     return "\n".join(lines)
 
 
-def resolve(rows: list[CacheRow], prefix: str) -> CacheRow:
+def resolve(rows: list[CacheRow], prefix: str, kind: str = "row awaiting approval") -> CacheRow:
     matches = [row for row in rows if row.udf_key.startswith(prefix)]
     if not matches:
-        raise KeyError(f"no row awaiting approval matches {prefix!r}")
+        raise KeyError(f"no {kind} matches {prefix!r}")
     if len(matches) > 1:
         raise KeyError(f"{prefix!r} is ambiguous ({len(matches)} rows); give more of the key")
     return matches[0]
@@ -383,7 +383,7 @@ def _summary(counts: dict[str, int], out: TextIO) -> None:
 
 def _annotate(catalog: Any, prefix: str, path: str, *, reviewer: str, project: str, out: TextIO) -> int:
     try:
-        row = resolve(catalog.list_rows(limit=100_000), prefix)
+        row = resolve(catalog.list_rows(limit=sys.maxsize), prefix)
         with open(path) as f:
             data = json.load(f)
         annotations = validate_annotations(data, row.param_names, row.input_types)

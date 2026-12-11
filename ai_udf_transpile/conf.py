@@ -30,6 +30,13 @@ AI_REPRESENTATION = PREFIX + "aiRepresentation"
 # Invent string values during Hypothesis. Off: a string column may hold a
 # date, JSON, or a number, so random text is not evidence.
 PARTY_ON_STRINGS = PREFIX + "partyOnStrings"
+# Fail verification when a string parameter was compared on fewer than this
+# many rows where both sides returned a value and that parameter was not NULL.
+# 0 keeps the check off.
+MIN_STRING_EVIDENCE = PREFIX + "minStringEvidence"
+# Draw string values in the JSON / query-string format learned from the
+# sampled rows (sometimes with a missing key or a nested value).
+STRUCTURED_STRINGS = PREFIX + "structuredStrings"
 # Absolute numeric tolerance used while checking a rewrite, and the loosest
 # tested tolerance a cached rewrite may have and still be served.
 TOLERANCE = PREFIX + "tolerance"
@@ -106,6 +113,8 @@ DEFAULTS: dict[str, str] = {
     MAX_EXAMPLES: "20",
     AI_REPRESENTATION: "source",
     PARTY_ON_STRINGS: "false",
+    MIN_STRING_EVIDENCE: "0",
+    STRUCTURED_STRINGS: "true",
     TOLERANCE: "0",
     MAX_RETRIES: "3",
     FAIL_COOLDOWN: "86400",
@@ -167,6 +176,39 @@ def default_max_examples() -> str:
     if os.environ.get("GITHUB_ACTIONS") == "true":
         return "5"
     return DEFAULTS[MAX_EXAMPLES]
+
+
+ANSI_ENABLED = "spark.sql.ansi.enabled"
+
+
+class AnsiModeRequired(RuntimeError):
+    """Raised when this plugin is asked to run on a session with ANSI mode off."""
+
+
+def ansi_enabled(spark: Any) -> bool:
+    """True only when ``spark.sql.ansi.enabled`` reads back as ``true``.
+
+    An unreadable conf counts as off: every rewrite is written and verified
+    against ANSI semantics (overflow and bad casts raise, divide-by-zero
+    raises), so a session we cannot confirm is ANSI is one we do not run in.
+    """
+    try:
+        value = spark.conf.get(ANSI_ENABLED)
+    except Exception:
+        return False
+    return value is not None and str(value).strip().lower() == "true"
+
+
+def require_ansi(spark: Any, what: str = "ai_udf_transpile") -> None:
+    """Raise :class:`AnsiModeRequired` unless ``spark`` has ANSI mode on."""
+    if not ansi_enabled(spark):
+        raise AnsiModeRequired(
+            f"{what} requires ANSI mode: set {ANSI_ENABLED}=true on the session. "
+            "Rewrites are generated and verified under ANSI semantics, where "
+            "overflow, invalid casts and divide-by-zero raise; with ANSI off "
+            "Spark returns NULL or wraps instead, so a verified rewrite would "
+            "not match the Python UDF."
+        )
 
 
 def set_value(key: str, value: Any, spark: Any = None) -> None:

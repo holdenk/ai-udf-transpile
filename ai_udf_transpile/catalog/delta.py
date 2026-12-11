@@ -634,3 +634,16 @@ class DeltaCatalog:
 
     def samples_for(self, udf_key: str, limit: int = 32) -> list[list]:
         return []
+
+    def set_string_format(self, udf_key: str, index: int, format_name: str) -> None:
+        raise NotImplementedError(
+            "string format annotations are not supported by the Delta catalog; use SQLite"
+        )
+
+    def clear_string_format(self, udf_key: str, index: int) -> bool:
+        raise NotImplementedError(
+            "string format annotations are not supported by the Delta catalog; use SQLite"
+        )
+
+    def string_formats_for(self, udf_key: str) -> dict[int, str]:
+        return {}

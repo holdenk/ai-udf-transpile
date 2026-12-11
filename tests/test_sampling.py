@@ -36,7 +36,7 @@ RIGHT_KEY_SQL = "get_json_object(_udf_param_0, '$.widget')"
 REAL_SAMPLE = [['{"widget": "real-value", "other": 1}']]
 
 
-def _check(sql, samples, spark):
+def _check(sql, samples, spark, **kwargs):
     return hypothesis_check(
         source_text=WIDGET,
         captures={},
@@ -46,6 +46,7 @@ def _check(sql, samples, spark):
         spark=spark,
         max_examples=20,
         samples=samples,
+        **kwargs,
     )
 
 
@@ -64,8 +65,17 @@ def test_real_sample_exposes_wrong_key(spark):
 
 
 def test_right_key_passes_with_samples(spark):
-    ok, err = _check(RIGHT_KEY_SQL, REAL_SAMPLE, spark)
+    # Structured draws are off: they add non-string values, which this UDF
+    # returns raw where get_json_object returns text.
+    ok, err = _check(RIGHT_KEY_SQL, REAL_SAMPLE, spark, structured_strings=False)
     assert ok, err
+
+
+# With structured draws on, a non-string value exposes the raw-value UDF vs the text rewrite.
+def test_right_key_rejected_on_structured_draws(spark):
+    ok, err = _check(RIGHT_KEY_SQL, REAL_SAMPLE, spark)
+    assert not ok
+    assert "mismatch on" in (err or "")
 
 
 def _sampled(spark, cat, key, func, max_samples, names=("x",)):

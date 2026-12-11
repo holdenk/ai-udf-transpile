@@ -8,7 +8,6 @@ import inspect
 import logging
 import os
 import textwrap
-import warnings
 from typing import Any, Callable, Optional
 
 from ai_udf_transpile import conf
@@ -67,12 +66,8 @@ def _default_sqlite_path(spark: Any) -> str:
     return os.path.join(local_dir, "ai_udf_transpile.sqlite")
 
 
-def _ansi_on(spark: Any) -> bool:
-    try:
-        value = spark.conf.get("spark.sql.ansi.enabled")
-        return value is not None and str(value).lower() == "true"
-    except Exception:
-        return False
+_ansi_on = conf.ansi_enabled
+AnsiModeRequired = conf.AnsiModeRequired
 
 
 def enable(
@@ -84,12 +79,20 @@ def enable(
     inline_worker: Optional[bool] = None,
     sqlite_path: Optional[str] = None,
 ) -> Any:
-    """Register the ``ai`` transpiler, open the catalog, optionally start the inline worker."""
+    """Register the ``ai`` transpiler, open the catalog, optionally start the inline worker.
+
+    Requires ANSI mode (``spark.sql.ansi.enabled=true``, Spark 4's default):
+    raises :class:`AnsiModeRequired` before touching the session otherwise.
+    """
     from ai_udf_transpile.catalog import open_catalog
     from ai_udf_transpile.catalog.delta import require_delta
     from ai_udf_transpile.export import import_configured
     from ai_udf_transpile.transpiler import register_transpiler, set_catalog, set_session
     from ai_udf_transpile.worker import maybe_start_inline, stop_inline
+
+    # Before anything is registered or written: a refused enable() leaves
+    # the session exactly as it found it.
+    conf.require_ansi(spark, "ai_udf_transpile.enable()")
 
     register_transpiler()
     set_session(spark)
@@ -119,13 +122,6 @@ def enable(
         spark.conf.set("spark.sql.experimental.optimizer.transpilePyUDFs", "true")
     except Exception:
         logger.debug("could not set transpilePyUDFs", exc_info=True)
-
-    if not _ansi_on(spark):
-        warnings.warn(
-            "Python UDF transpilation requires spark.sql.ansi.enabled=true; "
-            "the AI hook is registered but Spark will skip transpilation until ANSI is on.",
-            RuntimeWarning,
-        )
 
     try:
         current = spark.conf.get("spark.sql.experimental.optimizer.pyTranspilers", "catalyst") or "catalyst"
@@ -210,6 +206,8 @@ def register_impl(
     catalog = get_catalog()
     if catalog is None:
         raise RuntimeError("call ai_udf_transpile.enable(spark) before register_impl")
+    if spark is not None:
+        conf.require_ansi(spark, "register_impl")
 
     function_ast = udf_function_ast(func, _function_ast(func))
     params = _public_params(func, function_ast)
@@ -274,6 +272,11 @@ def register_impl(
             samples = catalog.samples_for(key)
         except Exception:
             pass
+        string_formats: dict[int, str] = {}
+        try:
+            string_formats = catalog.string_formats_for(key)
+        except Exception:
+            pass
         # gpu_kernel: the java class is checked here, the kernel on a GPU. A
         # kernel that cannot be checked (no RAPIDS, gpuKernel off) or that
         # fails is dropped with a warning and the row is stored as java_udf.
@@ -290,6 +293,9 @@ def register_impl(
             samples=samples,
             tolerance=tolerance,
             party_on_strings=conf.get_bool(conf.PARTY_ON_STRINGS, spark, False),
+            min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
+            structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
+            string_formats=string_formats,
         )
         if not ok:
             existing = catalog.get(key)

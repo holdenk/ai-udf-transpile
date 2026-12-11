@@ -360,7 +360,7 @@ def test_hypothesis_check_refuses_rust_without_comet():
         result=TranspileResult(kind=KIND_RUST, rust_source=PLUS_ONE_RS),
         input_types=["bigint"],
         return_type="bigint",
-        spark=_FakeSpark({"spark.master": "local[1]"}),
+        spark=_FakeSpark({"spark.master": "local[1]", "spark.sql.ansi.enabled": "true"}),
     )
     assert not ok
     assert "rust verify setup failed" in err and "can only be verified under Comet" in err
