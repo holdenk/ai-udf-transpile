@@ -17,6 +17,41 @@ write `origin='human'` and have an unreviewed rewrite served under
 `writeback:human` (or `writeback:bytecode`): it is served only once reviewed
 or when no trigger applies, and the backfilled copy keeps that origin. Rows
 registered or translated locally stay exempt.
+### A rewrite rejected here stays rejected after a retry (2026-12-10)
+
+With a write-back table, a reader's rejection of a shared rewrite held only
+while its local row still carried that candidate and its review stamp. Once
+the cooldown let the UDF retry, a failed retry wrote its own candidate over
+the rejected one, and a passing retry cleared the stamp, so the next lookup
+served the rejected payload from the shared table again. `reject()` now also
+records the rejected payload's digest in a local `rejected_digests` column
+that retries leave alone, and the shared-table fallthrough refuses any row
+whose payload digest is in it.
+### A reclaimed worker attempt can no longer overwrite the next one (2026-12-10)
+
+`mark_success`, `mark_failed` and `promote_success` matched on `udf_key`
+alone, and `reclaim_stale` never stopped the attempt it reclaimed. So a late
+attempt could fail another worker's published success, put its payload on
+the other worker's row, or promote a payload it never smoke-tested.
+`claim()` now stamps a `claim_token` on the row and returns it (`None` when
+not claimed); the worker's writes require it, and reclaiming, failing,
+parking or promoting the row clears it. `promote_success` returns whether it
+promoted, and an attempt that was superseded neither publishes the row nor
+logs success. Calls without a token (`register_impl`) behave as before. A provisional SQLite row
+also restarts its claim clock, as Delta rows already did, so the smoke test
+is not reclaimed the moment verification ends.
+### Built-in examples mix NULLs and pair integer edges (2026-12-10)
+
+Verification accepted `_udf_param_1 <= _udf_param_0 AND _udf_param_0 <=
+_udf_param_1 + _udf_param_2` for `tpcds_in_quarter`, which is wrong twice: on
+`moy=0, start_moy=1, span=NULL` SQL's `false AND NULL` is `false` where Python
+returns `None`, and `start_moy + span` overflows bigint where Python's int does
+not. No built-in example reached either case: a row had one non-NULL param or
+none NULL, and the type's min and max sat last in each param's list, past the
+160-row cap for three bigints. Each param now also gets three rows with it
+`NULL` beside the first value combos of the others, ahead of the full combos,
+and the integer edges come first. Combos with fewer than two values (they
+repeat a one-param example) no longer spend the cap.
 
 ### ANSI mode is required, not just recommended (2026-12-10)
 

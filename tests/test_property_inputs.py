@@ -146,3 +146,42 @@ def test_representable_ignores_bools_and_other_types():
     assert _representable(True, "tinyint")
     assert _representable("not a number", "int")
     assert _representable(1.5e300, "bigint")
+
+
+class _AnsiSession:
+    """Just enough session for hypothesis_check's ANSI check; SQL is stubbed."""
+
+    class conf:
+        @staticmethod
+        def get(key):
+            return "true"
+
+
+def test_cross_param_examples_do_not_repeat_the_one_param_ones(monkeypatch):
+    # The capped cross-param examples are where (hi, hi) overflow pairs and
+    # partial-NULL rows live; a combo with fewer than two values is already a
+    # one-param example and would only spend the cap.
+    from ai_udf_transpile import verify
+    from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
+
+    seen: list[tuple] = []
+
+    def record(spark, sql, rows, input_types, native=False):
+        seen.extend(rows)
+        return [row[0] for row in rows]  # the rewrite is right: every batch runs
+
+    monkeypatch.setattr(verify, "_eval_sql_batch", record)
+    src = "def first(a: int, b: int, c: int, d: int) -> int:\n    return a\n"
+    ok, err = verify.hypothesis_check(
+        source_text=src,
+        captures={},
+        result=TranspileResult(kind=KIND_CATALYST, sql="_udf_param_0"),
+        input_types=["bigint"] * 4,
+        return_type="bigint",
+        spark=_AnsiSession(),
+        max_examples=1,
+    )
+    assert ok, err
+    explicit = seen[: verify._MAX_EXPLICIT_EXAMPLES]
+    assert len(explicit) == verify._MAX_EXPLICIT_EXAMPLES
+    assert len(explicit) == len(set(explicit)), "an example ran twice"

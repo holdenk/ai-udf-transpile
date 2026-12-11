@@ -20,7 +20,7 @@ import logging
 import threading
 from typing import Any, Optional
 
-from ai_udf_transpile.catalog import HIT, WAIT, CacheRow, dumps, tolerance_serves
+from ai_udf_transpile.catalog import HIT, WAIT, CacheRow, dumps, payload_digest, tolerance_serves
 from ai_udf_transpile.catalog.delta import _ident, _row_from_spark, _sql_str
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.targets import TranspileResult
@@ -131,15 +131,15 @@ def _rejected_here(local: Optional[CacheRow], remote: CacheRow) -> bool:
     """The local row holds a reviewer's rejection of the same payload the remote row serves.
 
     A rejected row keeps its candidate and its reviewed_* stamp (status failed,
-    or pending again after the cooldown); an approved row is a local success
-    and never reaches the remote fallthrough.
+    or pending again after the cooldown) until a retry writes a new candidate;
+    rejected_digests remembers the payload past that. An approved row is a
+    local success and never reaches the remote fallthrough.
     """
-    return (
-        local is not None
-        and local.status != "success"
-        and bool(local.reviewed_at)
-        and _payload(local) == _payload(remote)
-    )
+    if local is None or local.status == "success":
+        return False
+    if local.reviewed_at and _payload(local) == _payload(remote):
+        return True
+    return payload_digest(remote) in local.rejected_digests
 
 
 class WritebackCatalog:
@@ -333,6 +333,7 @@ class WritebackCatalog:
         hypothesis_passed: bool = True,
         visible: bool = True,
         tolerance: Optional[float] = None,
+        claim_token: Optional[str] = None,
     ) -> None:
         # Staging only. note_verified flushes after reconstruction has passed,
         # so a rewrite that fails the smoke test never reaches the shared table.
@@ -343,16 +344,17 @@ class WritebackCatalog:
             hypothesis_passed=hypothesis_passed,
             visible=visible,
             tolerance=tolerance,
+            claim_token=claim_token,
         )
 
     def upsert_success(self, **kwargs: Any) -> None:
         self._staging.upsert_success(**kwargs)
 
-    def promote_success(self, udf_key: str) -> None:
-        self._staging.promote_success(udf_key)
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool:
+        return self._staging.promote_success(udf_key, claim_token=claim_token)
 
-    def mark_awaiting_approval(self, udf_key: str) -> None:
-        self._staging.mark_awaiting_approval(udf_key)
+    def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
+        self._staging.mark_awaiting_approval(udf_key, claim_token=claim_token)
 
     def awaiting_approval(self) -> list[CacheRow]:
         return self._staging.awaiting_approval()
@@ -379,7 +381,7 @@ class WritebackCatalog:
     def insert_pending(self, **kwargs: Any) -> None:
         self._staging.insert_pending(**kwargs)
 
-    def claim(self, udf_key: str, backend: str) -> bool:
+    def claim(self, udf_key: str, backend: str) -> Optional[str]:
         return self._staging.claim(udf_key, backend)
 
     def mark_failed(self, udf_key: str, error: str, **kwargs: Any) -> None:
