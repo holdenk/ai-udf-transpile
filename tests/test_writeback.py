@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("pyspark")
 
 from ai_udf_transpile import conf, enable
-from ai_udf_transpile.catalog import HIT, MISS, open_catalog
+from ai_udf_transpile.catalog import HIT, MISS, CacheRow, open_catalog
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.catalog.writeback import WritebackCatalog
 from ai_udf_transpile.keys import canonical_source_text, udf_key
@@ -288,3 +288,31 @@ def test_miss_stays_miss(spark, sqlite_path, table):
     kind, row = catalog.lookup("nonexistent-key", spark=spark)
     assert kind == MISS
     assert row is None
+
+
+def test_same_second_remote_rows_resolve_the_same_way_in_any_append_order(spark, tmp_path):
+    # Two writers published the key in the same second, before sub-second
+    # stamps: every reader must pick the same row, whatever the append order.
+    picks = []
+    for i, order in enumerate(
+        (("_udf_param_0 + 1", "_udf_param_0 + 2"), ("_udf_param_0 + 2", "_udf_param_0 + 1"))
+    ):
+        wb = WritebackCatalog(SqliteCatalog(tmp_path / f"{i}.sqlite"), spark, _table(), "parquet", 1)
+        rows = [
+            CacheRow(
+                udf_key="k",
+                status="success",
+                target_kind=KIND_CATALYST,
+                catalyst_sql=sql,
+                input_types=["bigint"],
+                return_type="bigint",
+                created_at="2026-12-10T10:00:00",
+                updated_at="2026-12-10T10:00:00",
+            )
+            for sql in order
+        ]
+        wb._flush(rows)
+        remote = wb._remote_success("k")
+        assert remote is not None
+        picks.append(remote.catalyst_sql)
+    assert picks[0] == picks[1]

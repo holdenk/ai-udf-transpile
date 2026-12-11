@@ -66,17 +66,31 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Microseconds: write-back readers pick a key's newest row by updated_at,
+# and two rows stamped in the same second tied. Older rows have no
+# fraction; as strings they still sort before any later stamp, because the
+# first 19 characters differ unless the second is the same, and then the
+# shorter string sorts first.
+_ISO_FORMATS = ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S")
+
+
+def iso_format(value: datetime) -> str:
+    return value.strftime(_ISO_FORMATS[0])
+
+
 def iso_now() -> str:
-    return utc_now().strftime("%Y-%m-%dT%H:%M:%S")
+    return iso_format(utc_now())
 
 
 def parse_iso(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
-    try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+    for fmt in _ISO_FORMATS:
+        try:
+            return datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
 
 
 def dumps(value: Any) -> str:
