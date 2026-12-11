@@ -20,6 +20,18 @@ promoted, and an attempt that was superseded neither publishes the row nor
 logs success. Calls without a token (`register_impl`) behave as before. A provisional SQLite row
 also restarts its claim clock, as Delta rows already did, so the smoke test
 is not reclaimed the moment verification ends.
+### Built-in examples mix NULLs and pair integer edges (2026-12-10)
+
+Verification accepted `_udf_param_1 <= _udf_param_0 AND _udf_param_0 <=
+_udf_param_1 + _udf_param_2` for `tpcds_in_quarter`, which is wrong twice: on
+`moy=0, start_moy=1, span=NULL` SQL's `false AND NULL` is `false` where Python
+returns `None`, and `start_moy + span` overflows bigint where Python's int does
+not. No built-in example reached either case: a row had one non-NULL param or
+none NULL, and the type's min and max sat last in each param's list, past the
+160-row cap for three bigints. Each param now also gets three rows with it
+`NULL` beside the first value combos of the others, ahead of the full combos,
+and the integer edges come first. Combos with fewer than two values (they
+repeat a one-param example) no longer spend the cap.
 
 ### ANSI mode is required, not just recommended (2026-12-10)
 
