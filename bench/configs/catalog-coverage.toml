@@ -1,0 +1,31 @@
+# Every corpus UDF the data generator can feed, short runs: coverage and slower-than-Python cases.
+# Spark comes from $SPARK_HOME (or --set spark.home="/path"); override anything with --set section.key=value.
+[spark]
+master = "local[8]"
+driver_memory = "8g"
+
+[data]
+rows = 100000
+seed = 42
+int_dist = "uniform"
+null_fraction = 0.0
+string_len = 16
+
+[run]
+name = "catalog-coverage"
+out_dir = "out"
+benches = ["catalog"]
+functions = ["@corpus"]
+warmup = 3
+repeats = 3
+interleave = "round_robin"
+timeout_s = 1800
+
+[arms]
+list = ["python", "static", "ai_sql", "ai_java"]
+
+[ai]
+representation = "source"
+backend = ""          # replay only: never call a model
+replay_only = true
+catalog_dir = "catalogs/source"  # <dir>/catalyst.sqlite and <dir>/java_udf.sqlite, from aibench.fill
