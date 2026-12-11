@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import inspect
 import logging
 import os
@@ -15,6 +16,7 @@ from ai_udf_transpile.catalog import (
     AWAITING_APPROVAL,
     UNCHECKED_TOLERANCE,
     configured_tolerance,
+    payload_digest,
     publish_verified,
 )
 from ai_udf_transpile.keys import (
@@ -205,6 +207,19 @@ def _overwrite_refusal(row: Any, result: TranspileResult, spark: Any) -> Optiona
         return "this exact rewrite is awaiting approval; approve or reject it with ai_udf_transpile.approve"
     if same_payload and row.status != "success" and row.reviewed_at:
         return f"{row.reviewed_by or 'a reviewer'} rejected this exact rewrite"
+    # A retry clears the stamp and replaces the candidate; rejected_digests
+    # keeps the rejection, as it does for shared-table rows.
+    candidate = dataclasses.replace(
+        row,
+        target_kind=result.kind,
+        catalyst_sql=result.sql,
+        impl_source=result.impl_source,
+        impl_class=result.class_name,
+        impl_entry=result.entry,
+        impl_binary=result.binary,
+    )
+    if row.status != "success" and payload_digest(candidate) in row.rejected_digests:
+        return "a reviewer rejected this exact rewrite"
     return None
 
 

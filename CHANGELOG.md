@@ -18,7 +18,8 @@ are never gated. Now a failed smoke test puts the previous local success
 back, publish state included (a shared-table row is never copied in this
 way), and `register_impl` raises `ValueError` for a `running` or
 `provisional` row whose claim is younger than `claimTimeoutSeconds`, and for
-the same payload that is awaiting approval or was rejected. A different
+the same payload that is awaiting approval or was rejected (also after a
+retry cleared the review stamp, through `rejected_digests`). A different
 payload still replaces the row and clears its review. Catalogs gain
 `get_local()`, which never falls through to the shared table.
 

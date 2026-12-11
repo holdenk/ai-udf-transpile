@@ -169,3 +169,22 @@ def test_register_impl_restore_keeps_the_publish_state(spark, writeback, thresho
     # Unflushed stays staged for the next flush; flushed is not appended twice.
     staged = [row.udf_key for row in catalog._staging.staged_successes()]
     assert staged == ([] if threshold == "1" else [key])
+
+
+def test_register_impl_refuses_a_rejected_rewrite_after_a_retry(spark, sqlite_path):
+    enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
+    key = _register(spark, "_udf_param_0 + 1")
+    cat = get_catalog()
+    cat.mark_awaiting_approval(key)
+    assert cat.reject(key, "alice", "no")
+    # The cooldown let a retry run: its failed candidate replaced the rejected
+    # one and the review stamp is gone. rejected_digests still has it.
+    cat._conn.execute(
+        "UPDATE cache SET catalyst_sql = '_udf_param_0 + 2', reviewed_by = NULL, reviewed_at = NULL "
+        "WHERE udf_key = ?",
+        (key,),
+    )
+    with pytest.raises(ValueError, match="rejected this exact rewrite"):
+        _register(spark, "_udf_param_0 + 1")
+    _register(spark, "1 + _udf_param_0")
+    assert cat.get(key).status == "success"
