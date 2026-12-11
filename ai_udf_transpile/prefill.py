@@ -299,7 +299,7 @@ def prefill_paths(
     verbose: bool = False,
 ) -> PrefillReport:
     """Extract and cross-compile every UDF under ``paths`` into ``catalog``."""
-    from ai_udf_transpile.transpiler import _inputs_allowed
+    from ai_udf_transpile.transpiler import inputs_refused
 
     report = PrefillReport()
     # Like poll_once: a run killed mid-claim leaves rows 'running'; past
@@ -361,11 +361,12 @@ def prefill_paths(
         settled = True
         for udf in extraction.udfs:
             key = udf.key(spark_version)
-            if not _inputs_allowed(udf.input_categories, spark):
+            refused = inputs_refused(udf.input_categories, spark)
+            if refused:
                 # Not settled: opting the category in later must revisit this file.
                 settled = False
                 report.udfs_gated += 1
-                log(f"  gated {udf.name} (line {udf.lineno}): inputs {udf.input_categories} not enabled")
+                log(f"  gated {udf.name} (line {udf.lineno}): {refused}")
                 continue
             try:
                 result = _prefill_udf(

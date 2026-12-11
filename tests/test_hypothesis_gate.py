@@ -393,7 +393,9 @@ def test_catalog_annotation_drives_generation_without_samples(spark, tmp_path):
         verdicts = []
 
         def verify(**kwargs):
-            verdicts.append(hypothesis_check(**kwargs))
+            # The worker always runs the built-in strings, and '{"a": 1}' alone
+            # catches this rewrite; drop them to isolate the annotation's effect.
+            verdicts.append(hypothesis_check(**{**kwargs, "party_on_strings": False}))
             return verdicts[-1]
 
         assert catalog.claim("k", "stub")

@@ -7,20 +7,35 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
-### String parameters always draw random text (2026-12-11)
+### String inputs need partyOnStrings; JSON draws keep the sampled keys (2026-12-11)
 
-With `partyOnStrings` off (the default), a string parameter drew only `NULL`,
-so without samples a string UDF was verified on no string content at all and
-an identity rewrite of a string reversal passed. Hypothesis now always draws
-random text beside `NULL`, and sampled rows still run as explicit examples.
-`partyOnStrings` now only adds the built-in adversarial strings (`1_000`,
-`nan`, `ß`, ...), one parameter at a time and across parameters. A JSON or
-query-string parameter mixes in random text too. Half its JSON draws now keep
-every sampled key, nested keys included, so a parser that indexes them is
-compared instead of raising `KeyError`. `_strategy_for` no longer takes
-`party_on_strings`. More rewrites can now fail verification: any rewrite that
-differs from the Python on arbitrary text, such as `regexp_extract` returning
-`''` where the Python returns `None`.
+With `partyOnStrings` off (the default), a string parameter drew only `NULL`.
+Without samples, a string UDF was then verified on no string content at all,
+and an identity rewrite of a string reversal passed. Now a UDF with a `string`
+input is not transpiled unless `partyOnStrings` is on. The hook declines it
+and `prefill` skips it with the reason, so the Python UDF runs. Breaking: set
+`spark.sql.experimental.aiUdfTranspile.partyOnStrings=true` to keep transpiling
+string UDFs. The `string` category in `inputCategories` is still required too,
+and the return type does not matter.
+
+A string rewrite is always verified as if the flag were on: random text and
+`NULL`, the built-in adversarial strings (`1_000`, `nan`, `ß`, ...), and any
+sampled rows. The worker and `register_impl` verify that way even in a session
+with the flag off, because only a session with the flag on serves the row.
+`hypothesis_check` itself now draws random text for strings with or without
+`party_on_strings`, and `_strategy_for` no longer takes `party_on_strings`.
+
+A JSON or query-string parameter mixes in plain text and `NULL`. Half its JSON
+draws now keep every sampled key, nested keys included, so a parser that indexes
+them is compared instead of raising `KeyError`. Values still switch to another
+type about half the time.
+
+Every benchmark sets `partyOnStrings=true` before `enable()`, because the inline
+worker may poll at once. That covers `bench_catalog`, `bench_micro`,
+`bench_tpcds_udfs`, `bench_fhi_udfs`, `bench_bytecode_vs_static` and
+`fill_targets`. `bench_catalog` did not set it before and would have served no
+string UDF. `bench_fhi_udfs --sampled-strings-only` is gone: with the flag off
+it would now refuse every string UDF.
 
 ### The gate and prompts cover the bugs filed against Spark's own transpiler (2026-12-11)
 

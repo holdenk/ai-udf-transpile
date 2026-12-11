@@ -261,6 +261,8 @@ def _comet_phase(
         spark.conf.set(TRANSPILE_CONF, "true")
         cats = sorted({c for r in rows for c in r.input_categories})
         conf.set_value(conf.INPUT_CATEGORIES, ",".join(cats), spark)
+        # String-input rows are served only with this on.
+        conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
         conf.set_value(conf.TARGETS, "catalyst,java_udf,rust", spark)
         for row in rows:
             entry = out.get(row.udf_key)
@@ -384,6 +386,8 @@ def main() -> int:
     # the timestamp/array rows the catalog holds; allow exactly what we bench.
     cats = sorted({c for r in rows for c in r.input_categories})
     conf.set_value(conf.INPUT_CATEGORIES, ",".join(cats), spark)
+    # String-input rows are served only with this on.
+    conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
     conf.set_value(conf.POLL_INTERVAL, "0.2", spark)
 
     out: dict[str, dict] = {}  # by udf_key: two cache rows may share a function name

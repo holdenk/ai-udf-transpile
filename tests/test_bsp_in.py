@@ -119,6 +119,7 @@ def test_gate_with_array_category_allows_queue(spark, sqlite_path):
     enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
     spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
     conf.set_value(conf.INPUT_CATEGORIES, ARRAY_CATEGORIES)
+    conf.set_value(conf.PARTY_ON_STRINGS, "true")  # BSPIn takes str: refused without it
     UserDefinedFunction(BSPIn, IntegerType())
     assert get_catalog().count() == 1
 
@@ -153,6 +154,7 @@ def _record_samples(spark, sqlite_path):
     enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
     spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
     conf.set_value(conf.INPUT_CATEGORIES, ARRAY_CATEGORIES)
+    conf.set_value(conf.PARTY_ON_STRINGS, "true")  # the hook only samples a UDF it accepts
     conf.set_value(conf.SAMPLING, "true")
     df = spark.createDataFrame(
         [(s[0], s[1], s[2], s[3]) for s in BSP_SAMPLES],
@@ -196,6 +198,7 @@ def test_array_sample_roundtrip():
 def test_end_to_end_transpile_call_site_shape(spark, sqlite_path):
     # The pasted call site: scalar columns plus F.array(F.lit(...)) constants.
     conf.set_value(conf.INPUT_CATEGORIES, ARRAY_CATEGORIES)
+    conf.set_value(conf.PARTY_ON_STRINGS, "true")
     enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=True)
     spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
     rows = [("14503", "14506"), ("14506", "14503"), (None, "14506"), ("99999", "99999")]

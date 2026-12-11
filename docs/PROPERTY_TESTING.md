@@ -61,7 +61,7 @@ Three sources, in this order:
 | source | what | when |
 |---|---|---|
 | real samples | up to `maxSamples` argument tuples per executor process, captured from the interpreted Python UDF on a cache miss (64 stored per key) | always, if any were captured |
-| built-in examples | hand-picked values per type, one param at a time (others `NULL`), then a diagonal cross product across params, plus one row with every param `NULL` | always (strings only with `partyOnStrings`) |
+| built-in examples | hand-picked values per type, one param at a time (others `NULL`), then a diagonal cross product across params, plus one row with every param `NULL` | always |
 | random draws | `maxExamples` Hypothesis draws per type (default 20; 5 on GitHub Actions; `AI_UDF_TRANSPILE_MAX_EXAMPLES` overrides) | always |
 
 Samples and built-ins run as Hypothesis `@example`s, so they run on every
@@ -77,7 +77,7 @@ verification regardless of `maxExamples`. Explicit examples are capped at
 | `decimal(p,s)` | 0, ±1, ±0.5, ±2.5, ±0.01 where exactly representable at scale `s`, plus ±max | HALF_UP vs HALF_EVEN rounding, floor vs round, scale loss, precision overflow |
 | `double` / `float` | 0, ±1, NaN, 0.5, ±2.5, 3.5, ±inf, −0.0, 0.1, 1e16, 1e37, 2^53, 2^24+1, 5e−324 (rounded to float32 for a `float` column) | NaN ordering and equality (Spark: `NaN > 0`, `NaN = NaN`), `greatest`/`least` with NaN, sign of zero, DECIMAL literals (`3 * 0.1`), float32 arithmetic, banker's rounding, out-of-range results (1e37 → `bigint`) |
 | `boolean` | `True`, `False` | three-valued logic: `NULL AND FALSE` is `FALSE` in SQL, `None` in Python |
-| `string` | `""`, `" "`, numbers, `nan`, `inf`, JSON fragments, a timestamp, `é`, `ß`, `a.b`, `1_000`, `-5`, `2147483648`, tab/newline/NBSP padding, a code point past U+FFFF, `ΟΔΟΣ`, `İ` (only with `partyOnStrings`) | unescaped regex in `split`, ASCII-only case mapping, `int()` vs `CAST`, `zfill` vs `lpad`, missing `isnan` guards, `strip()` vs `trim()`, UTF-16 length/index in Java, per-char lowering (final sigma), `lower()` growing a string |
+| `string` | `""`, `" "`, numbers, `nan`, `inf`, JSON fragments, a timestamp, `é`, `ß`, `a.b`, `1_000`, `-5`, `2147483648`, tab/newline/NBSP padding, a code point past U+FFFF, `ΟΔΟΣ`, `İ` | unescaped regex in `split`, ASCII-only case mapping, `int()` vs `CAST`, `zfill` vs `lpad`, missing `isnan` guards, `strip()` vs `trim()`, UTF-16 length/index in Java, per-char lowering (final sigma), `lower()` growing a string |
 | `timestamp` | `NULL`, epoch, 1960 (negative epoch), 2038-01-19 03:14:07, a leap day | sign of pre-1970 epochs, 32-bit rollover |
 | `array<string>` | `[]`, `[""]`, `["0"]`, `["a","b"]`, LAC-style codes | empty and singleton membership |
 | `array<array<string>>` | empties at both levels, duplicates across inners, a `NULL` element | `array_distinct` / `explode`-style rewrites of `flatten` |
@@ -117,28 +117,33 @@ used to hand `int`/`smallint`/`tinyint` columns int64 values and build
 was rejected as "sql raised". `tests/test_property_inputs.py` now pins
 this as a property of the generators.
 
-### Strings: random text, real samples, and opt-in built-ins
+### String inputs need `partyOnStrings`
 
-A `string` parameter always draws random text and `NULL`, and real samples
-always run on top. Random text still says little about a parser: Python
-raises, the SQL returns `NULL`, and under the policy below that counts as
-agreement. It does catch rewrites that disagree on arbitrary text (a wrong
-`reverse`, `regexp_extract` returning `''` where Python returns `None`). A
-string UDF verified with neither samples nor `partyOnStrings` logs a
-warning: its strings were only random text.
+Generated strings are the weakest evidence the gate has. A `string`
+parameter may hold a date, JSON, or a number, and random text says little
+about a parser: Python raises, the SQL returns `NULL`, and under the policy
+below that counts as agreement. So with
+`spark.sql.experimental.aiUdfTranspile.partyOnStrings` off (the default) a
+UDF with a `string` input is not transpiled at all: the hook declines it,
+`prefill` skips it, and the Python UDF runs. The return type does not
+matter; `list[str]` and `dict[str, str]` inputs are the `array` and `map`
+categories, gated by `inputCategories` instead.
 
-The built-in adversarial strings (`1_000`, `nan`, `ß`, ...) run only with
-`spark.sql.experimental.aiUdfTranspile.partyOnStrings`: they reject
-rewrites on values such as `int("1_000")` that a column of real IDs never
-holds.
+With the flag on, every string rewrite is verified on random text and
+`NULL`, the built-in adversarial strings (`1_000`, `nan`, `ß`, ...), and
+any real samples. The worker and `register_impl` verify a string row that
+way even in a session with the flag off (a row another session queued in a
+shared catalog), since only a session with the flag on serves it. Random
+text does catch rewrites that disagree on arbitrary text (a wrong
+`reverse`, `regexp_extract` returning `''` where Python returns `None`).
 
 When every sampled value of a string parameter is a JSON object or a
 `k=v&k=v` query string, the gate draws that parameter mostly in the same
-format (`structuredStrings`, on by default, with or without
-`partyOnStrings`), so the parser gets valid input.
+format (`structuredStrings`, on by default), so the parser gets valid
+input.
 
 `spark.sql.experimental.aiUdfTranspile.minStringEvidence` (default 0 = off)
-turns the warning into a failure. Verification fails when a string parameter was
+fails verification when a string parameter was
 compared on fewer than this many rows, where a row counts only if Python
 returned a value, the rewrite returned a value, and that parameter was not
 `NULL`.
@@ -207,10 +212,11 @@ it, it is probably not pulling its weight.
 
 - **Sampled, not exhaustive.** A rewrite wrong only on inputs no sample,
   built-in, or draw reaches will pass.
-- **Strings** are only as good as the real samples: random text rarely
-  hits a parser's valid inputs, with or without `partyOnStrings`. Only JSON
-  objects and query strings are learned from samples; dates, CSV, XML and
-  the like draw only random text and the samples themselves. Generated documents follow the
+- **Strings** are only as good as the real samples and the built-ins:
+  random text rarely hits a parser's valid inputs, which is why string
+  inputs need `partyOnStrings`. Only JSON objects and query strings are
+  learned from samples; dates, CSV, XML and the like draw only random text,
+  the built-ins and the samples themselves. Generated documents follow the
   sampled keys, so a rewrite wrong only on keys no sample shows (or on a
   format with no sample at all) is not reached.
 - **Python raises → anything goes.** A UDF that raises on most inputs gives

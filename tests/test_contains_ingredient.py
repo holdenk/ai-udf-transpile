@@ -25,7 +25,7 @@ pytest.importorskip("pyspark")
 from pyspark.sql.types import BooleanType
 from pyspark.sql.udf import UserDefinedFunction
 
-from ai_udf_transpile import enable, register_impl
+from ai_udf_transpile import conf, enable, register_impl
 from ai_udf_transpile.backends.fake import contains_ingredient
 from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
@@ -95,6 +95,7 @@ def test_register_impl_rejects_naive_instr(spark, sqlite_path):
 
 
 def test_end_to_end_transpile_with_null_recipe(spark, sqlite_path):
+    conf.set_value(conf.PARTY_ON_STRINGS, "true")  # string inputs are refused without it
     enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=True)
     spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
     df = spark.createDataFrame([(r[0], r[1]) for r in RECIPE_SAMPLES], ["recipe", "ingredient"])

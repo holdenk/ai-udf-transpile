@@ -180,7 +180,10 @@ def process_row(
             result.binary = compiled.jar_bytes
             result.class_name = compiled.class_name
         max_examples = conf.get_int(conf.MAX_EXAMPLES, spark, int(conf.default_max_examples()))
-        party_on_strings = conf.get_bool(conf.PARTY_ON_STRINGS, spark, False)
+        # A string rewrite is only ever served with partyOnStrings on, so it
+        # is always verified that way, even by a worker whose session has the
+        # flag off (a row queued by another session in a shared catalog).
+        party_on_strings = True
         tolerance = configured_tolerance(spark)
         samples: list = []
         try:
@@ -211,21 +214,6 @@ def process_row(
             string_formats=string_formats,
         )
         if ok:
-            if (
-                not party_on_strings
-                and any(t.strip().lower() == "string" for t in row.input_types)
-                and not samples
-            ):
-                # partyOnStrings is off and nothing was sampled: this row's
-                # "verified" rests on random text alone, which rarely
-                # reaches a parser's valid inputs. That is the documented
-                # default, but a silent sampling gap should at least be
-                # visible in the logs.
-                logger.warning(
-                    "verified %s on random strings only (partyOnStrings off, no samples); "
-                    "string columns may be unexercised",
-                    key[:12],
-                )
             # Provisional until the smoke test passes, so a concurrent query
             # does not pick up a rewrite that fails plan analysis.
             catalog.mark_success(
