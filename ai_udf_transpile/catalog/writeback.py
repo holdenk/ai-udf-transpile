@@ -248,7 +248,10 @@ class WritebackCatalog:
             rows = self._spark.sql(
                 f"SELECT * FROM {self._table} "
                 f"WHERE udf_key = {_sql_str(udf_key)} AND status = 'success' "
-                "ORDER BY updated_at DESC LIMIT 1"
+                # Payload columns break same-updated_at ties (rows from
+                # before sub-second stamps), so every reader picks the same one.
+                "ORDER BY updated_at DESC, created_at DESC, target_kind DESC, catalyst_sql DESC, "
+                "impl_source DESC, impl_class DESC, impl_entry DESC LIMIT 1"
             ).collect()
         except Exception:
             logger.debug("writeback lookup against %s failed", self._table, exc_info=True)
