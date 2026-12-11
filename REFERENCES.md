@@ -19,6 +19,25 @@ Work this experiment leans on, borrows from, or is measured against.
   lowered UDFs evaluate each used argument once per row, and lambda source
   identity must be pinned: constraints every faithful rewrite here has to
   respect.
+- Bugs filed against the upstream transpiler, which an AI rewrite can hit
+  too; each has a built-in example and a mutant in
+  `tests/test_property_mutants.py`, and a rule in the prompts:
+  NaN ordering and equality
+  ([SPARK-58781](https://issues.apache.org/jira/browse/SPARK-58781),
+  [SPARK-59091](https://issues.apache.org/jira/browse/SPARK-59091),
+  [SPARK-60819](https://issues.apache.org/jira/browse/SPARK-60819)),
+  NaN ordering and short-circuit evaluation
+  ([SPARK-61913](https://issues.apache.org/jira/browse/SPARK-61913),
+  [SPARK-62820](https://issues.apache.org/jira/browse/SPARK-62820)),
+  float32 columns
+  ([SPARK-55210](https://issues.apache.org/jira/browse/SPARK-55210),
+  [SPARK-59089](https://issues.apache.org/jira/browse/SPARK-59089)),
+  `str * n` past int32
+  ([SPARK-62816](https://issues.apache.org/jira/browse/SPARK-62816)),
+  string case mapping
+  ([SPARK-59816](https://issues.apache.org/jira/browse/SPARK-59816)), and
+  the proposal to strengthen the upstream Hypothesis tests
+  ([SPARK-62826](https://issues.apache.org/jira/browse/SPARK-62826)).
 
 ## Apache DataFusion Comet
 

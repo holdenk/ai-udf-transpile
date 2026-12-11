@@ -42,6 +42,26 @@ def test_default_prompt_covers_hard_won_rules():
     assert "str(True)" in prompt
     assert "zfill(3)" in prompt
     assert "reflect" in prompt and "java_method" in prompt
+    # Bugs filed against Spark's own UDF transpiler (SPARK-54783 subtasks):
+    # NaN ordering/equality, None == None, DECIMAL fractional literals,
+    # AND/OR not short-circuiting a raising operand, str * n overflow,
+    # float32 columns, and Java's UTF-16 / per-char case mapping.
+    assert "isnan" in prompt and "<=>" in prompt
+    assert "0.1D" in prompt
+    assert "REMAINDER_BY_ZERO" in prompt and "try_mod" in prompt
+    assert "CAST_OVERFLOW" in prompt
+    assert "float32" in prompt
+    assert "codePointCount" in prompt and "final sigma" in prompt and "Locale.ROOT" in prompt
+
+
+def test_rust_prompt_covers_nan_and_float32():
+    from ai_udf_transpile.sandbox import rust_prompt
+
+    prompt = rust_prompt("pub fn udf(x: Option<f64>) -> Result<Option<f64>, String>")
+    # f64::max/min ignore NaN where python max/min return the first argument.
+    assert "f64::max" in prompt and "total_cmp" in prompt
+    # A float column is f32; python computed in double.
+    assert "f64::from" in prompt
 
 
 def test_sandbox_inlines_the_job_as_data(tmp_path):

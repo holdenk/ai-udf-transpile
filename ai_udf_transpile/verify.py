@@ -222,6 +222,64 @@ def lambda_captures_placeholder(sql: str) -> bool:
     return lambda_captured_placeholder(sql) is not None
 
 
+# Declared param types a served rewrite pins its placeholders to. Python's
+# `int` and `float` key as bigint and double, and the gate binds exactly
+# those column types -- but Spark binds a call's actual argument, which can
+# be a narrower column of the same kind: `x + 1` verified on bigint raises
+# ARITHMETIC_OVERFLOW on an int column at 2^31 - 1 where python returns
+# 2^31, and `x * x` on a float column computes in float32 where python
+# computes in double (SPARK-55210, SPARK-59089). A Java UDF gets an Integer
+# where it casts to Long. Widening is exact (every int is a bigint, every
+# float32 a double), a no-op SimplifyCasts drops when the types match, and it
+# makes the served rewrite compute in the types it was verified in.
+_PINNED_PARAM_TYPES = {"bigint": "BIGINT", "long": "BIGINT", "double": "DOUBLE"}
+_PLACEHOLDER_AT = re.compile(r"_udf_param_(\d+)(?![\w])")
+
+
+def pinned_param(index: int, input_types: list[str]) -> str:
+    """Placeholder ``index`` as a served call passes it: cast to its declared
+    bigint / double type, bare otherwise."""
+    name = f"_udf_param_{index}"
+    if index < len(input_types):
+        target = _PINNED_PARAM_TYPES.get(input_types[index].strip().lower())
+        if target:
+            return f"CAST({name} AS {target})"
+    return name
+
+
+def pin_param_types(sql: str, input_types: list[str]) -> str:
+    """``sql`` with each bigint / double placeholder outside a string literal
+    or quoted identifier replaced by ``pinned_param``. See ``_PINNED_PARAM_TYPES``."""
+    if not any(t.strip().lower() in _PINNED_PARAM_TYPES for t in input_types):
+        return sql
+    out: list[str] = []
+    quote: Optional[str] = None
+    i = 0
+    while i < len(sql):
+        char = sql[i]
+        if quote is not None:
+            out.append(char)
+            # Backtick identifiers escape by doubling, which closing and
+            # reopening at once already reads right.
+            if char == quote and (quote == "`" or _quote_closes(sql, i)):
+                quote = None
+            i += 1
+            continue
+        if char in {"'", '"', "`"}:
+            quote = char
+            out.append(char)
+            i += 1
+            continue
+        match = _PLACEHOLDER_AT.match(sql, i)
+        if match and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
+            out.append(pinned_param(int(match.group(1)), input_types))
+            i = match.end()
+            continue
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
 def sql_reconstruction_error(result: Any) -> Optional[str]:
     """Analysis failure we can see without asking Spark to attach the rewrite."""
     token = lambda_captured_placeholder(getattr(result, "sql", None) or "")
@@ -1283,6 +1341,42 @@ def _decimal_examples_for(stype: str) -> list:
     return list(dict.fromkeys(out))
 
 
+def _to_float32(value: float) -> float:
+    """``value`` as a float column stores it (round to nearest float32)."""
+    import struct
+
+    try:
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+    except OverflowError:
+        # Past float32's range: the JVM's double-to-float narrowing saturates.
+        return math.copysign(math.inf, value)
+
+
+def _double_examples_for(stype: str) -> list[float]:
+    """Built-in doubles for a double or float column, as that column stores them.
+
+    A float column holds float32: python sees ``0.10000000149011612``, never
+    ``0.1``. Handing python the unrounded double while the column held the
+    rounded one rejected correct rewrites of float UDFs (``1e16`` is not a
+    float32), the same trap the integer ranges close for narrow ints.
+    """
+    import struct
+
+    from ai_udf_transpile.sampling import BUILTIN_DOUBLE_EXAMPLES
+
+    if stype != "float":
+        return list(BUILTIN_DOUBLE_EXAMPLES)
+    out: list[float] = []
+    seen: set[bytes] = set()
+    for value in BUILTIN_DOUBLE_EXAMPLES:
+        narrowed = _to_float32(value)
+        bits = struct.pack("<f", narrowed)  # NaN-safe and keeps -0.0 apart from 0.0
+        if bits not in seen:
+            seen.add(bits)
+            out.append(narrowed)
+    return out
+
+
 def _strategy_for(spark_type: str, *, party_on_strings: bool = False) -> SearchStrategy[Any]:
     from hypothesis import strategies as st
 
@@ -1313,9 +1407,15 @@ def _strategy_for(spark_type: str, *, party_on_strings: bool = False) -> SearchS
             st.integers(min_value=-unscaled, max_value=unscaled).map(lambda n: Decimal(f"{n}E-{scale}")),
         )
     if t in {"double", "float"}:
+        # Finite draws at the column's own width (a double column reaches the
+        # float64-only range past float32's 3.4e38 and its 24-bit mantissa),
+        # plus the built-in specials -- NaN, +-inf, -0.0, subnormals -- so they
+        # also meet random values of the other params, not only the capped
+        # cross-param combos.
         return st.one_of(
             st.none(),
-            st.floats(allow_nan=False, allow_infinity=False, width=32),
+            st.floats(allow_nan=False, allow_infinity=False, width=32 if t == "float" else 64),
+            st.sampled_from(_double_examples_for(t)),
         )
     if t == "string" and not party_on_strings:
         return st.none()
@@ -1726,7 +1826,8 @@ def _java_udf_expr(
         return None
     fname = verify_function_name("ai_udf_verify", binary)
     register_java_udf(spark, fname, class_name, binary, _spark_type(return_type), janino=janino)
-    args = ", ".join(f"_udf_param_{i}" for i in range(len(input_types)))
+    # Exactly the call the served column makes (transpiler._reconstruct_column).
+    args = ", ".join(pinned_param(i, input_types) for i in range(len(input_types)))
     return f"{fname}({args})"
 
 
@@ -1755,14 +1856,38 @@ def _rust_udf_expr(
 _INT_RETURN_RANGES = _INT_INPUT_RANGES
 
 
+# A python UDF sends its results back in pickle frames, and PySpark refuses
+# any frame over 2 GiB ("can not serialize object larger than 2G"); a Spark
+# string or binary value stops near 2 GiB too. So `s * n` past that size is
+# no answer a real UDF can return, whatever python computes in the gate.
+_MAX_VALUE_BYTES = 1 << 31
+
+
+def _too_large_for_a_row(value: Any) -> bool:
+    """Whether a str / bytes result is too large to come back from a python UDF."""
+    if isinstance(value, (bytes, bytearray)):
+        return len(value) >= _MAX_VALUE_BYTES
+    if isinstance(value, str):
+        if len(value) >= _MAX_VALUE_BYTES:
+            return True
+        if value.isascii() or 4 * len(value) < _MAX_VALUE_BYTES:
+            return False
+        return len(value.encode("utf-8", "surrogatepass")) >= _MAX_VALUE_BYTES
+    return False
+
+
 def _representable(value: Any, return_type: str) -> bool:
     """Whether a python result fits the declared Spark return type.
 
     A python UDF whose result does not fit its declared return type fails at
     execution too (e.g. ``round(1e37)`` returns a 38-digit int that no bigint
     column can hold), so the value is out of contract: the sql side may do
-    anything there, including raise ANSI overflow on the final cast.
+    anything there, including raise ANSI overflow on the final cast. The same
+    holds for a string or binary result too large to return at all
+    (``_MAX_VALUE_BYTES``): there ``repeat`` may raise CAST_OVERFLOW.
     """
+    if _too_large_for_a_row(value):
+        return False
     t = return_type.strip().lower()
     rng = _INT_RETURN_RANGES.get(t)
     if rng is not None and isinstance(value, int) and not isinstance(value, bool):
@@ -1819,13 +1944,46 @@ def _diagonal_combos(sizes: list[int]) -> Iterator[tuple[int, ...]]:
         yield from with_sum(0, total)
 
 
+def _same_value(py_value: Any, sql_value: Any) -> bool:
+    """Python ``==``, except that NaN matches NaN, also inside lists and maps.
+
+    NaN is a value both sides can return (``inf - inf``, ``numpy.sqrt(-1.0)``
+    and Spark's ``sqrt(-1.0)`` are NaN on each side); plain ``==`` called
+    every such agreement a mismatch, so a gate fed NaN inputs would reject
+    the correct rewrite along with the wrong ones.
+    """
+    if isinstance(py_value, float) and isinstance(sql_value, float):
+        return py_value == sql_value or (math.isnan(py_value) and math.isnan(sql_value))
+    if isinstance(py_value, (list, tuple)) and isinstance(sql_value, (list, tuple)):
+        return len(py_value) == len(sql_value) and all(_same_value(p, s) for p, s in zip(py_value, sql_value))
+    if isinstance(py_value, dict) and isinstance(sql_value, dict):
+        return py_value.keys() == sql_value.keys() and all(
+            _same_value(py_value[k], sql_value[k]) for k in py_value
+        )
+    return py_value == sql_value
+
+
+def _as_returned(value: Any, return_type: str) -> Any:
+    """``value`` after the declared return type stores it, where that is lossy.
+
+    Only ``float``: the interpreted UDF's double is narrowed to float32
+    (``EvaluatePython.makeFromJava``) and so is the rewrite (the served
+    column is cast to the return type), so python's ``0.1`` and the rewrite's
+    ``0.1f`` are the same answer once each reaches the column.
+    """
+    if return_type.strip().lower() == "float" and isinstance(value, float):
+        return _to_float32(value)
+    return value
+
+
 def _within_tolerance(py_value: Any, sql_value: Any, tolerance: float) -> bool:
     """Exact match, or absolute numeric distance within ``tolerance``.
 
     Booleans stay exact (``True == 1`` is already Python's ``==``). Strings,
     lists, and timestamps are exact: a tolerance does not fuzzy-match them.
+    NaN matches NaN (``_same_value``).
     """
-    if py_value == sql_value:
+    if _same_value(py_value, sql_value):
         return True
     if tolerance <= 0:
         return False
@@ -1944,8 +2102,10 @@ def hypothesis_check(
 
     kind = getattr(result, "kind", "catalyst")
     sql = getattr(result, "sql", None)
+    eval_expr: Optional[str]
     if kind == "catalyst" and sql:
-        eval_expr = sql
+        # Verify the expression that is served, placeholder casts included.
+        eval_expr = pin_param_types(sql, input_types)
     elif kind == "java_udf":
         if spark is None:
             return False, "java_udf verify requires Spark"
@@ -2019,6 +2179,7 @@ def hypothesis_check(
         for i in string_indexes:
             if args[i] is not None:
                 string_evidence[i] += 1
+        py_value, sql_value = _as_returned(py_value, return_type), _as_returned(sql_value, return_type)
         if not _within_tolerance(py_value, sql_value, tolerance):
             mismatch.append(f"mismatch on {args!r}: python={py_value!r} sql={sql_value!r}")
 
@@ -2083,7 +2244,6 @@ def hypothesis_check(
         from ai_udf_transpile.sampling import (
             BUILTIN_ARRAY_EXAMPLES,
             BUILTIN_BOOL_EXAMPLES,
-            BUILTIN_DOUBLE_EXAMPLES,
             BUILTIN_MAP_EXAMPLES,
             BUILTIN_NESTED_ARRAY_EXAMPLES,
             BUILTIN_STRING_EXAMPLES,
@@ -2100,6 +2260,12 @@ def hypothesis_check(
                 continue
             if len(values) == arity:
                 examples.append(values)
+        if arity:
+            # Every param NULL, ahead of the cap. The one-param built-ins
+            # never produce it, and random draws only sometimes do, yet it is
+            # where `a == b` (python: None == None is True; SQL a = b is NULL)
+            # and `x is None` rewrites go wrong.
+            examples.append((None,) * arity)
         for i, spark_type in enumerate(input_types):
             stype = spark_type.strip().lower()
             if stype == "string" and party_on_strings:
@@ -2112,7 +2278,7 @@ def hypothesis_check(
                 for d in _decimal_examples_for(stype):
                     examples.append(tuple(d if j == i else None for j in range(arity)))
             elif stype in {"double", "float"}:
-                for x in BUILTIN_DOUBLE_EXAMPLES:
+                for x in _double_examples_for(stype):
                     examples.append(tuple(x if j == i else None for j in range(arity)))
             elif stype.startswith("map<"):
                 for m in BUILTIN_MAP_EXAMPLES:
@@ -2128,7 +2294,8 @@ def hypothesis_check(
                     examples.append(tuple(b if j == i else None for j in range(arity)))
             elif stype in {"timestamp", "timestamp_ntz"}:
                 for ts in BUILTIN_TIMESTAMP_EXAMPLES:
-                    examples.append(tuple(ts if j == i else None for j in range(arity)))
+                    if ts is not None:  # the all-NULL row above
+                        examples.append(tuple(ts if j == i else None for j in range(arity)))
         if arity >= 2:
             # One-param-at-a-time built-ins never combine interesting values
             # across params (e.g. a valid timestamp start AND a 'nan'
@@ -2150,7 +2317,7 @@ def hypothesis_check(
                 elif stype.startswith("decimal"):
                     per_param.append(_decimal_examples_for(stype) or [None])
                 elif stype in {"double", "float"}:
-                    per_param.append(list(BUILTIN_DOUBLE_EXAMPLES))
+                    per_param.append(_double_examples_for(stype))
                 elif stype.startswith("map<"):
                     per_param.append([dict(m) for m in BUILTIN_MAP_EXAMPLES])
                 elif stype.startswith("array<array<"):

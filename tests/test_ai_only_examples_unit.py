@@ -36,7 +36,9 @@ EXAMPLES = [
         "np_clip",
         ["double", "double", "double"],
         "double",
-        "least(greatest(_udf_param_0, _udf_param_1), _udf_param_2)",
+        "CASE WHEN isnan(_udf_param_0) OR isnan(_udf_param_1) OR isnan(_udf_param_2) "
+        "THEN CAST('NaN' AS DOUBLE) "
+        "ELSE least(greatest(_udf_param_0, _udf_param_1), _udf_param_2) END",
         True,
     ),
     ("np_exp", "double", "double", "exp(_udf_param_0)", True),

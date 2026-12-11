@@ -50,6 +50,18 @@ BUILTIN_STRING_EXAMPLES: tuple[str, ...] = (
     "1_000",  # python int() accepts underscores; casts reject them
     "-5",  # sign: catches lpad-for-zfill rewrites ('0-5' vs '-05')
     "2147483648",  # past int32: try_cast(... as int) is NULL, python int() succeeds
+    # Tab, newline and NBSP around the text: python strip()/split() remove all
+    # three, SQL trim() none of them (and trim(BOTH ' \t\n\r\f\v' ...) not NBSP).
+    "\t a \n",
+    # A code point past U+FFFF: python len() / s[i] / s[::-1] count it once,
+    # Java String.length() / charAt / substring count two UTF-16 units.
+    "a\U0001f600b",
+    # Final sigma: python lower() gives 'οδος'; a Java UDF lowering one char
+    # at a time (Character.toLowerCase) gives 'οδοσ'. SPARK-59816.
+    "ΟΔΟΣ",
+    # python 'İ'.lower() is two code points ('i' + U+0307): lower() can grow a
+    # string, which per-char rewrites and length arithmetic miss.
+    "İ",
 )
 
 # Deterministic numerics always tried for numeric-typed params: sign mixes
@@ -77,10 +89,40 @@ BUILTIN_INT_EXAMPLES: tuple[int, ...] = (
     -(2**31),
 )
 BUILTIN_BOOL_EXAMPLES: tuple[bool, ...] = (True, False)
-# 1e37: python round(1e37) returns a 38-digit int no bigint column can hold --
-# out of contract for an `-> int` UDF, so verification skips the comparison
-# (a real python UDF execution would fail to fit the value into LongType too).
-BUILTIN_DOUBLE_EXAMPLES: tuple[float, ...] = (0.0, 1.0, -1.0, 0.5, 2.5, -2.5, 3.5, 1e16, 1e37)
+# Deterministic doubles always tried for double / float params. A float
+# column holds float32, so verify rounds these to float32 for it
+# (verify._double_examples_for): python must see what the column stores.
+BUILTIN_DOUBLE_EXAMPLES: tuple[float, ...] = (
+    0.0,
+    1.0,
+    -1.0,
+    # NaN: Spark orders NaN above +inf and calls NaN = NaN true, so `x > 0`,
+    # `a == b`, `a != b`, greatest/least and sort-based rewrites all disagree
+    # with python, where every NaN comparison but != is False (SPARK-58781,
+    # SPARK-59091, SPARK-61913). Early in the list: the capped cross-param
+    # combos reach (NaN, NaN) and (1.0, NaN).
+    float("nan"),
+    0.5,
+    2.5,  # banker's rounding: python round(2.5) is 2, Spark round is 3
+    -2.5,
+    3.5,
+    float("inf"),
+    float("-inf"),
+    -0.0,  # falsy, equal to 0.0, and str() spells the sign: '-0.0'
+    # Not exact in binary: float32 0.1 is 0.10000000149011612, so a rewrite
+    # left computing in float32 (x * x on a float column) drifts from python's
+    # double math (SPARK-59089); and 3 * 0.1 is 0.30000000000000004 in python
+    # but 0.3 with Spark's DECIMAL literal 0.1.
+    0.1,
+    1e16,
+    # 1e37: python round(1e37) returns a 38-digit int no bigint column can hold --
+    # out of contract for an `-> int` UDF, so verification skips the comparison
+    # (a real python UDF execution would fail to fit the value into LongType too).
+    1e37,
+    2.0**53,  # x + 1 == x: past here doubles skip odd integers
+    16777217.0,  # 2^24 + 1: exact as a double, rounds to 2^24 in float32
+    5e-324,  # smallest subnormal
+)
 
 # Small subset cross-combined across params for multi-param UDFs: the built-ins
 # above vary one param at a time (others NULL), so a pair like (valid

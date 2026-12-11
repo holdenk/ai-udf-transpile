@@ -91,7 +91,8 @@ EXAMPLES = [
         "tpcds_below_threshold",
         ["double", "double"],
         "boolean",
-        "CASE WHEN _udf_param_1 > 0 THEN _udf_param_0 <= 0.1 * _udf_param_1 END",
+        "CASE WHEN isnan(_udf_param_1) THEN false "
+        "WHEN _udf_param_1 > 0 THEN _udf_param_0 <= 0.1D * _udf_param_1 END",
     ),
     ("tpcds_trunc30", ["string"], "string", "substr(_udf_param_0, 1, 30)"),
     # More common real-world patterns
