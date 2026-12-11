@@ -354,6 +354,34 @@ def test_float_const_is_a_double_literal():
     assert _run(f, return_type="double") == "(_udf_param_0 * 0.1D)"
 
 
+def test_int_compared_past_2_53_uses_the_exact_integer():
+    # Spark rounds the bigint to double: 2^53 + 1 <=> 2^53.0D is true, and
+    # python's 2**53 + 1 == 2.0**53 is False. The integer literal is exact.
+    def eq(n: int) -> bool:
+        return n == 9007199254740992.0
+
+    def lt(n: int) -> bool:
+        return n < 9223372036854775808.0
+
+    assert _run(eq, return_type="boolean") == "(_udf_param_0 <=> 9007199254740992)"
+    # 2^63 is past bigint: Spark reads it as DECIMAL(19,0), still exact.
+    assert _run(lt, return_type="boolean") == "(_udf_param_0 < 9223372036854775808)"
+
+
+def test_double_compared_past_2_53_keeps_the_double_literal():
+    def eq(x: float) -> bool:
+        return x == 9007199254740992.0
+
+    def scale(n: int) -> float:
+        return n * 9007199254740992.0
+
+    assert _run(eq, input_types=["double"], return_type="boolean") == (
+        "((_udf_param_0 <=> 9007199254740992.0D) AND NOT isnan(_udf_param_0))"
+    )
+    # Arithmetic is python float math: the literal stays a double.
+    assert _run(scale, return_type="double") == "(_udf_param_0 * 9007199254740992.0D)"
+
+
 def test_finite_double_literal_needs_no_guard():
     def f(x: float) -> float:
         return x if x > 0.0 else 0.0

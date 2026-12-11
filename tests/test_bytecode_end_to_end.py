@@ -134,6 +134,10 @@ def _clamp_low(x: float) -> float:
     return x if x > 0.0 else 0.0
 
 
+def _is_2_53(n: int) -> bool:
+    return n == 9007199254740992.0
+
+
 @pytest.mark.parametrize(
     "func,input_types,rtype",
     [
@@ -143,6 +147,8 @@ def _clamp_low(x: float) -> float:
         (_differ, ["double", "double"], "boolean"),
         (_tenth, ["bigint"], "double"),
         (_clamp_low, ["double"], "double"),
+        # 2^53 + 1 is a built-in bigint: a double literal here says it equals 2^53.
+        (_is_2_53, ["bigint"], "boolean"),
     ],
     ids=lambda v: getattr(v, "__name__", None),
 )

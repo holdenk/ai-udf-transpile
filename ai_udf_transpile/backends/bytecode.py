@@ -384,6 +384,29 @@ def _may_be_nan(entry: _Entry) -> bool:
     return kind == "float" and not _FINITE_DOUBLE_LITERAL.fullmatch(sql)
 
 
+# Past 2^53 a double holds only integers, and Spark compares an integer with
+# a double by rounding the integer to double: 2^53 + 1 == 2^53.0 is true
+# there and False in python, which compares int and float exactly.
+_EXACT_DOUBLE_LIMIT = 2.0**53
+
+
+def _exact_for_integer_compare(literal: _Entry, other: _Entry) -> _Entry:
+    """A float literal compared with an integer operand, written so the
+    comparison stays exact: past 2^53 as the integer it is (a bigint, or a
+    DECIMAL(p, 0) up to 38 digits). Below 2^53, or past every DECIMAL, double
+    rounding cannot change the answer, so the double literal stays."""
+    sql, kind = literal
+    if kind != "float" or other[1] != "numeric" or not _FINITE_DOUBLE_LITERAL.fullmatch(sql):
+        return literal
+    value = float(sql[:-1])
+    if abs(value) < _EXACT_DOUBLE_LIMIT:
+        return literal
+    exact = str(int(value))
+    if len(exact.lstrip("-")) > 38:
+        return literal
+    return exact, "numeric"
+
+
 def _compare_sql(op: str, cmp: str, a: _Entry, b: _Entry) -> str:
     """`a op b` with python's NaN semantics.
 
@@ -391,6 +414,7 @@ def _compare_sql(op: str, cmp: str, a: _Entry, b: _Entry) -> str:
     with NaN is False except !=, which is True. NULL needs no care: isnan(NULL)
     is false, and python raises on None < x.
     """
+    a, b = _exact_for_integer_compare(a, b), _exact_for_integer_compare(b, a)
     a_sql, b_sql = a[0], b[0]
     nan_sides = [e[0] for e in (a, b) if _may_be_nan(e)]
     if op == "==":
