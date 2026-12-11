@@ -925,14 +925,16 @@ a reader that requires approval; it is copied locally as
 `awaiting_approval`, and approving it re-publishes it with the sign-off.
 Human rewrites (`register_impl`) and the deterministic `bytecode` backend
 are never gated. The CLI talks to the SQLite catalog; for `catalog=delta`,
-use `catalog.awaiting_approval()`, `catalog.approve(key, reviewer)`, and
-`catalog.reject(key, reviewer, reason)`, or `ai_udf_transpile.approve.review(catalog, reviewer=...)`.
+use `catalog.awaiting_approval()`, `catalog.approve(key, reviewer, expected_digest=...)`, and
+`catalog.reject(key, reviewer, reason, expected_digest=...)`, or `ai_udf_transpile.approve.review(catalog, reviewer=...)`.
 
-Approving and rejecting are pinned to what the reviewer saw only when you
-pass a digest; without one they act on the key alone. `--list` and the
+Approving and rejecting are pinned to what the reviewer saw. `--list` and the
 interactive view print a `digest` of the UDF and rewrite and the `tests` digest
 (the default `--scope tests` takes the `tests` one, `--scope code` the
-`digest` one), and the interactive loop pins them for you. In scripts:
+`digest` one), and the interactive loop pins them for you. The library calls
+`approve` and `reject` require the payload digest (a missing or empty
+`expected_digest` raises); `--approve`/`--reject` without `--digest` pin the
+row the CLI resolves. In scripts:
 
 ```bash
 # CLI: the 16 characters --list prints; refused if the row changed since

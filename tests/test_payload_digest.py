@@ -46,8 +46,39 @@ def test_swapped_payload_is_not_approved(tmp_path):
     assert row.status == AWAITING_APPROVAL and row.reviewed_by is None
     assert not cat.reject("k", "alice", "no", expected_digest=digest)
     assert cat.get("k").status == AWAITING_APPROVAL
-    # Without a digest the old key-only behavior stands.
-    assert cat.approve("k", "alice")
+
+
+@pytest.mark.parametrize("digest", [None, ""])
+def test_library_review_without_a_digest_is_refused(tmp_path, digest):
+    # Key-only approval signed off whatever payload sat on the row by then.
+    path = tmp_path / "c.sqlite"
+    cat = parked_row(path)
+    swap_payload(path)
+    wb = WritebackCatalog.__new__(WritebackCatalog)
+    wb._staging, wb._maybe_flush = cat, lambda: None
+    for catalog in (cat, wb):
+        with pytest.raises((ValueError, TypeError)):
+            catalog.approve("k", "alice", **({} if digest is None else {"expected_digest": digest}))
+        with pytest.raises((ValueError, TypeError)):
+            catalog.reject("k", "alice", "no", **({} if digest is None else {"expected_digest": digest}))
+    row = cat.get("k")
+    assert row.status == AWAITING_APPROVAL and row.reviewed_by is None
+
+
+def test_delta_review_without_a_digest_never_reaches_the_table():
+    from ai_udf_transpile.catalog import CacheRow
+    from ai_udf_transpile.catalog.delta import DeltaCatalog
+
+    sql: list[str] = []
+    cat = DeltaCatalog.__new__(DeltaCatalog)
+    cat.table = "t"
+    cat.spark = type("S", (), {"sql": lambda self, q: sql.append(q)})()
+    cat._select = lambda key: CacheRow(udf_key=key, status=AWAITING_APPROVAL)  # type: ignore[method-assign]
+    with pytest.raises(ValueError):
+        cat.approve("k", "alice", expected_digest="")
+    with pytest.raises(TypeError):
+        cat.reject("k", "alice", "no")  # type: ignore[call-arg]
+    assert sql == []
 
 
 def test_digest_check_on_a_row_no_longerparked_row(tmp_path):

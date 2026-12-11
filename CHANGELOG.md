@@ -16,12 +16,129 @@ two stay outside the test digest, like samples. Not done: `string_formats`,
 `structuredStrings` and `minStringEvidence` in the test spec (it would stale
 existing approvals, and `maxExamples` is outside it too).
 
+### Where the approval gate meets claim tokens and shared rows (2026-12-11)
+
+Annotating a parked or provisional row now drops its claim token, so the
+superseded attempt cannot fail the restarted row. A failed `register_impl`
+restores the row with its tests, so it is not parked for lack of a test
+digest. Only a code-scope reject remembers the payload in `rejected_digests`
+(a tests-scope reject says the tests are insufficient, not that the payload
+is bad). A shared-table row's `code_digest` is recomputed, never trusted, so
+it cannot ride another UDF's approvals. Not done: the shared table's review
+stamps and approval rows are still trusted (only the origin is not); the
+rejection memory keys on `payload_digest`, which includes tolerance and
+captures, so a shared row with the rejected SQL and another tolerance is not
+recognised as rejected; and `requeue` is still not fenced by the claim token.
+
 ### A parked row is served once its tests are approved (2026-12-11)
 
 A row in `awaiting_approval` is served at its next lookup once the current
 project's newest decision approves its current tests, however that decision
-arrived (review file, `merge_remote`, another process); before, only
+arrived (review file, `merge_remote`, another process; with write-back, at the
+next review sync); before, only
 `approve` released it. "Approval not required" does not release a parked row.
+
+### Benchmark harness (2026-12-10)
+
+`bench/` is a config-driven harness that runs the python, arrow, static, bytecode and replayed AI
+arms over the same seeded data with setup excluded, a per-query baseline subtracted and a plan
+check per arm. It reports coverage, speedup, slower-than-Python cases and time payback of the
+one-time rewrite cost. Code only: no results and no AI catalogs. See `bench/README.md`.
+### Serving honours `targets` (2026-12-10)
+
+The worker asked for and accepted only the kinds in `targets`, but serving
+took any cached row: the key has no kind, so a session pinned to `java_udf`
+was served a Catalyst rewrite another session had filled. A row this session
+would never serve now sends the UDF to a twin key, the way a Rust row a
+session cannot run already did: `spark_version` gains one `+no-<kind>` per
+excluded kind, in sorted order (`+no-rust` is the one-kind case, unchanged).
+The twin gets its own rewrite, and the worker offers it only the kinds its
+sessions serve. The other row is never touched: routing is decided on
+side-effect-free reads (the write-back table's row included) before lookup,
+which may park or re-queue a row. Provisional and awaiting-approval rows count
+too. A `gpu_kernel` row counts as `java_udf`, as in the worker.
+
+### Write-back readers agree on a key's newest row (2026-12-10)
+
+A reader picked a key's row from the shared table with `ORDER BY updated_at
+DESC LIMIT 1`, on one-second stamps. Two writers publishing in the same
+second tied, and which row a reader served depended on append order.
+Catalog stamps now carry microseconds (rows written before still sort
+correctly against them, and `parse_iso` reads both forms), and ties on
+`updated_at` break on `created_at`, then the payload columns, so every
+reader picks the same row. Writers with skewed clocks still order by their
+own clocks: a writer whose clock is behind can lose to an older row.
+
+### register_impl no longer overwrites rows it should leave alone (2026-12-10)
+
+`register_impl` replaced the catalog row in any status. If its reconstruction
+smoke test then failed, the rewrite that had been serving was gone: the key
+was left failed with nothing to serve. It also overwrote a row a worker was
+still transpiling, and re-registering the exact rewrite a reviewer had
+rejected, or that was awaiting approval, put it in service, since human rows
+are never gated. Now a failed smoke test puts the previous local success
+back, publish state included (a shared-table row is never copied in this
+way), and `register_impl` raises `ValueError` for a `running` or
+`provisional` row whose claim is younger than `claimTimeoutSeconds`, and for
+the same payload that is awaiting approval or was rejected (also after a
+retry cleared the review stamp, through `rejected_digests`). A different
+payload still replaces the row and clears its review. Catalogs gain
+`get_local()`, which never falls through to the shared table.
+
+### Library approve and reject require the reviewed digest (2026-12-10)
+
+The 2026-12-07 pin was opt-in: `catalog.approve(key, reviewer)` with no
+`expected_digest` still signed off whatever payload sat on the row by then,
+on SQLite, Delta and the write-back wrapper. `expected_digest` is now a
+required keyword on `approve` and `reject`, and an empty one raises
+`ValueError`. Breaking for key-only callers: pass `payload_digest(row)` of the
+row you reviewed. The CLI's `--approve`/`--reject` without `--digest` pin the
+row they resolve, so a payload swapped in after that is still refused.
+### A shared-table row cannot claim it needs no review (2026-12-10)
+
+`requireApproval` exempts rewrites with origin `human` or `bytecode`, and the
+write-back read trusted the origin stored on the shared-table row, then copied
+it into the local catalog. Anyone who could append to the shared table could
+write `origin='human'` and have an unreviewed rewrite served under
+`requireApproval=all`. A remote row with an exempt origin is now read as
+`writeback:human` (or `writeback:bytecode`): it is served only once reviewed
+or when no trigger applies, and the backfilled copy keeps that origin. Rows
+registered or translated locally stay exempt.
+### A rewrite rejected here stays rejected after a retry (2026-12-10)
+
+With a write-back table, a reader's rejection of a shared rewrite held only
+while its local row still carried that candidate and its review stamp. Once
+the cooldown let the UDF retry, a failed retry wrote its own candidate over
+the rejected one, and a passing retry cleared the stamp, so the next lookup
+served the rejected payload from the shared table again. `reject()` now also
+records the rejected payload's digest in a local `rejected_digests` column
+that retries leave alone, and the shared-table fallthrough refuses any row
+whose payload digest is in it.
+### A reclaimed worker attempt can no longer overwrite the next one (2026-12-10)
+
+`mark_success`, `mark_failed` and `promote_success` matched on `udf_key`
+alone, and `reclaim_stale` never stopped the attempt it reclaimed. So a late
+attempt could fail another worker's published success, put its payload on
+the other worker's row, or promote a payload it never smoke-tested.
+`claim()` now stamps a `claim_token` on the row and returns it (`None` when
+not claimed); the worker's writes require it, and reclaiming, failing,
+parking or promoting the row clears it. `promote_success` returns whether it
+promoted, and an attempt that was superseded neither publishes the row nor
+logs success. Calls without a token (`register_impl`) behave as before. A provisional SQLite row
+also restarts its claim clock, as Delta rows already did, so the smoke test
+is not reclaimed the moment verification ends.
+### Built-in examples mix NULLs and pair integer edges (2026-12-10)
+
+Verification accepted `_udf_param_1 <= _udf_param_0 AND _udf_param_0 <=
+_udf_param_1 + _udf_param_2` for `tpcds_in_quarter`, which is wrong twice: on
+`moy=0, start_moy=1, span=NULL` SQL's `false AND NULL` is `false` where Python
+returns `None`, and `start_moy + span` overflows bigint where Python's int does
+not. No built-in example reached either case: a row had one non-NULL param or
+none NULL, and the type's min and max sat last in each param's list, past the
+160-row cap for three bigints. Each param now also gets three rows with it
+`NULL` beside the first value combos of the others, ahead of the full combos,
+and the integer edges come first. Combos with fewer than two values (they
+repeat a one-param example) no longer spend the cap.
 
 ### ANSI mode is required, not just recommended (2026-12-10)
 

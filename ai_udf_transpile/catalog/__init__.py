@@ -57,21 +57,41 @@ def publish_verified(catalog: Any, udf_key: str) -> None:
         note(udf_key)
 
 
+def require_digest(expected_digest: str) -> None:
+    """A review must name the payload the reviewer saw: ``payload_digest(row)``."""
+    if not expected_digest:
+        raise ValueError("approve/reject need expected_digest=payload_digest(row) of the row you reviewed")
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Microseconds: write-back readers pick a key's newest row by updated_at,
+# and two rows stamped in the same second tied. Older rows have no
+# fraction; as strings they still sort before any later stamp, because the
+# first 19 characters differ unless the second is the same, and then the
+# shorter string sorts first.
+_ISO_FORMATS = ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S")
+
+
+def iso_format(value: datetime) -> str:
+    return value.strftime(_ISO_FORMATS[0])
+
+
 def iso_now() -> str:
-    return utc_now().strftime("%Y-%m-%dT%H:%M:%S")
+    return iso_format(utc_now())
 
 
 def parse_iso(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
-    try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+    for fmt in _ISO_FORMATS:
+        try:
+            return datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
 
 
 def dumps(value: Any) -> str:
@@ -138,6 +158,17 @@ class CacheRow:
     code_digest: str = ""
     test_digest: Optional[str] = None
     test_spec: dict[str, Any] = field(default_factory=dict)
+    # Local SQLite staging flag: the success passed every check and may be
+    # appended to the write-back table. Not a shared-table column.
+    publish_ready: bool = False
+    # Local SQLite only: payload_digest of every payload a reviewer here
+    # rejected. Kept across retries, unlike reviewed_*, so the shared table
+    # cannot serve a rejected payload back. Not a shared-table column.
+    rejected_digests: list[str] = field(default_factory=list)
+    # Set by claim(), cleared when the attempt ends or is reclaimed. Worker
+    # writes carry it, so an attempt that was reclaimed cannot touch the row
+    # a newer attempt owns. Not a shared-table column.
+    claim_token: Optional[str] = None
 
     def reconstructable(self) -> bool:
         if self.status != "success":
@@ -184,6 +215,10 @@ class CacheRow:
 class Catalog(Protocol):
     def get(self, udf_key: str) -> Optional[CacheRow]: ...
 
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
+        """This catalog's own row: never a shared-table row (``get`` may fall through)."""
+        ...
+
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]: ...
 
     def insert_pending(
@@ -200,7 +235,7 @@ class Catalog(Protocol):
         captures: dict[str, Any],
     ) -> None: ...
 
-    def claim(self, udf_key: str, backend: str) -> bool: ...
+    def claim(self, udf_key: str, backend: str) -> Optional[str]: ...
 
     def mark_success(
         self,
@@ -213,9 +248,10 @@ class Catalog(Protocol):
         tolerance: Optional[float] = None,
         test_digest: Optional[str] = None,
         test_spec: Optional[dict] = None,
+        claim_token: Optional[str] = None,
     ) -> None: ...
 
-    def promote_success(self, udf_key: str) -> None: ...
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool: ...
 
     def requeue(self, udf_key: str) -> None: ...
 
@@ -228,6 +264,7 @@ class Catalog(Protocol):
         model: Optional[str] = None,
         result: Optional[TranspileResult] = None,
         verification_failed: bool = False,
+        claim_token: Optional[str] = None,
     ) -> None: ...
 
     def upsert_success(
@@ -251,9 +288,11 @@ class Catalog(Protocol):
         reviewed_at: Optional[str] = None,
         test_digest: Optional[str] = None,
         test_spec: Optional[dict] = None,
+        publish_ready: bool = False,
+        written_back_at: Optional[str] = None,
     ) -> None: ...
 
-    def mark_awaiting_approval(self, udf_key: str) -> None: ...
+    def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None: ...
 
     def awaiting_approval(self) -> list[CacheRow]: ...
 
@@ -262,7 +301,7 @@ class Catalog(Protocol):
         udf_key: str,
         reviewer: str,
         *,
-        expected_digest: Optional[str] = None,
+        expected_digest: str,
         project: str = DEFAULT_PROJECT,
         reason: str = "",
     ) -> bool: ...
@@ -273,7 +312,7 @@ class Catalog(Protocol):
         reviewer: str,
         reason: str = "",
         *,
-        expected_digest: Optional[str] = None,
+        expected_digest: str,
         project: str = DEFAULT_PROJECT,
     ) -> bool: ...
 

@@ -8,6 +8,7 @@ import contextlib
 import functools
 import importlib
 import inspect
+import itertools
 import linecache
 import logging
 import math
@@ -1252,13 +1253,10 @@ def _int_examples_for(stype: str) -> list[int]:
     from ai_udf_transpile.sampling import BUILTIN_INT_EXAMPLES
 
     lo, hi = _INT_INPUT_RANGES[stype]
-    examples = [n for n in BUILTIN_INT_EXAMPLES if lo <= n <= hi]
-    # Each narrow type's own edges: where a rewrite's arithmetic overflows
-    # the input type (ANSI int + 1) but python's unbounded int does not.
-    for edge in (lo, hi):
-        if edge not in examples:
-            examples.append(edge)
-    return examples
+    # Each type's own edges: where a rewrite's arithmetic overflows the input
+    # type (ANSI int + 1) but python's unbounded int does not. First, so the
+    # capped cross-param combos reach edge pairs like (hi, hi) (start + span).
+    return [hi, lo] + [n for n in BUILTIN_INT_EXAMPLES if lo <= n <= hi and n not in (lo, hi)]
 
 
 def _decimal_examples_for(stype: str) -> list:
@@ -1885,6 +1883,8 @@ def _representable(value: Any, return_type: str) -> bool:
 
 
 _MAX_EXPLICIT_EXAMPLES = 160
+# Per param: rows with it NULL and the first value combos of the others.
+_PARTIAL_NULL_ROWS = 3
 
 
 def _diagonal_combos(sizes: list[int]) -> Iterator[tuple[int, ...]]:
@@ -2275,10 +2275,25 @@ def hypothesis_check(
                     per_param.append(list(BUILTIN_TIMESTAMP_EXAMPLES))
                 else:
                     per_param.append([None])
+            # NULL beside real values in other params: a rewrite whose 3VL
+            # differs from python's guards (false AND NULL is false; python
+            # returns None) only shows when some, not all, params are NULL.
+            # A few rows per param, ahead of the full combos so the cap keeps
+            # them, but few enough that it keeps those combos too.
+            for i in range(arity):
+                others = [p for j, p in enumerate(per_param) if j != i]
+                for combo in itertools.islice(_diagonal_combos([len(p) for p in others]), _PARTIAL_NULL_ROWS):
+                    picked = iter(p[idx] for p, idx in zip(others, combo))
+                    values = tuple(None if j == i else next(picked) for j in range(arity))
+                    if sum(v is not None for v in values) >= 2:
+                        examples.append(values)
             for combo in _diagonal_combos([len(p) for p in per_param]):
                 if len(examples) >= _MAX_EXPLICIT_EXAMPLES:
                     break
-                examples.append(tuple(per_param[i][idx] for i, idx in enumerate(combo)))
+                values = tuple(per_param[i][idx] for i, idx in enumerate(combo))
+                if sum(v is not None for v in values) < 2:
+                    continue  # one value: a one-param example above
+                examples.append(values)
         # Stacked @example runs the last one first: pinned rows go last (so first), spared by the cap.
         pinned = [tuple(r) for r in (annotations or {}).get("examples", [])]
         return [*examples[:_MAX_EXPLICIT_EXAMPLES], *reversed(pinned)]

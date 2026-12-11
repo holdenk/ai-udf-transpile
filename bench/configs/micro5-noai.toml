@@ -1,0 +1,25 @@
+# Five micro functions, no AI arms; local[N] (change N with --set spark.master="local[4]").
+# Spark comes from $SPARK_HOME (or --set spark.home="/path"); override anything with --set section.key=value.
+[spark]
+master = "local[8]"
+driver_memory = "8g"
+
+[data]
+rows = 10000000
+seed = 42
+int_dist = "uniform"
+null_fraction = 0.0
+string_len = 16
+
+[run]
+name = "micro5-noai"
+out_dir = "out"
+benches = ["micro"]
+functions = ["plus_one", "backwards", "zfill3", "edit_distance", "always_decline"]
+warmup = 3
+repeats = 5
+interleave = "round_robin"
+timeout_s = 1800
+
+[arms]
+list = ["python", "arrow", "static", "bytecode_sql", "bytecode_eval_java"]

@@ -16,6 +16,27 @@ KIND_BINARY = "binary"
 # a session that cannot run Rust gets when the main row's rewrite is Rust.
 # The worker never offers (or accepts) Rust for such a row.
 NO_RUST_SUFFIX = "+no-rust"
+# The general form: one "+no-<kind>" per kind a twin row's sessions do not
+# serve (Rust they cannot run, or a kind outside their targets), in sorted
+# order so every session excluding the same kinds builds the same key.
+_TWIN_PREFIX = "+no-"
+
+
+def twin_suffix(excluded: "frozenset[str] | set[str]") -> str:
+    return "".join(_TWIN_PREFIX + kind for kind in sorted(excluded))
+
+
+def excluded_kinds(spark_version: Optional[str]) -> frozenset[str]:
+    """The kinds a twin row's spark_version excludes; empty for a main row."""
+    out: set[str] = set()
+    version = spark_version or ""
+    while True:
+        head, sep, kind = version.rpartition(_TWIN_PREFIX)
+        if not sep or kind not in SERVABLE_KINDS:
+            return frozenset(out)
+        out.add(kind)
+        version = head
+
 
 V1_KINDS = frozenset({KIND_CATALYST, KIND_JAVA_UDF})
 # Served only when spark.sql.experimental.aiUdfTranspile.targets opts in: a

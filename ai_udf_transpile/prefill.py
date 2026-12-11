@@ -43,7 +43,6 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 from ai_udf_transpile import conf
 from ai_udf_transpile.catalog import HIT, MISS, CacheRow, dumps, infra_failure, iso_now, loads_list
 from ai_udf_transpile.extract import EXTRACTOR_VERSION, ExtractedUDF, extract_file
-from ai_udf_transpile.targets import NO_RUST_SUFFIX
 
 logger = logging.getLogger(__name__)
 
@@ -240,15 +239,12 @@ def _prefill_udf(
     queue_only: bool,
     verify_fn: Optional[Callable[..., tuple[bool, Optional[str]]]],
 ) -> UDFOutcome:
-    from ai_udf_transpile.transpiler import _rust_elsewhere
+    from ai_udf_transpile.transpiler import route_key
     from ai_udf_transpile.worker import process_row
 
-    # Same routing as the hook: a Rust row this session cannot serve sends the
-    # UDF to its +no-rust twin key, which gets its own SQL/Java rewrite.
-    peek = catalog.get(key)
-    if peek is not None and _rust_elsewhere(peek, spark):
-        spark_version += NO_RUST_SUFFIX
-        key = udf.key(spark_version)
+    # Same routing as the hook: a row this session would never serve (Rust it
+    # cannot run, a kind outside targets) sends the UDF to a twin key.
+    spark_version, key = route_key(catalog, spark, spark_version, udf.key)
 
     def outcome(name: str, detail: Optional[str] = None) -> UDFOutcome:
         return UDFOutcome(udf.path, udf.lineno, udf.name, key, name, detail)
@@ -277,9 +273,10 @@ def _prefill_udf(
         return outcome("in-flight", f"status={row.status}")
     if queue_only:
         return outcome("queued")
-    if not catalog.claim(key, getattr(backend, "name", "unknown")):
+    token = catalog.claim(key, getattr(backend, "name", "unknown"))
+    if not token:
         return outcome("in-flight", "claimed by another worker")
-    process_row(catalog, catalog.get(key) or row, backend, spark, verify_fn=verify_fn)
+    process_row(catalog, catalog.get(key) or row, backend, spark, verify_fn=verify_fn, claim_token=token)
     final = catalog.get(key)
     if final is not None and final.status == "success":
         return outcome("transpiled", f"{final.target_kind} via {final.origin}/{final.model or '?'}")

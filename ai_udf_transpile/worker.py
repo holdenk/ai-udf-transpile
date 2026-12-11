@@ -8,7 +8,6 @@ SQLite/Delta. Do not deploy a broker.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import logging
 import os
 import sys
@@ -27,8 +26,8 @@ from ai_udf_transpile.targets import (
     KIND_GPU_KERNEL,
     KIND_JAVA_UDF,
     KIND_RUST,
-    NO_RUST_SUFFIX,
     TranspileResult,
+    excluded_kinds,
 )
 from ai_udf_transpile.verify import (
     hypothesis_check,
@@ -67,7 +66,7 @@ def _reported_model(backend: Any) -> Optional[str]:
 
 
 def _no_rust_row(row: Any) -> bool:
-    return (getattr(row, "spark_version", "") or "").endswith(NO_RUST_SUFFIX)
+    return KIND_RUST in excluded_kinds(getattr(row, "spark_version", ""))
 
 
 def _rust_offered(spark: Any, input_types: list[str], return_type: str) -> bool:
@@ -104,9 +103,16 @@ def process_row(
     spark: Any = None,
     *,
     verify_fn: Optional[Callable[..., tuple[bool, Optional[str]]]] = None,
+    claim_token: Optional[str] = None,
 ) -> None:
-    """Run one claimed row to success or failed. Never leaves status=running."""
+    """Run one claimed row to success or failed. Never leaves status=running.
+
+    Writes carry the claim token (claim()'s return, else the row's): if this
+    attempt was reclaimed and the row handed to another worker, they change
+    nothing.
+    """
     key = row.udf_key
+    token = claim_token if claim_token is not None else row.claim_token
     verify_fn = verify_fn or hypothesis_check
     origin = getattr(backend, "name", "unknown")
     model: Optional[str] = None
@@ -130,7 +136,9 @@ def process_row(
         else:
             job = row.as_job()
             wanted = conf.get_csv(conf.TARGETS, spark, conf.DEFAULTS[conf.TARGETS])
-            job.targets = [k for k in job.targets if k in wanted]
+            # A twin row exists because its sessions do not serve these kinds.
+            excluded = excluded_kinds(row.spark_version)
+            job.targets = [k for k in job.targets if k in wanted and k not in excluded]
             if not _no_rust_row(row) and _rust_offered(spark, job.input_types, job.return_type):
                 job.targets = [*job.targets, KIND_RUST]
             if not job.targets:
@@ -163,7 +171,7 @@ def process_row(
             if origin != "manifest":
                 if verification_failed and origin != "human":  # a human payload is not an AI answer
                     kw["verification_failed"] = True
-                catalog.mark_failed(key, error, origin=origin, **kw)
+                catalog.mark_failed(key, error, origin=origin, claim_token=token, **kw)
                 return
             catalog.fail_seed(project, cdigest)
             process_row(catalog, row, backend, spark, verify_fn=verify_fn)  # now to the backend
@@ -259,6 +267,7 @@ def process_row(
                 tolerance=tolerance,
                 test_digest=tdigest,
                 test_spec=spec,
+                claim_token=token,
             )
             # The reconstruction hook reads the process-global catalog/session.
             # The standalone worker does not go through enable(), so pin both
@@ -273,11 +282,11 @@ def process_row(
                     set_catalog(catalog)
                     if spark is not None:
                         set_session(spark)
-            from ai_udf_transpile.transpiler import no_rust_routing
+            from ai_udf_transpile.transpiler import twin_routing
 
             # A twin row is reached through its twin key; without forcing it,
-            # a session that can run Rust would smoke-test the Rust row instead.
-            with no_rust_routing() if _no_rust_row(row) else contextlib.nullcontext():
+            # a session that serves the main row's kind would smoke-test that row.
+            with twin_routing(excluded_kinds(row.spark_version)):
                 smoke_err = sql_reconstruction_error(result) or smoke_test_reconstruction(
                     spark,
                     source_text=row.source_text,
@@ -293,7 +302,7 @@ def process_row(
             if fresh is not None and gate(fresh, spark, catalog) != SERVE:
                 # Passed every automated check, but requireApproval says a person
                 # in this project signs off first: not served, not published.
-                catalog.mark_awaiting_approval(key)
+                catalog.mark_awaiting_approval(key, claim_token=token)
                 logger.info(
                     "transpile awaiting approval key=%s origin=%s model=%s (%s); "
                     "review with python -m ai_udf_transpile.approve",
@@ -303,7 +312,11 @@ def process_row(
                     "; ".join(row_approval_reasons(fresh, spark)),
                 )
                 return
-            catalog.promote_success(key)
+            if not catalog.promote_success(key, claim_token=token):
+                # Reclaimed meanwhile: the row is another attempt's (or a
+                # register_impl's) now; publishing it is not this attempt's call.
+                logger.info("transpile attempt superseded key=%s; not promoted", key[:12])
+                return
             publish_verified(catalog, key)
             logger.info(
                 "transpile success key=%s origin=%s model=%s kind=%s",
@@ -319,7 +332,11 @@ def process_row(
         try:
             detected = getattr(exc, "model", None)
             catalog.mark_failed(
-                key, f"declined: {exc}", origin=origin, model=detected or _reported_model(backend)
+                key,
+                f"declined: {exc}",
+                origin=origin,
+                model=detected or _reported_model(backend),
+                claim_token=token,
             )
         except Exception:
             logger.exception("failed to mark declined row %s", key)
@@ -332,6 +349,7 @@ def process_row(
                 origin=origin,
                 model=model or _reported_model(backend),
                 result=result,  # e.g. the java UDF that failed to compile
+                claim_token=token,
             )
         except Exception:
             logger.exception("failed to mark error row %s", key)
@@ -370,10 +388,11 @@ def poll_once(
     row = catalog.oldest_pending()
     if row is None:
         return False
-    if not catalog.claim(row.udf_key, getattr(backend, "name", "unknown")):
+    token = catalog.claim(row.udf_key, getattr(backend, "name", "unknown"))
+    if not token:
         return False
     claimed = catalog.get(row.udf_key) or row
-    process_row(catalog, claimed, backend, spark, verify_fn=verify_fn)
+    process_row(catalog, claimed, backend, spark, verify_fn=verify_fn, claim_token=token)
     return True
 
 

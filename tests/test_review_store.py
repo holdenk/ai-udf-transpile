@@ -208,6 +208,9 @@ def test_reject_tests_fails_a_parked_row(tmp_path):
     failed = cat.get("k")
     assert failed.status == "failed" and failed.error == "rejected by reviewer bob: no nulls"
     assert failed.catalyst_sql, "the candidate is kept"
+    assert payload_digest(row) not in failed.rejected_digests, (
+        "tests insufficient: the payload is not condemned"
+    )
     [a] = cat.approvals_for(row.code_digest)
     assert (a.scope, a.decision, a.reason) == (SCOPE_TESTS, REJECT, "no nulls")
     assert decision_on(cat, row) == REJECT
@@ -216,7 +219,7 @@ def test_reject_tests_fails_a_parked_row(tmp_path):
 def test_code_scope_approve_stamps_the_row_and_records_why(tmp_path):
     cat = parked(tmp_path / "c.sqlite")
     row = cat.get("k")
-    assert cat.approve("k", "alice", project="etl", reason="reads fine")
+    assert cat.approve("k", "alice", expected_digest=payload_digest(row), project="etl", reason="reads fine")
     assert (cat.get("k").reviewed_by, cat.get("k").status) == ("alice", "success")
     assert cat.get("k").reviewed_at
     [a] = cat.approvals_for(row.code_digest)
@@ -230,10 +233,11 @@ def test_code_scope_reject_records_and_failed_review_records_nothing(tmp_path):
     row = cat.get("k")
     assert not cat.reject("k", "bob", "x", expected_digest="0" * 64)
     assert cat.approvals_for(row.code_digest) == []
-    assert cat.reject("k", "bob", "wrong", project="etl")
+    assert cat.reject("k", "bob", "wrong", expected_digest=payload_digest(row), project="etl")
     [a] = cat.approvals_for(row.code_digest)
     assert (a.scope, a.decision, a.reason, a.project) == (SCOPE_CODE, REJECT, "wrong", "etl")
-    assert not cat.reject("k", "bob"), "already failed: no second record"
+    assert payload_digest(row) in cat.get("k").rejected_digests
+    assert not cat.reject("k", "bob", expected_digest=payload_digest(row)), "already failed: no second record"
     assert len(cat.approvals_for(row.code_digest)) == 1
 
 
@@ -517,7 +521,8 @@ def test_delta_lists_counts_and_has_no_review_records():
     cat.table, cat.spark = "t", Spark()
     assert cat.status_counts() == {"success": 3, "failed": 1}
     [row] = cat.list_rows("failed", limit=7)
-    assert (row.udf_key, row.test_digest, row.code_digest, row.test_spec) == ("k", "t", "c", {})
+    assert (row.udf_key, row.test_digest, row.test_spec) == ("k", "t", {})
+    assert row.code_digest != "c", "the stored digest is not trusted: it is recomputed from the row"
     assert "WHERE status = 'failed'" in queries[-1] and "LIMIT 7" in queries[-1]
     cat.list_rows()
     assert "WHERE" not in queries[-1]
@@ -536,3 +541,33 @@ def test_delta_fills_the_code_digest_it_does_not_store():
 
     row = _row_from_spark({"udf_key": "k", "source_text": "def f(x): return x", "param_names": '["x"]'})
     assert row.code_digest == review.row_code_digest(row) and row.test_digest is None
+
+
+def test_a_shared_row_cannot_carry_another_udfs_code_digest():
+    from ai_udf_transpile.catalog.delta import _row_from_spark
+    from ai_udf_transpile.review import row_code_digest
+
+    row = _row_from_spark(
+        {"udf_key": "k", "source_text": "def f(x): return x", "param_names": '["x"]', "code_digest": "forged"}
+    )
+    assert row.code_digest != "forged" and row.code_digest == row_code_digest(row)
+
+
+def test_annotating_a_provisional_row_drops_the_old_attempts_claim(tmp_path):
+    cat = parked(tmp_path / "c.sqlite")
+    cat._conn.execute("UPDATE cache SET status = 'provisional', claim_token = 'old' WHERE udf_key = 'k'")
+    cat.set_annotations("default", cat.get("k").code_digest, {"params": {}}, "carol")
+    row = cat.get("k")
+    assert row.status == "pending" and row.claim_token is None
+
+
+def test_restoring_a_row_keeps_its_approved_tests(tmp_path):
+    from ai_udf_transpile import _restore_success
+
+    cat = parked(tmp_path / "c.sqlite")
+    assert review_tests(cat, "k", APPROVE)
+    before = cat.get("k")
+    _restore_success(cat, before)
+    after = cat.get("k")
+    assert (after.test_digest, after.test_spec) == (before.test_digest, before.test_spec)
+    assert after.test_digest and gate(after, None, cat) == SERVE

@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
@@ -19,13 +20,16 @@ from ai_udf_transpile.catalog import (
     CacheRow,
     dumps,
     failure_retry_blocked,
+    iso_format,
     iso_now,
     loads_dict,
     loads_list,
     payload_digest,
     provisional_visible,
     rejection_error,
+    require_digest,
     tolerance_serves,
+    utc_now,
 )
 from ai_udf_transpile.review import (
     APPROVE,
@@ -71,7 +75,9 @@ CREATE TABLE IF NOT EXISTS cache (
     failed_at TEXT,
     claimed_at TEXT,
     created_at TEXT,
-    updated_at TEXT
+    updated_at TEXT,
+    rejected_digests TEXT,
+    claim_token TEXT
 )
 """
 
@@ -205,14 +211,24 @@ def _row_from_sql(raw: sqlite3.Row) -> CacheRow:
         created_at=raw["created_at"],
         updated_at=raw["updated_at"],
         written_back_at=raw["written_back_at"] if "written_back_at" in keys else None,
+        publish_ready=bool(raw["publish_ready"]) if "publish_ready" in keys else False,
         reviewed_by=raw["reviewed_by"] if "reviewed_by" in keys else None,
         reviewed_at=raw["reviewed_at"] if "reviewed_at" in keys else None,
         code_digest=(raw["code_digest"] if "code_digest" in keys else None) or "",
         test_digest=raw["test_digest"] if "test_digest" in keys else None,
         test_spec=loads_dict(raw["test_spec_json"]) if "test_spec_json" in keys else {},
+        rejected_digests=loads_list(raw["rejected_digests"]) if "rejected_digests" in keys else [],
+        claim_token=raw["claim_token"] if "claim_token" in keys else None,
     )
     row.code_digest = row.code_digest or row_code_digest(row)
     return row
+
+
+def _owned(claim_token: Optional[str]) -> tuple[str, tuple]:
+    """WHERE suffix for a worker write: only while its claim still holds the row."""
+    if claim_token is None:
+        return "", ()
+    return " AND claim_token = ?", (claim_token,)
 
 
 class SqliteCatalog:
@@ -271,6 +287,10 @@ class SqliteCatalog:
                 "UPDATE cache SET code_digest = ? WHERE udf_key = ?",
                 [(r.code_digest, r.udf_key) for r in map(_row_from_sql, todo)],
             )
+            if "rejected_digests" not in cols:
+                self._conn.execute("ALTER TABLE cache ADD COLUMN rejected_digests TEXT")
+            if "claim_token" not in cols:
+                self._conn.execute("ALTER TABLE cache ADD COLUMN claim_token TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -284,6 +304,9 @@ class SqliteCatalog:
     def get(self, udf_key: str) -> Optional[CacheRow]:
         with self._lock:
             return self._fetch(udf_key)
+
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
+        return self.get(udf_key)
 
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]:
         from ai_udf_transpile.approval import PARK, SERVE, STALE, gate
@@ -373,8 +396,10 @@ class SqliteCatalog:
                 ),
             )
 
-    def claim(self, udf_key: str, backend: str) -> bool:
+    def claim(self, udf_key: str, backend: str) -> Optional[str]:
+        """CAS a pending row to running; the attempt's claim token, or None if not claimed."""
         now = iso_now()
+        token = uuid.uuid4().hex
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -385,13 +410,14 @@ class SqliteCatalog:
                         claimed_at = ?,
                         backend = ?,
                         attempt_count = attempt_count + 1,
+                        claim_token = ?,
                         updated_at = ?
                     WHERE udf_key = ? AND status = 'pending'
                     """,
-                    (now, backend, now, udf_key),
+                    (now, backend, token, now, udf_key),
                 )
                 self._conn.execute("COMMIT")
-                return cur.rowcount == 1
+                return token if cur.rowcount == 1 else None
             except Exception:
                 try:
                     self._conn.execute("ROLLBACK")
@@ -410,10 +436,14 @@ class SqliteCatalog:
         tolerance: Optional[float] = None,
         test_digest: Optional[str] = None,
         test_spec: Optional[dict] = None,
+        claim_token: Optional[str] = None,
     ) -> None:
         now = iso_now()
         # Hidden until promote_success: lookup on other threads keeps the Python UDF.
         status = "success" if visible else "provisional"
+        owned, owned_args = _owned(claim_token)
+        # A provisional row restarts its claim clock (as in Delta): kept from
+        # claim(), a slow verify left the smoke test no time before reclaim.
         with self._lock:
             self._conn.execute(
                 """
@@ -437,10 +467,11 @@ class SqliteCatalog:
                     written_back_at = NULL,
                     reviewed_by = NULL,
                     reviewed_at = NULL,
-                    claimed_at = CASE WHEN ? THEN NULL ELSE COALESCE(claimed_at, ?) END,
+                    claimed_at = CASE WHEN ? THEN NULL ELSE ? END,
+                    claim_token = CASE WHEN ? THEN NULL ELSE claim_token END,
                     updated_at = ?
-                WHERE udf_key = ?
-                """,
+                WHERE udf_key = ?"""
+                + owned,
                 (
                     status,
                     result.kind,
@@ -457,22 +488,27 @@ class SqliteCatalog:
                     dumps(test_spec) if test_spec else None,
                     1 if visible else 0,
                     now,
+                    1 if visible else 0,
                     now,
                     udf_key,
+                    *owned_args,
                 ),
             )
 
-    def promote_success(self, udf_key: str) -> None:
-        """Make a provisional row visible. No-op unless status is provisional."""
+    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool:
+        """Make a provisional row visible. No-op (False) unless status is provisional
+        and, with a token, the claim still holds the row."""
         now = iso_now()
+        owned, owned_args = _owned(claim_token)
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
-                UPDATE cache SET status = 'success', claimed_at = NULL, updated_at = ?
-                WHERE udf_key = ? AND status = 'provisional'
-                """,
-                (now, udf_key),
+                UPDATE cache SET status = 'success', claimed_at = NULL, claim_token = NULL, updated_at = ?
+                WHERE udf_key = ? AND status = 'provisional'"""
+                + owned,
+                (now, udf_key, *owned_args),
             )
+            return cur.rowcount == 1
 
     def requeue(self, udf_key: str) -> None:
         """Back to pending: a worker's result was verified against tests that changed under it."""
@@ -502,12 +538,14 @@ class SqliteCatalog:
         model: Optional[str] = None,
         result: Optional[TranspileResult] = None,
         verification_failed: bool = False,
+        claim_token: Optional[str] = None,
     ) -> None:
         """Failed rows keep the rejected candidate: a decline produced nothing,
         but a rewrite that failed Hypothesis is half the story.
 
         ``verification_failed`` counts it in ``verification_retries``."""
         now = iso_now()
+        owned, owned_args = _owned(claim_token)
         with self._lock:
             self._conn.execute(
                 """
@@ -516,6 +554,7 @@ class SqliteCatalog:
                     error = ?,
                     failed_at = ?,
                     claimed_at = NULL,
+                    claim_token = NULL,
                     hypothesis_passed = 0,
                     publish_ready = 0,
                     verification_retries = verification_retries + ?,
@@ -526,8 +565,8 @@ class SqliteCatalog:
                     impl_source = COALESCE(?, impl_source),
                     impl_class = COALESCE(?, impl_class),
                     updated_at = ?
-                WHERE udf_key = ?
-                """,
+                WHERE udf_key = ?"""
+                + owned,
                 (
                     error,
                     now,
@@ -540,6 +579,7 @@ class SqliteCatalog:
                     result.class_name if result else None,
                     now,
                     udf_key,
+                    *owned_args,
                 ),
             )
 
@@ -564,7 +604,11 @@ class SqliteCatalog:
         reviewed_at: Optional[str] = None,
         test_digest: Optional[str] = None,
         test_spec: Optional[dict] = None,
+        publish_ready: bool = False,
+        written_back_at: Optional[str] = None,
     ) -> None:
+        """``publish_ready`` / ``written_back_at`` are for putting a row back as it
+        was; a new payload is neither checked for publishing nor published."""
         if not return_type or not input_types:
             raise ValueError("upsert_success requires known types")
         now = iso_now()
@@ -580,9 +624,11 @@ class SqliteCatalog:
                     status, target_kind, catalyst_sql, impl_source, impl_class,
                     impl_entry, impl_binary, origin, model, hypothesis_passed, tolerance,
                     reviewed_by, reviewed_at, code_digest, test_digest, test_spec_json,
-                    attempt_count, claimed_at, created_at, updated_at
+                    attempt_count, claimed_at, created_at, updated_at,
+                    publish_ready, written_back_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    0, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(udf_key) DO UPDATE SET
                     source_text = excluded.source_text,
@@ -611,9 +657,10 @@ class SqliteCatalog:
                     test_spec_json = excluded.test_spec_json,
                     error = NULL,
                     failed_at = NULL,
-                    publish_ready = 0,
-                    written_back_at = NULL,
+                    publish_ready = excluded.publish_ready,
+                    written_back_at = excluded.written_back_at,
                     claimed_at = excluded.claimed_at,
+                    claim_token = NULL,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -645,17 +692,22 @@ class SqliteCatalog:
                     claimed,
                     now,
                     now,
+                    1 if publish_ready else 0,
+                    written_back_at,
                 ),
             )
 
     # -- manual approval ---------------------------------------------------
 
-    def _park_for_approval(self, udf_key: str, *, from_status: str) -> None:
+    def _park_for_approval(
+        self, udf_key: str, *, from_status: str, claim_token: Optional[str] = None
+    ) -> None:
         now = iso_now()
+        owned, owned_args = _owned(claim_token)
         self._conn.execute(
-            "UPDATE cache SET status = ?, claimed_at = NULL, publish_ready = 0, updated_at = ? "
-            "WHERE udf_key = ? AND status = ?",
-            (AWAITING_APPROVAL, now, udf_key, from_status),
+            "UPDATE cache SET status = ?, claimed_at = NULL, claim_token = NULL, publish_ready = 0, "
+            "updated_at = ? WHERE udf_key = ? AND status = ?" + owned,
+            (AWAITING_APPROVAL, now, udf_key, from_status, *owned_args),
         )
 
     def _release_parked(self, row: CacheRow, spark: Any) -> Optional[CacheRow]:
@@ -687,11 +739,11 @@ class SqliteCatalog:
             logger.info("served parked row %s: this project approved its tests", row.udf_key[:12])
             return self._fetch(row.udf_key)
 
-    def mark_awaiting_approval(self, udf_key: str) -> None:
+    def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
         """Park a verified rewrite for review. Accepts provisional (worker) or success rows."""
         with self._lock:
-            self._park_for_approval(udf_key, from_status="provisional")
-            self._park_for_approval(udf_key, from_status="success")
+            self._park_for_approval(udf_key, from_status="provisional", claim_token=claim_token)
+            self._park_for_approval(udf_key, from_status="success", claim_token=claim_token)
 
     def awaiting_approval(self) -> list[CacheRow]:
         with self._lock:
@@ -737,7 +789,17 @@ class SqliteCatalog:
                 WHERE udf_key = ? AND status = ?
                 """
             args = (rejection_error(reviewer, reason), now, *who, now, udf_key, AWAITING_APPROVAL)
-        return self._conn.execute(sql, args).rowcount == 1
+        row = self._fetch(udf_key) if decision == REJECT else None
+        ok = self._conn.execute(sql, args).rowcount == 1
+        if ok and row is not None and stamp:
+            # Code scope only: "these tests are insufficient" says nothing against the payload.
+            # Outlives retries: a retry's candidate replaces the payload and the review
+            # stamp, but this payload stays rejected (the shared table cannot re-serve it).
+            digests = list(dict.fromkeys([*row.rejected_digests, payload_digest(row)]))
+            self._conn.execute(
+                "UPDATE cache SET rejected_digests = ? WHERE udf_key = ?", (dumps(digests), udf_key)
+            )
+        return ok
 
     def _record_decision(
         self, row: CacheRow, project: str, scope: str, decision: str, reviewer: str, reason: str
@@ -763,15 +825,16 @@ class SqliteCatalog:
         decision: str,
         reviewer: str,
         reason: str,
-        expected_digest: Optional[str],
+        expected_digest: str,
         project: str,
     ) -> bool:
-        """Code-scope review; with a digest, only if the row still has the payload the reviewer saw."""
+        """Code-scope review, only if the row still has the payload the reviewer saw."""
+        require_digest(expected_digest)
         with self._immediate():
             row = self._fetch(udf_key)
-            ok = (
-                expected_digest is None or (row is not None and payload_digest(row) == expected_digest)
-            ) and self._apply(udf_key, decision, reviewer, reason, stamp=True)
+            ok = (row is not None and payload_digest(row) == expected_digest) and self._apply(
+                udf_key, decision, reviewer, reason, stamp=True
+            )
             if ok and row is not None:
                 self._record_decision(row, project, SCOPE_CODE, decision, reviewer, reason)
             return ok
@@ -781,7 +844,7 @@ class SqliteCatalog:
         udf_key: str,
         reviewer: str,
         *,
-        expected_digest: Optional[str] = None,
+        expected_digest: str,
         project: str = DEFAULT_PROJECT,
         reason: str = "",
     ) -> bool:
@@ -794,7 +857,7 @@ class SqliteCatalog:
         reviewer: str,
         reason: str = "",
         *,
-        expected_digest: Optional[str] = None,
+        expected_digest: str,
         project: str = DEFAULT_PROJECT,
     ) -> bool:
         """Fail a parked rewrite (candidate kept). The normal cooldown/maxRetries apply."""
@@ -885,7 +948,7 @@ class SqliteCatalog:
             )
             self._conn.execute(
                 "UPDATE cache SET status = 'pending', attempt_count = 0, verification_retries = 0, "
-                "claimed_at = NULL, error = NULL, "
+                "claimed_at = NULL, claim_token = NULL, error = NULL, "
                 "publish_ready = 0, test_digest = NULL, test_spec_json = NULL, updated_at = ? "
                 "WHERE code_digest = ? AND status IN (?, 'provisional')",
                 (iso_now(), code_digest, AWAITING_APPROVAL),
@@ -986,17 +1049,15 @@ class SqliteCatalog:
                 )
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int:
-        from datetime import datetime, timedelta, timezone
+        from datetime import timedelta
 
-        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=timeout_seconds)).strftime(
-            "%Y-%m-%dT%H:%M:%S"
-        )
+        cutoff = iso_format(utc_now() - timedelta(seconds=timeout_seconds))
         now = iso_now()
         with self._lock:
             pending = self._conn.execute(
                 """
                 UPDATE cache
-                SET status = 'pending', claimed_at = NULL, updated_at = ?
+                SET status = 'pending', claimed_at = NULL, claim_token = NULL, updated_at = ?
                 WHERE status IN ('running', 'provisional')
                   AND (claimed_at IS NULL OR claimed_at < ?)
                   AND attempt_count < ?
@@ -1006,7 +1067,7 @@ class SqliteCatalog:
             failed = self._conn.execute(
                 """
                 UPDATE cache
-                SET status = 'failed', failed_at = ?, claimed_at = NULL, updated_at = ?,
+                SET status = 'failed', failed_at = ?, claimed_at = NULL, claim_token = NULL, updated_at = ?,
                     error = COALESCE(error, 'stale running claim exhausted retries')
                 WHERE status IN ('running', 'provisional')
                   AND (claimed_at IS NULL OR claimed_at < ?)

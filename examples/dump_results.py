@@ -45,7 +45,7 @@ from ai_udf_transpile.backends.bytecode_eval import emit_java_eval_source  # noq
 from ai_udf_transpile.catalog import CacheRow, infra_failure  # noqa: E402
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog, _row_from_sql  # noqa: E402
 from ai_udf_transpile.sandbox import make_sandbox  # noqa: E402
-from ai_udf_transpile.targets import KIND_GPU_KERNEL, KIND_JAVA_UDF, KIND_RUST, NO_RUST_SUFFIX  # noqa: E402
+from ai_udf_transpile.targets import KIND_GPU_KERNEL, KIND_JAVA_UDF, KIND_RUST, excluded_kinds  # noqa: E402
 
 TRANSPILE_CONF = "spark.sql.experimental.optimizer.transpilePyUDFs"
 PY_TRANSPLIERS_CONF = "spark.sql.experimental.optimizer.pyTranspilers"
@@ -384,10 +384,12 @@ def dump(
             name = _function_name(row.source_text) or row.udf_key[:12]
             p = _perf_for(perf, name, row.udf_key)
             title = name
-            if (row.spark_version or "").endswith(NO_RUST_SUFFIX):
-                # The rewrite a session that cannot run Rust got for a UDF
-                # whose main row is Rust: same source, its own key.
-                title = f"{name} (no-Rust twin)"
+            excluded = excluded_kinds(row.spark_version)
+            if excluded:
+                # The rewrite a session that does not serve the main row's kind
+                # (Rust it cannot run, a kind outside its targets) got: same
+                # source, its own key.
+                title = f"{name} (twin without {', '.join(sorted(excluded))})"
             head = [f"- **types**: {', '.join(row.input_types)} -> {row.return_type}"]
             if p.get("top"):
                 head.append(p["top"])
@@ -445,11 +447,12 @@ def _load_targets(targets_dir: str) -> dict[str, dict[str, tuple[CacheRow, dict[
         if csv_path.exists():
             with open(csv_path, newline="", encoding="utf-8") as f:
                 bench = {r["udf_key"]: r for r in csv.DictReader(f)}
-        # bench_catalog's Comet session queues "+no-rust" twins for misses; not a UDF of its own.
+        # Twin rows (bench_catalog's Comet session queues "+no-rust" ones for
+        # misses) are not UDFs of their own.
         out[kind] = {
             r.udf_key: (r, bench.get(r.udf_key, {}))
             for r in _all_rows(SqliteCatalog(path))
-            if not r.spark_version.endswith(NO_RUST_SUFFIX)
+            if not excluded_kinds(r.spark_version)
         }
     return out
 

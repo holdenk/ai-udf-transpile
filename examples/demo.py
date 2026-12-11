@@ -463,8 +463,8 @@ def main() -> int:
     bw = wait_transpiled("bw not transpiled", backwards, StringType())
     conf.set_value(conf.TARGETS, conf.DEFAULTS[conf.TARGETS], spark)
     bw_rows = [r[0] for r in names.select(bw("name")).collect()]
-    # Labeled by what was served, not by the targets conf: the cache key has
-    # no kind, so an earlier run may have left a SQL rewrite for backwards.
+    # Labeled by what was served. On a reused catalog an earlier SQL rewrite
+    # of backwards keeps the main key; this block gets its own Java twin.
     bw_kind = _KIND_LABELS.get(served_kind(bw) or "", "not served")
     print(f"backwards: transpiled={bool(bw.transpiled)} results={bw_rows} ({bw_kind} from cache)")
 

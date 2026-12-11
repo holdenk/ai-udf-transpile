@@ -494,8 +494,9 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
                     )
                     status = 1
                     continue
-                # A digest fetched just now proves nothing; tests scope pins its own digest.
-                pin = digest if args.digest is not None and args.scope == SCOPE_CODE else None
+                # Without --digest the operator named only the key: pin the row resolved here, so a
+                # payload swapped since is still refused. Tests scope pins its own digest.
+                pin = digest if args.scope == SCOPE_CODE else None
                 ok = decide(
                     catalog,
                     row.udf_key,

@@ -1,0 +1,28 @@
+# Micro functions on a standalone master (separate executor JVMs); start it with scripts/run_standalone.sh.
+# Spark comes from $SPARK_HOME (or --set spark.home="/path"); override anything with --set section.key=value.
+[spark]
+master = "standalone"
+executors = 2
+executor_cores = 2
+executor_memory = "4g"
+driver_memory = "8g"
+
+[data]
+rows = 10000000
+seed = 42
+int_dist = "uniform"
+null_fraction = 0.0
+string_len = 16
+
+[run]
+name = "standalone-noai"
+out_dir = "out"
+benches = ["micro"]
+functions = ["plus_one", "backwards", "zfill3", "edit_distance", "always_decline"]
+warmup = 3
+repeats = 5
+interleave = "round_robin"
+timeout_s = 1800
+
+[arms]
+list = ["python", "static", "bytecode_sql"]
