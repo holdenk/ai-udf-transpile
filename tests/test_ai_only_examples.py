@@ -25,14 +25,12 @@ PY_TRANSPLIERS_CONF = "spark.sql.experimental.optimizer.pyTranspilers"
 #   title_case   initcap disagrees on apostrophes (word boundary differs)
 #   trim_ws      Python strip() handles more whitespace (e.g. \x1d) than Spark trim
 #   np_log/log10  log of <=0 diverges: numpy nan vs Spark NULL
-#   np_sqrt       nan != nan in IEEE 754 comparison
 #   np_exp        numpy vs Spark float precision mismatch
 #   to_iso_date   datetime input type not handled by the transpile hook
 HYPOTHESIS_OK = [
     e
     for e in EXAMPLES
-    if e[0]
-    not in ("title_case", "trim_whitespace", "np_log", "math_log10", "np_sqrt", "np_exp", "to_iso_date")
+    if e[0] not in ("title_case", "trim_whitespace", "np_log", "math_log10", "np_exp", "to_iso_date")
 ]
 
 

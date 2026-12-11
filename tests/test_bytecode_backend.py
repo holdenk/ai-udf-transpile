@@ -283,7 +283,103 @@ def test_nan_float_const_emits_cast():
     code = compile("def _f(): pass", "<t>", "exec")
     sql, kind = _Evaluator([], code, [])._const_sql(float("nan"))
     assert sql == "cast('NaN' as double)"
-    assert kind == "numeric"
+    assert kind == "float"
+
+
+# --- doubles: NaN and literals (SPARK-58781, SPARK-59091) ---
+#
+# Spark orders NaN above +inf and calls NaN = NaN true; python says every NaN
+# comparison but != is False. tests/test_bytecode_end_to_end.py runs these
+# shapes through the differential gate, which now draws NaN on every run.
+
+
+def test_double_ordering_guards_nan():
+    def f(x: float) -> bool:
+        return x > 0
+
+    assert _run(f, input_types=["double"], return_type="boolean") == (
+        "(NOT isnan(_udf_param_0) AND _udf_param_0 > 0)"
+    )
+
+
+def test_double_ordering_guards_each_nan_side():
+    def f(x: float, y: float) -> bool:
+        return x <= y
+
+    assert _run(f, input_types=["double", "double"], return_type="boolean") == (
+        "(NOT isnan(_udf_param_0) AND NOT isnan(_udf_param_1) AND _udf_param_0 <= _udf_param_1)"
+    )
+
+
+def test_double_equality_is_false_for_nan():
+    def f(a: float, b: float) -> bool:
+        return a == b
+
+    assert _run(f, input_types=["double", "double"], return_type="boolean") == (
+        "((_udf_param_0 <=> _udf_param_1) AND NOT isnan(_udf_param_0))"
+    )
+
+
+def test_double_inequality_is_true_for_nan():
+    def f(a: float, b: float) -> bool:
+        return a != b
+
+    assert _run(f, input_types=["double", "double"], return_type="boolean") == (
+        "((NOT (_udf_param_0 <=> _udf_param_1)) OR isnan(_udf_param_0))"
+    )
+
+
+def test_int_and_double_compare_guards_the_double():
+    def f(n: int, x: float) -> bool:
+        return n == x
+
+    assert _run(f, input_types=["bigint", "double"], return_type="boolean") == (
+        "((_udf_param_0 <=> _udf_param_1) AND NOT isnan(_udf_param_1))"
+    )
+
+
+def test_int_compares_stay_unguarded():
+    def f(x: int) -> bool:
+        return x > 0
+
+    assert _run(f, return_type="boolean") == "(_udf_param_0 > 0)"
+
+
+def test_float_const_is_a_double_literal():
+    # A bare 0.1 is DECIMAL(1,1) in Spark: n * 0.1 would be 0.3 for n = 3,
+    # where python gives 0.30000000000000004.
+    def f(n: int) -> float:
+        return n * 0.1
+
+    assert _run(f, return_type="double") == "(_udf_param_0 * 0.1D)"
+
+
+def test_finite_double_literal_needs_no_guard():
+    def f(x: float) -> float:
+        return x if x > 0.0 else 0.0
+
+    assert _run(f, input_types=["double"], return_type="double") == (
+        "CASE WHEN (NOT isnan(_udf_param_0) AND _udf_param_0 > 0.0D) THEN _udf_param_0 ELSE 0.0D END"
+    )
+
+
+def test_double_arithmetic_carries_nan():
+    # inf - inf is NaN: arithmetic over a double stays guarded.
+    def f(x: float, y: float) -> bool:
+        return x - y < 1
+
+    sql = _run(f, input_types=["double", "double"], return_type="boolean")
+    assert sql == "(NOT isnan((_udf_param_0 - _udf_param_1)) AND (_udf_param_0 - _udf_param_1) < 1)"
+
+
+def test_double_truthiness_needs_no_guard():
+    # bool(nan) is True and NaN <> 0 is true in Spark.
+    def f(x: float) -> int:
+        return 1 if x else 0
+
+    sql = _run(f, input_types=["double"], return_type="bigint")
+    assert "isnan" not in sql
+    assert "_udf_param_0 IS NOT NULL AND _udf_param_0 <> 0" in sql
 
 
 # --- declines ---

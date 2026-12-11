@@ -108,3 +108,72 @@ def test_mod_bucket_hypothesis_verified(spark, sqlite_path):
     )
     assert ok, f"bytecode mod_bucket SQL failed Hypothesis: {err}"
     shutdown()
+
+
+def _above(x: float) -> bool:
+    return x > 0
+
+
+def _at_most(x: float, y: float) -> bool:
+    return x <= y
+
+
+def _same(a: float, b: float) -> bool:
+    return a == b
+
+
+def _differ(a: float, b: float) -> bool:
+    return a != b
+
+
+def _tenth(n: int) -> float:
+    return n * 0.1
+
+
+def _clamp_low(x: float) -> float:
+    return x if x > 0.0 else 0.0
+
+
+@pytest.mark.parametrize(
+    "func,input_types,rtype",
+    [
+        (_above, ["double"], "boolean"),
+        (_at_most, ["double", "double"], "boolean"),
+        (_same, ["double", "double"], "boolean"),
+        (_differ, ["double", "double"], "boolean"),
+        (_tenth, ["bigint"], "double"),
+        (_clamp_low, ["double"], "double"),
+    ],
+    ids=lambda v: getattr(v, "__name__", None),
+)
+def test_double_shapes_pass_the_nan_aware_gate(spark, func, input_types, rtype):
+    """The gate draws NaN, +-inf, -0.0 and 0.1 for every double param; a
+    plain `x > 0` / `a == b` / `n * 0.1` rewrite fails it (SPARK-58781,
+    SPARK-59091). The guarded SQL the backend emits must pass."""
+    from ai_udf_transpile.sandbox import make_sandbox
+    from ai_udf_transpile.targets import TranspileJob
+
+    source = canonical_source_from_func(func)
+    params = list(func.__code__.co_varnames[: func.__code__.co_argcount])
+    job = TranspileJob(
+        udf_key="k",
+        source_text=source,
+        param_names=params,
+        input_types=input_types,
+        input_categories=["numeric"] * len(params),
+        return_type=rtype,
+        captures={},
+    )
+    with make_sandbox(job) as sandbox:
+        sql = BytecodeBackend().run(job, sandbox).sql
+    ok, err = hypothesis_check(
+        source_text=source,
+        captures={},
+        result=TranspileResult(kind="catalyst", sql=sql),
+        input_types=input_types,
+        return_type=rtype,
+        spark=spark,
+        max_examples=50,
+        func=func,
+    )
+    assert ok, f"bytecode {func.__name__} SQL {sql!r} failed Hypothesis: {err}"

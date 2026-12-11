@@ -837,7 +837,13 @@ FIXTURES: dict[str, TranspileResult] = {
     # numpy -> SQL math functions.
     canonical_source_from_func(np_sqrt): _result("sqrt(_udf_param_0)"),
     canonical_source_from_func(np_log): _result("ln(_udf_param_0)"),
-    canonical_source_from_func(np_clip): _result("least(greatest(_udf_param_0, _udf_param_1), _udf_param_2)"),
+    canonical_source_from_func(np_clip): _result(
+        # np.clip propagates NaN from any operand; greatest/least order NaN
+        # on top, so least(NaN, hi) would be hi.
+        "CASE WHEN isnan(_udf_param_0) OR isnan(_udf_param_1) OR isnan(_udf_param_2) "
+        "THEN CAST('NaN' AS DOUBLE) "
+        "ELSE least(greatest(_udf_param_0, _udf_param_1), _udf_param_2) END"
+    ),
     canonical_source_from_func(np_exp): _result("exp(_udf_param_0)"),
     # math module -> SQL math functions.
     canonical_source_from_func(math_floor): _result("floor(_udf_param_0)"),
@@ -896,7 +902,10 @@ FIXTURES: dict[str, TranspileResult] = {
         "CASE WHEN _udf_param_0 = 'Sunday' THEN _udf_param_1 END"
     ),
     canonical_source_from_func(tpcds_below_threshold): _result(
-        "CASE WHEN _udf_param_1 > 0 THEN _udf_param_0 <= 0.1 * _udf_param_1 END"
+        # avg NaN: python's `avg <= 0` is False and `revenue <= NaN` is False;
+        # Spark has NaN > 0 and x <= NaN true.
+        "CASE WHEN isnan(_udf_param_1) THEN false "
+        "WHEN _udf_param_1 > 0 THEN _udf_param_0 <= 0.1D * _udf_param_1 END"
     ),
     canonical_source_from_func(tpcds_trunc30): _result("substr(_udf_param_0, 1, 30)"),
     # More common real-world patterns.
