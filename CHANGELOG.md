@@ -38,6 +38,53 @@ arrived (review file, `merge_remote`, another process; with write-back, at the
 next review sync); before, only
 `approve` released it. "Approval not required" does not release a parked row.
 
+### The gate and prompts cover the bugs filed against Spark's own transpiler (2026-12-11)
+
+The bugs and fixes filed under SPARK-54783 (Spark's static Python UDF
+transpiler) are mostly bug classes an AI rewrite can hit too. The gate now
+tests for them and the prompts warn about them:
+
+- **NaN, ±inf, −0.0.** Double params get NaN, ±inf, −0.0, 0.1, 2^53, 2^24+1
+  and the smallest subnormal as built-in examples, and random draws are
+  float64 (they were float32) mixed with those values. NaN results agree with
+  NaN. Spark orders NaN above +inf and has `NaN = NaN`, so `x > 0`, `a == b`
+  as `<=>`, and `greatest`/`least` rewrites now fail where they used to pass
+  (SPARK-58781, SPARK-59091, SPARK-60819, SPARK-61913). The `np_clip` and
+  `tpcds_below_threshold` fixtures were wrong on NaN and are fixed.
+- **float32.** A `float` param gets float32 values only, and a `float`
+  return is compared after rounding to float32. A rewrite that leaves `x * x`
+  in float32 is rejected (SPARK-59089).
+- **Narrow columns at serve time.** A rewrite verified on `bigint` or `double`
+  params was served with the placeholders bound to whatever column the call
+  passed: `_udf_param_0 + 1` overflowed on an `int` column at 2^31−1, `x * x`
+  ran in float32 on a `float` column, and a Java UDF got a `ClassCastException`
+  (`Integer` to `Long`). Those placeholders and Java arguments are now cast to
+  `BIGINT` / `DOUBLE`, in verification and when served
+  (`verify.pin_param_types`).
+- **An all-`NULL` row** is always an explicit example, so `None == None`
+  rewritten as `=` is caught on every run.
+- **Results no row can hold.** A string or binary result of 2 GiB or more is
+  out of contract, like `round(1e37)` for a `bigint` return: PySpark refuses
+  to send a frame that large back from a Python worker. So `repeat`'s
+  `CAST_OVERFLOW` past int32 no longer fails a correct `s * n` rewrite.
+- **Strings** (with `partyOnStrings`): tab/newline/NBSP padding (`strip()` vs
+  `trim()`), a code point past U+FFFF (Java's UTF-16 `length()`), `ΟΔΟΣ`
+  (final sigma) and `İ` (`lower()` grows the string) (SPARK-59816).
+- **Prompts.** New rules for NaN comparisons with `isnan` templates, `==` with
+  `None` as `<=>`, truthiness, fractional literals being DECIMAL (`0.1D`),
+  `AND`/`OR` not short-circuiting a raising operand (`REMAINDER_BY_ZERO` under
+  subexpression elimination: use nested `CASE WHEN`), narrow numeric inputs,
+  `str * n` and `repeat`'s `CAST_OVERFLOW` (SPARK-62816), and for Java, code
+  points vs UTF-16, whole-string case mapping with `Locale.ROOT`, and
+  `Math.max` with NaN. The Rust prompt covers `f64::max` with NaN and `f32`
+  params.
+- **The bytecode backend** emitted plain `<`/`<=`/`==` on doubles and `0.1`
+  (a DECIMAL) for float constants. Comparisons on values that may be NaN now
+  carry `isnan` guards, and float constants are double literals (`0.1D`).
+
+`tests/test_property_mutants.py` has a mutant for each class, and on the old
+gate five of them survived or a correct rewrite was rejected.
+
 ### Benchmark harness (2026-12-10)
 
 `bench/` is a config-driven harness that runs the python, arrow, static, bytecode and replayed AI

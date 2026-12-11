@@ -281,3 +281,17 @@ def test_prompt_and_types_carry_annotations_only_when_set(tmp_path):
     prompt = (annotated / "PROMPT.md").read_text()
     assert "tested against values of that shape" in prompt
     assert '"agee"' not in prompt and '"age"' in prompt
+
+
+@pytest.mark.spark
+def test_a_non_nullable_annotation_never_sees_none_in_any_param_position(spark, seen):
+    ok, err = _recording(
+        seen,
+        "_udf_param_0",
+        spark,
+        arity=2,
+        annotations={"params": {"a0": ENUM, "a1": ENUM}},
+        param_names=["a0", "a1"],
+    )
+    assert ok, err
+    assert seen and all(None not in row for row in seen), [r for r in seen if None in r]

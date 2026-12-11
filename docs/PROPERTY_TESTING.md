@@ -45,6 +45,12 @@ lean on it.
    the real `TranspiledPythonUDF` path on an empty DataFrame
    (`smoke_test_reconstruction`). Until both pass, the row stays
    provisional and no other query is served it.
+   Verification binds a `bigint` / `double` param as exactly that type, but
+   a served call can bind a narrower column (`int`, `smallint`, `float`):
+   `_udf_param_0 + 1` would overflow at `int` max and `x * x` would compute
+   in float32. So both verification and serving wrap those placeholders in
+   `CAST(_udf_param_N AS BIGINT)` / `AS DOUBLE` (`verify.pin_param_types`),
+   and a Java rewrite's arguments get the same casts.
 7. Optionally, **manual approval** for the input types the generator is
    weakest on (see [Manual approval](../README.md#manual-approval)).
 
@@ -55,7 +61,7 @@ Three sources, in this order:
 | source | what | when |
 |---|---|---|
 | real samples | up to `maxSamples` argument tuples per executor process, captured from the interpreted Python UDF on a cache miss (64 stored per key) | always, if any were captured |
-| built-in examples | hand-picked values per type, one param at a time (others `NULL`), then a diagonal cross product across params | always (strings only with `partyOnStrings`) |
+| built-in examples | hand-picked values per type, one param at a time (others `NULL`), then a diagonal cross product across params, plus one row with every param `NULL` | always (strings only with `partyOnStrings`) |
 | random draws | `maxExamples` Hypothesis draws per type (default 20; 5 on GitHub Actions; `AI_UDF_TRANSPILE_MAX_EXAMPLES` overrides) | always |
 
 Samples and built-ins run as Hypothesis `@example`s, so they run on every
@@ -69,9 +75,9 @@ verification regardless of `maxExamples`. Explicit examples are capped at
 | `bigint` | 0, ±1, ±3, ±7, int32 edges and ±1 past them, 2^40, 2^53−1 / 2^53 / 2^53+1 | truncating vs flooring division/modulo; int32 casts; int/float precision past 2^53 |
 | `int` / `smallint` / `tinyint` | the `bigint` list filtered to the type's range, plus the type's own min and max | ANSI overflow at the input type's edge (`int + 1`, `tinyint * tinyint`, `-smallint_min`) |
 | `decimal(p,s)` | 0, ±1, ±0.5, ±2.5, ±0.01 where exactly representable at scale `s`, plus ±max | HALF_UP vs HALF_EVEN rounding, floor vs round, scale loss, precision overflow |
-| `double` / `float` | 0, ±1, 0.5, ±2.5, 3.5, 1e16, 1e37 | banker's rounding; out-of-range results (1e37 → `bigint`) |
+| `double` / `float` | 0, ±1, NaN, 0.5, ±2.5, 3.5, ±inf, −0.0, 0.1, 1e16, 1e37, 2^53, 2^24+1, 5e−324 (rounded to float32 for a `float` column) | NaN ordering and equality (Spark: `NaN > 0`, `NaN = NaN`), `greatest`/`least` with NaN, sign of zero, DECIMAL literals (`3 * 0.1`), float32 arithmetic, banker's rounding, out-of-range results (1e37 → `bigint`) |
 | `boolean` | `True`, `False` | three-valued logic: `NULL AND FALSE` is `FALSE` in SQL, `None` in Python |
-| `string` | `""`, `" "`, numbers, `nan`, `inf`, JSON fragments, a timestamp, `é`, `ß`, `a.b`, `1_000`, `-5`, `2147483648` (only with `partyOnStrings`) | unescaped regex in `split`, ASCII-only case mapping, `int()` vs `CAST`, `zfill` vs `lpad`, missing `isnan` guards |
+| `string` | `""`, `" "`, numbers, `nan`, `inf`, JSON fragments, a timestamp, `é`, `ß`, `a.b`, `1_000`, `-5`, `2147483648`, tab/newline/NBSP padding, a code point past U+FFFF, `ΟΔΟΣ`, `İ` (only with `partyOnStrings`) | unescaped regex in `split`, ASCII-only case mapping, `int()` vs `CAST`, `zfill` vs `lpad`, missing `isnan` guards, `strip()` vs `trim()`, UTF-16 length/index in Java, per-char lowering (final sigma), `lower()` growing a string |
 | `timestamp` | `NULL`, epoch, 1960 (negative epoch), 2038-01-19 03:14:07, a leap day | sign of pre-1970 epochs, 32-bit rollover |
 | `array<string>` | `[]`, `[""]`, `["0"]`, `["a","b"]`, LAC-style codes | empty and singleton membership |
 | `array<array<string>>` | empties at both levels, duplicates across inners, a `NULL` element | `array_distinct` / `explode`-style rewrites of `flatten` |
@@ -81,7 +87,9 @@ verification regardless of `maxExamples`. Explicit examples are capped at
 
 Integers draw from the full range of the declared column type; decimals
 draw an unscaled integer and shift it by the scale, so every value is
-exactly representable at `(p, s)`; doubles draw finite float32 values;
+exactly representable at `(p, s)`; doubles draw finite float64 values
+(float32 for a `float` column, which is all the column can hold) or one of
+the double built-ins, so NaN and ±inf come up in random draws as well;
 strings draw from assigned, non-surrogate code points (and only with
 `partyOnStrings`); timestamps are naive, 1900–2100. Every type also draws
 `None`.
@@ -135,8 +143,12 @@ returned a value, the rewrite returned a value, and that parameter was not
 | value | raises | **reject** ("sql raised") |
 | raises | anything | allowed (Spark's own transpiler policy) |
 | `NameError` / `ImportError` | — | **reject** (sandbox could not run it) |
-| value that does not fit the declared return type | anything | skipped (a real Python UDF fails there too) |
+| value that does not fit the declared return type, or a string/binary of 2 GiB or more (PySpark cannot send it back) | anything | skipped (a real Python UDF fails there too) |
 
+- NaN agrees with NaN (in lists and maps too); Python's `nan == nan` is
+  False, but two NaN results are the same answer.
+- A `float` return is compared after rounding both sides to float32: that
+  is what the column stores, from Python or from the rewrite.
 - `tolerance` (`spark.sql.experimental.aiUdfTranspile.tolerance`,
   default 0) is an absolute numeric distance. It never applies to strings,
   booleans, lists, or timestamps. A cached rewrite is served only to a
@@ -162,7 +174,11 @@ The gate is itself tested, at three levels:
   UDF, the correct rewrite must verify and every mutant — a plausible wrong
   rewrite (truncating division, swapped `coalesce` args, SQL three-valued
   `AND`, narrow-int overflow, HALF_UP vs HALF_EVEN, `floor` for `round`,
-  dropped decimal scale) — must be rejected with the expected reason.
+  dropped decimal scale, and the bug classes filed against Spark's own
+  transpiler: NaN ordering, NaN and `None` equality, `greatest` with NaN,
+  float32 arithmetic, a DECIMAL `0.1` literal, a hoisted `AND` guard that
+  raises `REMAINDER_BY_ZERO`, `trim` for `strip`, `repeat` past
+  `CAST_OVERFLOW`) — must be rejected with the expected reason.
   Mutants run with `max_examples=1`, so the kill must come from a
   deterministic built-in example, never a lucky random draw.
 - **Adversarial and differential cases** (`tests/test_hypothesis_gate.py`,
@@ -194,8 +210,14 @@ it, it is probably not pulling its weight.
   whose inputs mostly make Python raise. Service-calling UDFs in an environment
   that cannot reach the service are the extreme case; gate them with
   `requireApproval=network`.
-- **Doubles** draw float32 values; float64-only behavior is reached only
-  through the built-ins and real samples.
+- **Query shape.** The gate evaluates a rewrite in a projection over a
+  local relation. Spark can evaluate the same expression differently in a
+  filter, a join condition, or another codegen path: an `AND` guard that
+  raises in a projection (subexpression elimination hoists the divide) is
+  fine in a `WHERE`. The prompt asks for nested `CASE WHEN` guards so the
+  shape does not matter.
+- **Raise parity.** Python raising allows any result, so a rewrite that
+  returns a value where Python raises passes (Spark's own transpiler policy).
 - **Explicit examples are capped at 160**, so for UDFs with many parameters
   the cross product is truncated (it is enumerated diagonally, so every
   parameter's values still appear early).

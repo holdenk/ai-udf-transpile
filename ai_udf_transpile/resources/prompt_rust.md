@@ -90,6 +90,14 @@ choice above to (still exactly one):
   whitespace or underscores. Python `float(s)` accepts `inf`, `nan`,
   `infinity` in any case, and underscores.
 - **Truthiness:** `0`, `0.0`, `""`, `b""` and `None` are falsy in Python.
+  NaN is truthy.
+- **NaN:** `<`, `>` and `==` on `f64` already behave like Python (false for
+  NaN, `!=` true), but `f64::max`/`f64::min` ignore a NaN argument and
+  `total_cmp` sorts NaN above `inf`. Python `max(a, b)` returns `a` when
+  either is NaN: write `if b > a { b } else { a }`.
+- **`f32` params:** Python computes a float column's values in double.
+  Convert with `f64::from(x)` before any arithmetic, or the result rounds to
+  24 bits at every step.
 
 ### Example (Rust)
 

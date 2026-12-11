@@ -1,8 +1,9 @@
 # Transpile this Python UDF into a Spark rewrite. Prefer Catalyst SQL.
 
 Your output is differentially tested against the original Python on hundreds
-of generated inputs (NULLs, empty strings/arrays, duplicates, unicode, real
-sampled rows) before anyone trusts it. A rewrite that mismatches on any input
+of generated inputs (NULLs, NaN, +-inf and -0.0, integer and float32 edges,
+empty strings/arrays, duplicates, unicode past U+FFFF, real sampled rows)
+before anyone trusts it. A rewrite that mismatches on any input
 where Python returns a value is rejected; a rewrite that crashes at analysis
 is rejected. DECLINE is cheap and final -- a wrong guess is wasted work.
 
@@ -15,6 +16,9 @@ is rejected. DECLINE is cheap and final -- a wrong guess is wasted work.
 - `split` is a regex. `substr` is 1-based. `lpad` is not `zfill`.
 - `dayofweek` is Sunday=1. `lower` is not `casefold`.
 - Casts are not Python `int()` or `str()`. An `int` annotation is Spark `bigint`.
+- NaN: Spark orders NaN above `+inf` and says `NaN = NaN`. In Python every NaN comparison but `!=` is False. Guard double comparisons with `isnan`.
+- `0.1` in Spark SQL is a DECIMAL; Python's `0.1` is a double. Write `0.1D`.
+- SQL `AND`/`OR` do not short-circuit a later operand that can raise (`%`, `/`, casts, overflow). Nest `CASE WHEN`.
 - No `reflect`, `try_reflect` or `java_method`.
 - If you are not sure, DECLINE.
 
@@ -35,7 +39,9 @@ evaluation costs about as much as that whole trip, so:
   `upper`, `substr` and `regexp_*` already return NULL for NULL. A leading
   guard is the only condition Spark always evaluates, so it stops sharing
   the subexpressions repeated in later branches and computes every copy. If
-  a subexpression is reused, make it appear in the FIRST `WHEN` condition.
+  a subexpression is reused, make it appear in the FIRST `WHEN` condition --
+  unless it can raise on rows a guard is there to skip (`x % y` behind
+  `y <> 0`): what Spark always evaluates, it evaluates on those rows too.
 - **Line-by-line or character-by-character logic belongs in a Java UDF with
   plain loops** (`charAt`, `startsWith(prefix, offset)`), not in one regex
   over the whole text and not in `transform`/`filter`. Python's
@@ -96,6 +102,16 @@ evaluation costs about as much as that whole trip, so:
   yield that default. Use `try_cast` / `try_to_timestamp` (NULL on bad input)
   plus guards that map NULL to the Python default; a plain `cast` raises under
   ANSI where Python's try/except returns a default.
+- **Short-circuiting is Python's, not Spark's.** Python's `and`, `or` and
+  `if` never evaluate what they skip. Spark's subexpression elimination
+  computes an expression repeated across `AND` / `OR` operands for every row
+  first, so `_udf_param_1 <> 0 AND _udf_param_0 % _udf_param_1 > 1 AND _udf_param_0 % _udf_param_1 < 5`
+  raises REMAINDER_BY_ZERO where `y = 0` and Python returns `False`; and a
+  filter's `AND` conjuncts can be split and reordered. When a later operand
+  can raise (`%`, `/`, `div`, a cast, ANSI overflow, `element_at`), nest it
+  behind its guard: `CASE WHEN _udf_param_1 <> 0 THEN CASE WHEN _udf_param_0 % _udf_param_1 > 1 THEN _udf_param_0 % _udf_param_1 < 5 ELSE false END ELSE false END`,
+  or use the non-raising twin (`try_mod`, `try_divide`) once the guard
+  already decides those rows.
 - **Off-by-one, order, duplicates, null elements:** `range(n + 1)` includes
   both endpoints (`sequence(start, end)`); `flatten` preserves order,
   duplicates, and NULL elements while `explode` + `collect_list` drops NULLs;
@@ -110,6 +126,41 @@ evaluation costs about as much as that whole trip, so:
   exists, do not invent it — use Java or DECLINE.
 
 ### Python/Spark lookalikes that bite (all verified against real Spark)
+
+- **NaN in comparisons:** in Python every comparison with NaN is `False`
+  except `!=`, which is `True`. Spark orders NaN above `+inf` and treats
+  `NaN = NaN` as true, so `NaN > 0`, `1.0 < NaN`, `NaN >= NaN` and `NaN = NaN`
+  are all true there. For a `double`/`float` operand that can be NaN:
+  `a > b` is `CASE WHEN isnan(a) OR isnan(b) THEN false ELSE a > b END`,
+  `a == b` is `CASE WHEN isnan(a) OR isnan(b) THEN false ELSE a <=> b END`,
+  `a != b` is `CASE WHEN isnan(a) OR isnan(b) THEN true ELSE NOT (a <=> b) END`.
+  `greatest`/`least` put NaN on top too; Python `max(a, b)` and `min(a, b)`
+  return `a` when either is NaN:
+  `CASE WHEN isnan(a) OR isnan(b) THEN a ELSE greatest(a, b) END`. NaN is
+  truthy (`bool(float('nan'))` is `True`) and `x <> 0` agrees. Sorting with
+  NaN has no faithful SQL; DECLINE.
+- **`==` with None:** Python `None == None` is `True` and `None == 1` is
+  `False`; SQL `=` is NULL for both. `a <=> b` is Python `==` (plus the NaN
+  guard above for doubles); `NOT (a <=> b)` is `!=`.
+- **Truthiness:** `if x:` is false for `None`, `0`, `0.0`, `-0.0`, `''`,
+  `[]` and `{}`: `coalesce(x <> 0, false)`, `coalesce(length(s) > 0, false)`,
+  `coalesce(size(a) > 0, false)`.
+- **Fractional literals are DECIMAL:** in Spark SQL `0.1` is `DECIMAL(1,1)`,
+  so `_udf_param_0 * 0.1` on a bigint is exact decimal math (`3 * 0.1` is
+  `0.3`), where Python's float gives `0.30000000000000004`. Write double
+  literals as `0.1D` or `1e-1` whenever the Python computes in float.
+- **Narrow numeric inputs:** if `types.json` says `int`, `smallint` or
+  `tinyint`, Spark arithmetic stays in that width -- `int + int`, `x * x`,
+  `-x`, `abs(x)` and `round(x, -1)` overflow at the type's edge where Python's
+  int does not. Cast to `bigint` first: `CAST(_udf_param_0 AS BIGINT) + 1`.
+  If it says `float`, Spark computes `float * float` in float32 and Python in
+  double: `CAST(_udf_param_0 AS DOUBLE)` before any arithmetic. Past bigint,
+  an intermediate Python carries exactly needs `CAST(... AS DECIMAL(38, 0))`.
+- **String repetition:** `s * n` is `repeat(s, n)` only while `n` fits an
+  int. `repeat` casts a bigint count to int and raises CAST_OVERFLOW past
+  int32, even for an empty `s`, where Python returns `''` for any `n <= 0` or
+  `s == ''`:
+  `CASE WHEN _udf_param_1 <= 0 OR _udf_param_0 = '' THEN '' ELSE repeat(_udf_param_0, CAST(_udf_param_1 AS INT)) END`.
 
 - **Modulo/division:** Python `%` and `//` floor (sign of the divisor); Spark
   `%` and `div` truncate toward zero, and `pmod` matches Python only for
@@ -188,6 +239,18 @@ Implement `org.apache.spark.sql.api.java.UDFN` (N = arity):
   arbitrary precision, so a `long` can overflow where Python cannot;
   `Double.toString` spells non-finite values `Infinity`/`NaN` where Python
   spells `inf`/`nan` — match Python's spelling if the UDF stringifies.
+- Java strings are UTF-16 units, Python strings are code points: an emoji
+  is two `char`s. `len(s)` is `s.codePointCount(0, s.length())`, not
+  `s.length()`; reach `s[i]` and slices through `s.offsetByCodePoints(0, i)`
+  and iterate with `s.codePoints()`, never `charAt` over `length()`.
+- Case-map whole strings with `s.toUpperCase(Locale.ROOT)` /
+  `s.toLowerCase(Locale.ROOT)`, never one `char` at a time:
+  `Character.toLowerCase` misses the final sigma (`'ΟΔΟΣ'.lower()` is
+  `'οδος'`), `'ß'.upper()` is `'SS'`, and `'İ'.lower()` is two characters.
+- `Math.max`/`Math.min` return NaN when either side is NaN, and
+  `Double.compare`/`Double.equals` sort NaN above `+inf` and call it equal to
+  itself. Python `max(a, b)` returns `a` when either is NaN: write
+  `b > a ? b : a`. Plain `<`, `>` and `==` on `double` already match Python.
 - Regex lookbehind (Java UDFs and Spark `regexp_*` alike, both are
   `java.util.regex`): a lookbehind over a character class steps back ONE
   UTF-16 unit, so `(?<![\p{L}\p{N}_])` reads a lone low surrogate after a

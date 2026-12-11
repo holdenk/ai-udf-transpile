@@ -102,12 +102,17 @@ def served_kind(udf: Any) -> Optional[str]:
 def _reconstruct_column(row: Any, return_type: Any, spark: Any) -> Any:
     import pyspark.sql.functions as F
 
+    from ai_udf_transpile.verify import pin_param_types, pinned_param
+
     _pin_session(spark)
+    input_types = list(getattr(row, "input_types", None) or [])
     if row.target_kind == "catalyst" and row.catalyst_sql:
-        return F.expr(row.catalyst_sql).cast(return_type)
+        # Pinned: the call may bind a narrower column than the bigint / double
+        # the rewrite was verified on (verify._PINNED_PARAM_TYPES).
+        return F.expr(pin_param_types(row.catalyst_sql, input_types)).cast(return_type)
     if row.target_kind in ("java_udf", "gpu_kernel"):
         n = len(row.param_names)
-        args = ", ".join(f"_udf_param_{i}" for i in range(n))
+        args = ", ".join(pinned_param(i, input_types) for i in range(n))
         if spark is not None and row.impl_class and (row.impl_binary or row.impl_source):
             from ai_udf_transpile.javac import compile_java, register_java_udf, verify_function_name
 

@@ -21,11 +21,19 @@ the symbolic stack tracks for each fragment.
 the sign-correction CASE (same form the fake backend uses).  == and != use
 <=> (null-safe) because Python returns False for None == x but Spark's ==
 returns NULL.  // and ** are declined: Spark has no infix // or **.
+
+A double can be NaN, which Spark orders above +inf and calls equal to
+itself; in Python every NaN comparison but != is False. Values that may be
+NaN carry the "float" kind, and comparisons on them get isnan guards
+(SPARK-58781, SPARK-59091). Float constants are emitted as double literals
+(0.1D): a bare 0.1 is a DECIMAL in Spark, and 3 * 0.1 is then 0.3, not
+python's 0.30000000000000004.
 """
 
 from __future__ import annotations
 
 import dis
+import re
 import sys
 import types
 from typing import Any, Optional
@@ -75,9 +83,15 @@ _TRUTH_KINDS: dict[str, str] = {
     "tinyint": "numeric",
     "byte": "numeric",
     "short": "numeric",
-    "double": "numeric",
-    "float": "numeric",
+    "double": "float",
+    "float": "float",
 }
+
+# Kinds that are numbers. "float" is a number that may be NaN.
+_NUMERIC_KINDS = ("numeric", "float")
+
+# A finite double literal as _const_sql spells it: never NaN, so no guard.
+_FINITE_DOUBLE_LITERAL = re.compile(r"-?[0-9.]+(?:e[+-]?[0-9]+)?D", re.IGNORECASE)
 
 
 def _truth_kind(spark_type: str) -> str:
@@ -128,7 +142,8 @@ class BytecodeBackend:
 
 
 # One entry per value on the symbolic stack: (sql, truthiness kind).
-# kind is one of "bool", "numeric", "string", "null", "mixed", "other".
+# kind is one of "bool", "numeric", "float" (a number that may be NaN),
+# "string", "null", "mixed", "other".
 _Entry = tuple[str, str]
 
 
@@ -205,16 +220,16 @@ class _Evaluator:
                 r = ins.argrepr
                 if r == "%":
                     self._numeric_only(r, a_kind, b_kind)
-                    stack.append((_floored(a_sql, b_sql), "numeric"))
+                    stack.append((_floored(a_sql, b_sql), _arith_kind(a_kind, b_kind)))
                 elif r == "+":
                     if self._is_string(a_sql, a_kind) or self._is_string(b_sql, b_kind):
                         stack.append((f"concat({a_sql}, {b_sql})", "string"))
                     else:
                         self._numeric_only(r, a_kind, b_kind)
-                        stack.append((f"({a_sql} + {b_sql})", "numeric"))
+                        stack.append((f"({a_sql} + {b_sql})", _arith_kind(a_kind, b_kind)))
                 elif r in _BINARY_OPS:
                     self._numeric_only(r, a_kind, b_kind)
-                    stack.append((f"({a_sql} {_BINARY_OPS[r]} {b_sql})", "numeric"))
+                    stack.append((f"({a_sql} {_BINARY_OPS[r]} {b_sql})", _arith_kind(a_kind, b_kind)))
                 else:
                     raise BackendDecline(f"unsupported BINARY_OP {r!r}")
                 i += 1
@@ -222,7 +237,7 @@ class _Evaluator:
             if op == "UNARY_NEGATIVE":
                 a_sql, a_kind = stack.pop()
                 self._numeric_only("unary -", a_kind, None)
-                stack.append((f"(-{a_sql})", "numeric"))
+                stack.append((f"(-{a_sql})", _arith_kind(a_kind, None)))
                 i += 1
                 continue
             if op == "UNARY_NOT":
@@ -239,10 +254,7 @@ class _Evaluator:
                     # Spark would implicitly coerce ('5' == 5 is true in SQL,
                     # False in python) or fail analysis: not a rewrite, a lie.
                     raise BackendDecline(f"comparison of {a_kind} and {b_kind} operands not supported")
-                if ins.argval == "!=":
-                    stack.append((f"(NOT ({a_sql} <=> {b_sql}))", "bool"))
-                else:
-                    stack.append((f"({a_sql} {cmp} {b_sql})", "bool"))
+                stack.append((_compare_sql(ins.argval, cmp, (a_sql, a_kind), (b_sql, b_kind)), "bool"))
                 i += 1
                 continue
             if op == "IS_OP":
@@ -288,7 +300,12 @@ class _Evaluator:
         if fall is None or jump is None:
             raise BackendDecline("branch with no return")
         then, other = (jump, fall) if jump_if_cond else (fall, jump)
-        kind = then[1] if then[1] == other[1] else "mixed"
+        if then[1] == other[1]:
+            kind = then[1]
+        elif then[1] in _NUMERIC_KINDS and other[1] in _NUMERIC_KINDS:
+            kind = "float"
+        else:
+            kind = "mixed"
         return (f"CASE WHEN {cond} THEN {then[0]} ELSE {other[0]} END", kind)
 
     def _truth(self, entry: _Entry) -> str:
@@ -296,7 +313,8 @@ class _Evaluator:
         sql, kind = entry
         if kind == "bool":
             return sql
-        if kind == "numeric":
+        if kind in _NUMERIC_KINDS:
+            # NaN <> 0 is true in Spark and bool(nan) is True: no guard.
             return f"({sql} IS NOT NULL AND {sql} <> 0)"
         if kind == "string":
             return f"({sql} IS NOT NULL AND length({sql}) > 0)"
@@ -312,7 +330,7 @@ class _Evaluator:
         # are declined: python raises on ts + 5 and Spark would happily
         # date-shift -- inventing semantics the function never had.
         for kind in (a_kind, b_kind):
-            if kind is not None and kind not in ("numeric", "null"):
+            if kind is not None and kind not in ("numeric", "float", "null"):
                 raise BackendDecline(f"{op!r} on a {kind} operand not supported")
 
     @staticmethod
@@ -326,7 +344,9 @@ class _Evaluator:
         """
         if a_kind == "null" or b_kind == "null":
             return True
-        return a_kind == b_kind and a_kind in ("numeric", "string", "bool")
+        if a_kind in _NUMERIC_KINDS and b_kind in _NUMERIC_KINDS:
+            return True
+        return a_kind == b_kind and a_kind in ("string", "bool")
 
     def _const_sql(self, val: Any) -> _Entry:
         if val is None:
@@ -335,19 +355,81 @@ class _Evaluator:
             return "true", "bool"
         if val is False:
             return "false", "bool"
-        if isinstance(val, (int, float)):
-            if isinstance(val, float) and val != val:
-                return "cast('NaN' as double)", "numeric"
+        if isinstance(val, float):
+            if val != val:
+                return "cast('NaN' as double)", "float"
             if val == float("inf"):
-                return "cast('Infinity' as double)", "numeric"
+                return "cast('Infinity' as double)", "float"
             if val == float("-inf"):
-                return "cast('-Infinity' as double)", "numeric"
+                return "cast('-Infinity' as double)", "float"
+            # 0.1D, 1e+16D: a double literal. A bare 0.1 is a DECIMAL in
+            # Spark, so x * 0.1 would compute in decimal, not python's double.
+            return f"{val!r}D", "float"
+        if isinstance(val, int):
             return str(val), "numeric"
         if isinstance(val, str):
             if "\\" in val:
                 raise BackendDecline("backslash in string const not supported")
             return f"'{val.replace(chr(39), chr(39) + chr(39))}'", "string"
         raise BackendDecline(f"unsupported const type {type(val).__name__}")
+
+
+def _arith_kind(a_kind: Optional[str], b_kind: Optional[str]) -> str:
+    """A result that may be NaN when an operand may (inf - inf, 0 * inf)."""
+    return "float" if "float" in (a_kind, b_kind) else "numeric"
+
+
+def _may_be_nan(entry: _Entry) -> bool:
+    sql, kind = entry
+    return kind == "float" and not _FINITE_DOUBLE_LITERAL.fullmatch(sql)
+
+
+# Past 2^53 a double holds only integers, and Spark compares an integer with
+# a double by rounding the integer to double: 2^53 + 1 == 2^53.0 is true
+# there and False in python, which compares int and float exactly.
+_EXACT_DOUBLE_LIMIT = 2.0**53
+
+
+def _exact_for_integer_compare(literal: _Entry, other: _Entry) -> _Entry:
+    """A float literal compared with an integer operand, written so the
+    comparison stays exact: past 2^53 as the integer it is (a bigint, or a
+    DECIMAL(p, 0) up to 38 digits). Below 2^53, or past every DECIMAL, double
+    rounding cannot change the answer, so the double literal stays."""
+    sql, kind = literal
+    if kind != "float" or other[1] != "numeric" or not _FINITE_DOUBLE_LITERAL.fullmatch(sql):
+        return literal
+    value = float(sql[:-1])
+    if abs(value) < _EXACT_DOUBLE_LIMIT:
+        return literal
+    exact = str(int(value))
+    if len(exact.lstrip("-")) > 38:
+        return literal
+    return exact, "numeric"
+
+
+def _compare_sql(op: str, cmp: str, a: _Entry, b: _Entry) -> str:
+    """`a op b` with python's NaN semantics.
+
+    Spark: NaN = NaN, and NaN > every other double. Python: every comparison
+    with NaN is False except !=, which is True. NULL needs no care: isnan(NULL)
+    is false, and python raises on None < x.
+    """
+    a, b = _exact_for_integer_compare(a, b), _exact_for_integer_compare(b, a)
+    a_sql, b_sql = a[0], b[0]
+    nan_sides = [e[0] for e in (a, b) if _may_be_nan(e)]
+    if op == "==":
+        if nan_sides:
+            # One guard is enough: a non-NaN value is never <=> NaN.
+            return f"(({a_sql} <=> {b_sql}) AND NOT isnan({nan_sides[0]}))"
+        return f"({a_sql} <=> {b_sql})"
+    if op == "!=":
+        if nan_sides:
+            return f"((NOT ({a_sql} <=> {b_sql})) OR isnan({nan_sides[0]}))"
+        return f"(NOT ({a_sql} <=> {b_sql}))"
+    if nan_sides:
+        guards = " AND ".join(f"NOT isnan({side})" for side in nan_sides)
+        return f"({guards} AND {a_sql} {cmp} {b_sql})"
+    return f"({a_sql} {cmp} {b_sql})"
 
 
 def _floored(a: str, b: str) -> str:
