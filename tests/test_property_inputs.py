@@ -328,3 +328,72 @@ def test_every_param_null_is_an_explicit_example(monkeypatch):
     )
     assert ok, err
     assert (None, None, None) in seen[: verify._MAX_EXPLICIT_EXAMPLES]
+
+
+def test_too_large_for_a_row_counts_utf8_bytes(monkeypatch):
+    from ai_udf_transpile import verify
+
+    monkeypatch.setattr(verify, "_MAX_VALUE_BYTES", 8)
+    assert verify._representable("x" * 7, "string")
+    assert not verify._representable("x" * 8, "string")
+    assert verify._representable("é" * 3, "string")  # 6 bytes
+    assert not verify._representable("é" * 4, "string")  # 8 bytes, 4 chars
+    assert not verify._representable(b"\0" * 8, "binary")
+    assert verify._representable(12345678901, "bigint")
+
+
+def _repeat_check(monkeypatch):
+    """`s * min(n, 5)` against a rewrite that raises CAST_OVERFLOW exactly
+    where the result passes _MAX_VALUE_BYTES, the way repeat() does past int32."""
+    from ai_udf_transpile import verify
+    from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
+
+    def answer(args):
+        s, n = args
+        if s is None or n is None:
+            return None  # python raises TypeError: anything goes
+        value = s * min(n, 5)
+        if len(value.encode("utf-8", "surrogatepass")) >= verify._MAX_VALUE_BYTES:
+            raise ArithmeticError("[CAST_OVERFLOW] stand-in")
+        return value
+
+    def batch(spark, sql, rows, input_types, native=False):
+        return [answer(args) for args in rows]
+
+    def one(spark, sql, args, input_types, return_type, native=False):
+        return answer(args)
+
+    monkeypatch.setattr(verify, "_eval_sql_batch", batch)
+    monkeypatch.setattr(verify, "_eval_sql", one)
+    return verify.hypothesis_check(
+        source_text="def rep(s: str, n: int) -> str:\n    return s * min(n, 5)\n",
+        captures={},
+        result=TranspileResult(kind=KIND_CATALYST, sql="repeat(_udf_param_0, least(_udf_param_1, 5))"),
+        input_types=["string", "bigint"],
+        return_type="string",
+        spark=_AnsiSession(),
+        max_examples=5,
+        party_on_strings=True,
+    )
+
+
+def test_a_result_no_row_can_hold_is_out_of_contract(monkeypatch):
+    # A python UDF cannot return a 2 GiB string, so a rewrite that raises
+    # there (repeat's CAST_OVERFLOW) is not wrong. Shrunk to 4 bytes here.
+    from ai_udf_transpile import verify
+
+    monkeypatch.setattr(verify, "_MAX_VALUE_BYTES", 4)
+    ok, err = _repeat_check(monkeypatch)
+    assert ok, err
+
+
+def test_a_raise_below_the_row_limit_is_still_rejected(monkeypatch):
+    # The control: with the real limit, the same raises are on results a
+    # python UDF does return, and the gate must reject them.
+    from ai_udf_transpile import verify
+
+    monkeypatch.setattr(verify, "_MAX_VALUE_BYTES", 4)
+    monkeypatch.setattr(verify, "_too_large_for_a_row", lambda value: False)
+    ok, err = _repeat_check(monkeypatch)
+    assert not ok
+    assert "sql raised" in err

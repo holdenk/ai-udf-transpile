@@ -143,7 +143,7 @@ returned a value, the rewrite returned a value, and that parameter was not
 | value | raises | **reject** ("sql raised") |
 | raises | anything | allowed (Spark's own transpiler policy) |
 | `NameError` / `ImportError` | — | **reject** (sandbox could not run it) |
-| value that does not fit the declared return type | anything | skipped (a real Python UDF fails there too) |
+| value that does not fit the declared return type, or a string/binary of 2 GiB or more (PySpark cannot send it back) | anything | skipped (a real Python UDF fails there too) |
 
 - NaN agrees with NaN (in lists and maps too); Python's `nan == nan` is
   False, but two NaN results are the same answer.

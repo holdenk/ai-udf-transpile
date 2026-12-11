@@ -1856,14 +1856,38 @@ def _rust_udf_expr(
 _INT_RETURN_RANGES = _INT_INPUT_RANGES
 
 
+# A python UDF sends its results back in pickle frames, and PySpark refuses
+# any frame over 2 GiB ("can not serialize object larger than 2G"); a Spark
+# string or binary value stops near 2 GiB too. So `s * n` past that size is
+# no answer a real UDF can return, whatever python computes in the gate.
+_MAX_VALUE_BYTES = 1 << 31
+
+
+def _too_large_for_a_row(value: Any) -> bool:
+    """Whether a str / bytes result is too large to come back from a python UDF."""
+    if isinstance(value, (bytes, bytearray)):
+        return len(value) >= _MAX_VALUE_BYTES
+    if isinstance(value, str):
+        if len(value) >= _MAX_VALUE_BYTES:
+            return True
+        if value.isascii() or 4 * len(value) < _MAX_VALUE_BYTES:
+            return False
+        return len(value.encode("utf-8", "surrogatepass")) >= _MAX_VALUE_BYTES
+    return False
+
+
 def _representable(value: Any, return_type: str) -> bool:
     """Whether a python result fits the declared Spark return type.
 
     A python UDF whose result does not fit its declared return type fails at
     execution too (e.g. ``round(1e37)`` returns a 38-digit int that no bigint
     column can hold), so the value is out of contract: the sql side may do
-    anything there, including raise ANSI overflow on the final cast.
+    anything there, including raise ANSI overflow on the final cast. The same
+    holds for a string or binary result too large to return at all
+    (``_MAX_VALUE_BYTES``): there ``repeat`` may raise CAST_OVERFLOW.
     """
+    if _too_large_for_a_row(value):
+        return False
     t = return_type.strip().lower()
     rng = _INT_RETURN_RANGES.get(t)
     if rng is not None and isinstance(value, int) and not isinstance(value, bool):

@@ -32,6 +32,10 @@ tests for them and the prompts warn about them:
   (`verify.pin_param_types`).
 - **An all-`NULL` row** is always an explicit example, so `None == None`
   rewritten as `=` is caught on every run.
+- **Results no row can hold.** A string or binary result of 2 GiB or more is
+  out of contract, like `round(1e37)` for a `bigint` return: PySpark refuses
+  to send a frame that large back from a Python worker. So `repeat`'s
+  `CAST_OVERFLOW` past int32 no longer fails a correct `s * n` rewrite.
 - **Strings** (with `partyOnStrings`): tab/newline/NBSP padding (`strip()` vs
   `trim()`), a code point past U+FFFF (Java's UTF-16 `length()`), `ΟΔΟΣ`
   (final sigma) and `İ` (`lower()` grows the string) (SPARK-59816).
