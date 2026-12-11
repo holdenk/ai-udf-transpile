@@ -13,7 +13,7 @@ from review_helpers import ScriptedBackend, decision_on, pending, review_tests, 
 
 from ai_udf_transpile import conf, export, review
 from ai_udf_transpile.backends.fake import plus_one
-from ai_udf_transpile.catalog import AWAITING_APPROVAL, HIT
+from ai_udf_transpile.catalog import AWAITING_APPROVAL, HIT, payload_digest
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.targets import TranspileResult
 
@@ -258,6 +258,98 @@ def test_approvals_are_scoped_to_the_file_project(tmp_path):
     assert fresh.approvals_for(digest, "default") == []
     assert len(fresh.approvals_for(digest, "etl")) == 1
     assert run(fresh).status == AWAITING_APPROVAL, "another project's approval is only a signal"
+
+
+def _parked_then_imported(tmp_path, project="etl"):
+    """A row parked in ``project`` before a review file with its approval is imported."""
+    data = export.build_review_file(_reviewed(tmp_path / "a.sqlite"), "etl")
+    conf.set_value(conf.PROJECT, project)
+    fresh = _fresh(tmp_path)
+    assert run(fresh).status == AWAITING_APPROVAL
+    assert fresh.lookup("k")[0] != HIT
+    export.import_review_file(fresh, data)
+    return fresh, data
+
+
+def test_a_parked_row_is_served_once_an_import_approves_its_tests(tmp_path):
+    fresh, _ = _parked_then_imported(tmp_path)
+    kind, row = fresh.lookup("k")
+    assert kind == HIT and row.status == "success"
+    assert [r.udf_key for r in fresh.staged_successes()] == ["k"]
+    assert fresh.lookup("k")[0] == HIT
+
+
+def test_a_parked_row_is_not_served_by_another_projects_approval(tmp_path):
+    fresh, _ = _parked_then_imported(tmp_path, project="ml")
+    kind, row = fresh.lookup("k")
+    assert kind != HIT and row.status == AWAITING_APPROVAL
+
+
+def test_a_parked_row_stays_parked_under_a_later_reject(tmp_path):
+    fresh, data = _parked_then_imported(tmp_path)
+    fresh.record_approval(
+        review.Approval(
+            project="etl",
+            code_digest=data["entries"][0]["code_digest"],
+            scope=review.SCOPE_TESTS,
+            decision=review.REJECT,
+            reviewer="bob",
+            test_digest=fresh.get("k").test_digest,
+        )
+    )
+    kind, row = fresh.lookup("k")
+    assert kind != HIT and row.status == AWAITING_APPROVAL
+
+
+def test_a_parked_row_is_not_served_after_its_annotations_change_the_tests(tmp_path):
+    fresh, data = _parked_then_imported(tmp_path)
+    fresh.set_annotations("etl", data["entries"][0]["code_digest"], ANN, "carol")
+    kind, row = fresh.lookup("k")
+    assert kind != HIT and row.status == "pending"
+
+
+def test_switching_requireapproval_off_does_not_release_a_parked_row(tmp_path):
+    fresh, _ = _parked_then_imported(tmp_path)
+    conf.set_value(conf.REQUIRE_APPROVAL, "none")
+    kind, row = fresh.lookup("k")
+    assert kind != HIT and row.status == AWAITING_APPROVAL
+
+
+def _decision(row, project, scope, decision, **kw):
+    return review.Approval(
+        project=project,
+        code_digest=row.code_digest,
+        scope=scope,
+        decision=decision,
+        reviewer="bob",
+        test_digest=row.test_digest,
+        **kw,
+    )
+
+
+def test_a_tied_approve_and_reject_leave_the_row_parked(tmp_path):
+    conf.set_value(conf.PROJECT, "etl")
+    conf.set_value(conf.REQUIRE_APPROVAL, "all")
+    fresh = _fresh(tmp_path)
+    assert run(fresh).status == AWAITING_APPROVAL
+    row = fresh.get("k")
+    for decision in (review.APPROVE, review.REJECT):
+        fresh.record_approval(
+            _decision(row, "etl", review.SCOPE_TESTS, decision, created_at="2020-01-01T00:00:00")
+        )
+    assert fresh.lookup("k")[0] != HIT
+
+
+@pytest.mark.parametrize("pinned,served", [("same", True), ("other", False)])
+def test_a_code_scope_approval_serves_only_its_own_payload(tmp_path, pinned, served):
+    conf.set_value(conf.PROJECT, "etl")
+    conf.set_value(conf.REQUIRE_APPROVAL, "all")
+    fresh = _fresh(tmp_path)
+    assert run(fresh).status == AWAITING_APPROVAL
+    row = fresh.get("k")
+    digest = payload_digest(row) if pinned == "same" else "0" * 64
+    fresh.record_approval(_decision(row, "etl", review.SCOPE_CODE, review.APPROVE, payload_digest=digest))
+    assert (fresh.lookup("k")[0] == HIT) is served
 
 
 def test_invalid_annotations_skip_the_entry_and_log(tmp_path, caplog):

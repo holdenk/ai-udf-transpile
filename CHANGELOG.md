@@ -16,6 +16,13 @@ two stay outside the test digest, like samples. Not done: `string_formats`,
 `structuredStrings` and `minStringEvidence` in the test spec (it would stale
 existing approvals, and `maxExamples` is outside it too).
 
+### A parked row is served once its tests are approved (2026-12-11)
+
+A row in `awaiting_approval` is served at its next lookup once the current
+project's newest decision approves its current tests, however that decision
+arrived (review file, `merge_remote`, another process); before, only
+`approve` released it. "Approval not required" does not release a parked row.
+
 ### ANSI mode is required, not just recommended (2026-12-10)
 
 `enable()` used to warn and carry on when `spark.sql.ansi.enabled` was off.

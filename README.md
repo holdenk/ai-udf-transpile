@@ -980,7 +980,9 @@ Changing them changes the test digest and sends parked rows back through
 verification. A reviewer annotation wins over a format set with
 `ai_udf_transpile.annotate` or learned from samples (above); those two are
 evidence like the samples themselves, so they are not part of the test digest.
-To check one project's annotations, approvals, and verified
+A parked row is served at its next lookup once the current project's newest
+decision approves its current tests, however that decision arrived (review
+file, shared store, another process). To check one project's annotations, approvals, and verified
 rewrites in next to the code:
 
 ```bash

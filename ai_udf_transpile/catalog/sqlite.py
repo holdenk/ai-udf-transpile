@@ -314,6 +314,10 @@ class SqliteCatalog:
                     (now, udf_key),
                 )
                 return WAIT, self._fetch(udf_key)
+            if row.status == AWAITING_APPROVAL:
+                released = self._release_parked(row, spark)
+                if released is not None:
+                    return HIT, released
             if row.status in {"pending", "running"}:
                 return WAIT, row
             if row.status == "failed":
@@ -653,6 +657,35 @@ class SqliteCatalog:
             "WHERE udf_key = ? AND status = ?",
             (AWAITING_APPROVAL, now, udf_key, from_status),
         )
+
+    def _release_parked(self, row: CacheRow, spark: Any) -> Optional[CacheRow]:
+        """Serve a parked row once this project's decisions approve its current tests.
+
+        Decisions arrive by review-file import, ``merge_remote`` or another process, not only
+        through ``review_tests``. "Approval not required" is not an approval: that never releases.
+        The check is repeated under the write lock; returns the released row.
+        """
+        from ai_udf_transpile.approval import SERVE, gate, row_approval_reasons
+
+        def approved(r: Optional[CacheRow]) -> bool:
+            return (
+                r is not None
+                and r.status == AWAITING_APPROVAL
+                and bool(r.test_digest)
+                and tolerance_serves(r.tolerance, spark)
+                and bool(row_approval_reasons(r, spark))
+                and gate(r, spark, self) == SERVE
+            )
+
+        if not approved(row):
+            return None
+        with self._immediate():
+            if not approved(self._fetch(row.udf_key)):
+                return None
+            if not self._apply(row.udf_key, APPROVE, "", "", stamp=False):
+                return None
+            logger.info("served parked row %s: this project approved its tests", row.udf_key[:12])
+            return self._fetch(row.udf_key)
 
     def mark_awaiting_approval(self, udf_key: str) -> None:
         """Park a verified rewrite for review. Accepts provisional (worker) or success rows."""
