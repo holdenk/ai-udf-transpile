@@ -7,6 +7,12 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Benchmark harness (2026-12-10)
+
+`bench/` is a config-driven harness that runs the python, arrow, static, bytecode and replayed AI
+arms over the same seeded data with setup excluded, a per-query baseline subtracted and a plan
+check per arm. It reports coverage, speedup, slower-than-Python cases and time payback of the
+one-time rewrite cost. Code only: no results and no AI catalogs. See `bench/README.md`.
 ### Serving honours `targets` (2026-12-10)
 
 The worker asked for and accepted only the kinds in `targets`, but serving

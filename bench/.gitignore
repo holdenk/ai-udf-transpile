@@ -1,0 +1,5 @@
+# Run output, filled catalogs, image build context
+out/
+catalogs/
+spark-builds/
+.venv*/
