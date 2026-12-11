@@ -37,9 +37,10 @@ about half the time.
 Every benchmark sets `partyOnStrings=true` before `enable()`, because the inline
 worker may poll at once. That covers `bench_catalog`, `bench_micro`,
 `bench_tpcds_udfs`, `bench_fhi_udfs`, `bench_bytecode_vs_static` and
-`fill_targets`. `bench_catalog` did not set it before and would have served no
-string UDF. `bench_fhi_udfs --sampled-strings-only` is gone: with the flag off
-it would now refuse every string UDF.
+`fill_targets`; the `bench/` harness already did. `bench_catalog` did not set
+it before and would have served no string UDF. `bench_fhi_udfs
+--sampled-strings-only` is gone: with the flag off it would now refuse every
+string UDF.
 
 ### The gate and prompts cover the bugs filed against Spark's own transpiler (2026-12-11)
 
@@ -94,6 +95,7 @@ gate five of them survived or a correct rewrite was rejected.
 arms over the same seeded data with setup excluded, a per-query baseline subtracted and a plan
 check per arm. It reports coverage, speedup, slower-than-Python cases and time payback of the
 one-time rewrite cost. Code only: no results and no AI catalogs. See `bench/README.md`.
+
 ### Serving honours `targets` (2026-12-10)
 
 The worker asked for and accepted only the kinds in `targets`, but serving
