@@ -30,6 +30,14 @@ rejection memory keys on `payload_digest`, which includes tolerance and
 captures, so a shared row with the rejected SQL and another tolerance is not
 recognised as rejected; and `requeue` is still not fenced by the claim token.
 
+### A parked row is served once its tests are approved (2026-12-11)
+
+A row in `awaiting_approval` is served at its next lookup once the current
+project's newest decision approves its current tests, however that decision
+arrived (review file, `merge_remote`, another process; with write-back, at the
+next review sync); before, only
+`approve` released it. "Approval not required" does not release a parked row.
+
 ### String inputs need partyOnStrings; JSON draws keep the sampled keys (2026-12-11)
 
 With `partyOnStrings` off (the default), a string parameter drew only `NULL`.
