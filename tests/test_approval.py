@@ -276,6 +276,49 @@ def test_writeback_local_rejection_beats_remote_approval(tmp_path):
     assert reader.lookup("k")[0] == HIT
 
 
+class _SqlBackend:
+    name = "fake"
+
+    def __init__(self, sql):
+        self.sql = sql
+
+    def run(self, job, sandbox):
+        return TranspileResult(kind="catalyst", sql=self.sql)
+
+
+@pytest.mark.parametrize("retry_verifies", [False, True])
+def test_writeback_local_rejection_outlives_a_retry(tmp_path, retry_verifies):
+    writer = SqliteCatalog(tmp_path / "w.sqlite")
+    _pending(writer, "k", greet, ["string"], "string")
+    unreviewed = _run(writer, "k")
+    conf.set_value(conf.REQUIRE_APPROVAL, "string")
+    reader = _bare_writeback(SqliteCatalog(tmp_path / "r.sqlite"), unreviewed)
+    assert reader.lookup("k")[0] == WAIT
+    assert reader.reject("k", "bob", "wrong on unicode")
+    writer.mark_awaiting_approval("k")
+    assert writer.approve("k", "alice")
+    reader._remote_success = lambda key: writer.get(key)
+
+    # The cooldown expires and the reader's worker retries with a different
+    # candidate. Failing writes that candidate over the rejected one; passing
+    # parks it for review and clears the reviewed_* stamp.
+    reader._staging._conn.execute("UPDATE cache SET status = 'pending' WHERE udf_key = 'k'")
+    assert reader.claim("k", "fake")
+    verdict = (True, None) if retry_verifies else (False, "mismatch")
+    process_row(
+        reader,
+        reader._staging.get("k"),
+        _SqlBackend("'hi ' || _udf_param_0"),
+        spark=None,
+        verify_fn=lambda **k: verdict,
+    )
+    local = reader._staging.get("k")
+    assert local.status == (AWAITING_APPROVAL if retry_verifies else "failed")
+    kind, row = reader.lookup("k")
+    assert kind == WAIT, "the shared table must not serve the payload rejected here"
+    assert row.catalyst_sql == "'hi ' || _udf_param_0"
+
+
 # -- the review script -------------------------------------------------------
 
 

@@ -19,7 +19,7 @@ import logging
 import threading
 from typing import Any, Optional
 
-from ai_udf_transpile.catalog import HIT, WAIT, CacheRow, dumps, tolerance_serves
+from ai_udf_transpile.catalog import HIT, WAIT, CacheRow, dumps, payload_digest, tolerance_serves
 from ai_udf_transpile.catalog.delta import _ident, _row_from_spark, _sql_str
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.targets import TranspileResult
@@ -116,15 +116,15 @@ def _rejected_here(local: Optional[CacheRow], remote: CacheRow) -> bool:
     """The local row holds a reviewer's rejection of the same payload the remote row serves.
 
     A rejected row keeps its candidate and its reviewed_* stamp (status failed,
-    or pending again after the cooldown); an approved row is a local success
-    and never reaches the remote fallthrough.
+    or pending again after the cooldown) until a retry writes a new candidate;
+    rejected_digests remembers the payload past that. An approved row is a
+    local success and never reaches the remote fallthrough.
     """
-    return (
-        local is not None
-        and local.status != "success"
-        and bool(local.reviewed_at)
-        and _payload(local) == _payload(remote)
-    )
+    if local is None or local.status == "success":
+        return False
+    if local.reviewed_at and _payload(local) == _payload(remote):
+        return True
+    return payload_digest(remote) in local.rejected_digests
 
 
 class WritebackCatalog:

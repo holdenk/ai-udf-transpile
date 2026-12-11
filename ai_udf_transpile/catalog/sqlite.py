@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS cache (
     claimed_at TEXT,
     created_at TEXT,
     updated_at TEXT,
+    rejected_digests TEXT,
     claim_token TEXT
 )
 """
@@ -112,6 +113,7 @@ def _row_from_sql(raw: sqlite3.Row) -> CacheRow:
         written_back_at=raw["written_back_at"] if "written_back_at" in keys else None,
         reviewed_by=raw["reviewed_by"] if "reviewed_by" in keys else None,
         reviewed_at=raw["reviewed_at"] if "reviewed_at" in keys else None,
+        rejected_digests=loads_list(raw["rejected_digests"]) if "rejected_digests" in keys else [],
         claim_token=raw["claim_token"] if "claim_token" in keys else None,
     )
 
@@ -159,6 +161,8 @@ class SqliteCatalog:
                 self._conn.execute("ALTER TABLE cache ADD COLUMN reviewed_by TEXT")
             if "reviewed_at" not in cols:
                 self._conn.execute("ALTER TABLE cache ADD COLUMN reviewed_at TEXT")
+            if "rejected_digests" not in cols:
+                self._conn.execute("ALTER TABLE cache ADD COLUMN rejected_digests TEXT")
             if "claim_token" not in cols:
                 self._conn.execute("ALTER TABLE cache ADD COLUMN claim_token TEXT")
 
@@ -546,7 +550,15 @@ class SqliteCatalog:
             )
             return [_row_from_sql(raw) for raw in cur.fetchall()]
 
-    def _review(self, udf_key: str, sql: str, args: tuple, expected_digest: Optional[str]) -> bool:
+    def _review(
+        self,
+        udf_key: str,
+        sql: str,
+        args: tuple,
+        expected_digest: Optional[str],
+        *,
+        remember_rejection: bool = False,
+    ) -> bool:
         """Run a review UPDATE; with a digest, only if the row still has the payload the reviewer saw."""
         with self._lock:
             # IMMEDIATE takes the write lock now, so no other process can swap the
@@ -557,6 +569,14 @@ class SqliteCatalog:
                 ok = (
                     expected_digest is None or (row is not None and payload_digest(row) == expected_digest)
                 ) and self._conn.execute(sql, args).rowcount == 1
+                if ok and remember_rejection and row is not None:
+                    # Outlives retries: a retry's new candidate replaces the row's
+                    # payload and reviewed_* stamp, but this payload stays rejected.
+                    digests = [*row.rejected_digests, payload_digest(row)]
+                    self._conn.execute(
+                        "UPDATE cache SET rejected_digests = ? WHERE udf_key = ?",
+                        (dumps(list(dict.fromkeys(digests))), udf_key),
+                    )
                 self._conn.execute("COMMIT")
                 return ok
             except Exception:
@@ -587,7 +607,7 @@ class SqliteCatalog:
             WHERE udf_key = ? AND status = ?
             """
         args = (rejection_error(reviewer, reason), now, reviewer, now, now, udf_key, AWAITING_APPROVAL)
-        return self._review(udf_key, sql, args, expected_digest)
+        return self._review(udf_key, sql, args, expected_digest, remember_rejection=True)
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int:
         from datetime import datetime, timedelta, timezone

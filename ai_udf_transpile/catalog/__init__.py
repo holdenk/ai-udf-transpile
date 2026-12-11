@@ -130,6 +130,10 @@ class CacheRow:
     # whenever a new payload is written: a fresh rewrite needs a fresh review.
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
+    # Local SQLite only: payload_digest of every payload a reviewer here
+    # rejected. Kept across retries, unlike reviewed_*, so the shared table
+    # cannot serve a rejected payload back. Not a shared-table column.
+    rejected_digests: list[str] = field(default_factory=list)
     # Set by claim(), cleared when the attempt ends or is reclaimed. Worker
     # writes carry it, so an attempt that was reclaimed cannot touch the row
     # a newer attempt owns. Not a shared-table column.
