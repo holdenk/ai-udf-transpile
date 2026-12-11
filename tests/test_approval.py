@@ -248,6 +248,27 @@ def test_writeback_reviewed_remote_is_served(tmp_path):
     assert reader._staging.get("k").reviewed_by == "alice"
 
 
+@pytest.mark.parametrize("origin", ["human", "bytecode"])
+def test_writeback_remote_exempt_origin_is_not_trusted(tmp_path, origin):
+    # Anyone who can append to the shared table can write origin='human':
+    # only a row registered here earns the exemption.
+    writer = SqliteCatalog(tmp_path / "w.sqlite")
+    _pending(writer, "k", greet, ["string"], "string")
+    writer.mark_success("k", TranspileResult(kind="catalyst", sql="concat('hi ', _udf_param_0)"), origin)
+    remote = writer.get("k")
+    conf.set_value(conf.REQUIRE_APPROVAL, "all")
+    assert writer.lookup("k")[0] == HIT, "the writer's own row stays exempt"
+
+    reader = _bare_writeback(SqliteCatalog(tmp_path / "r.sqlite"), remote)
+    kind, row = reader.lookup("k")
+    assert kind == WAIT and row.status == AWAITING_APPROVAL
+    local = reader._staging.get("k")
+    assert local.origin == f"writeback:{origin}", "the backfilled copy keeps provenance, not the exemption"
+    assert reader.lookup("k")[0] == WAIT
+    assert reader.approve("k", "alice")
+    assert reader.lookup("k")[0] == HIT
+
+
 def test_writeback_local_rejection_beats_remote_approval(tmp_path):
     # Reader parks an unreviewed shared rewrite and rejects it.
     writer = SqliteCatalog(tmp_path / "w.sqlite")

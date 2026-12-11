@@ -15,6 +15,7 @@ a misconfigured or unreachable table never breaks UDF definition.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 from typing import Any, Optional
@@ -106,6 +107,20 @@ def _table_tuple(row: CacheRow) -> tuple:
         row.reviewed_by,
         row.reviewed_at,
     )
+
+
+def _untrusted_origin(remote: CacheRow) -> CacheRow:
+    """A shared-table row with an approval-exempt origin, renamed so it is not exempt here.
+
+    Anyone who can append to the shared table can write origin='human'; only a
+    row registered or translated in this catalog earns the exemption. The
+    prefix keeps the provenance for the review script and the backfilled copy.
+    """
+    from ai_udf_transpile.approval import EXEMPT_ORIGINS
+
+    if remote.origin in EXEMPT_ORIGINS:
+        return dataclasses.replace(remote, origin=f"writeback:{remote.origin}")
+    return remote
 
 
 def _payload(row: CacheRow) -> tuple:
@@ -273,6 +288,8 @@ class WritebackCatalog:
         if kind == HIT:
             return kind, row
         remote = self._remote_success(udf_key)
+        if remote is not None:
+            remote = _untrusted_origin(remote)
         if remote is not None and remote.reconstructable() and tolerance_serves(remote.tolerance, spark):
             from ai_udf_transpile.approval import blocks_serving
 
