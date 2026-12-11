@@ -7,6 +7,15 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Library approve and reject require the reviewed digest (2026-12-10)
+
+The 2026-12-07 pin was opt-in: `catalog.approve(key, reviewer)` with no
+`expected_digest` still signed off whatever payload sat on the row by then,
+on SQLite, Delta and the write-back wrapper. `expected_digest` is now a
+required keyword on `approve` and `reject`, and an empty one raises
+`ValueError`. Breaking for key-only callers: pass `payload_digest(row)` of the
+row you reviewed. The CLI's `--approve`/`--reject` without `--digest` pin the
+row they resolve, so a payload swapped in after that is still refused.
 ### A shared-table row cannot claim it needs no review (2026-12-10)
 
 `requireApproval` exempts rewrites with origin `human` or `bytecode`, and the
