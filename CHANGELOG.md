@@ -13,6 +13,46 @@ evidence for a direction, not a promise about your cluster.
 arms over the same seeded data with setup excluded, a per-query baseline subtracted and a plan
 check per arm. It reports coverage, speedup, slower-than-Python cases and time payback of the
 one-time rewrite cost. Code only: no results and no AI catalogs. See `bench/README.md`.
+### Serving honours `targets` (2026-12-10)
+
+The worker asked for and accepted only the kinds in `targets`, but serving
+took any cached row: the key has no kind, so a session pinned to `java_udf`
+was served a Catalyst rewrite another session had filled. A row this session
+would never serve now sends the UDF to a twin key, the way a Rust row a
+session cannot run already did: `spark_version` gains one `+no-<kind>` per
+excluded kind, in sorted order (`+no-rust` is the one-kind case, unchanged).
+The twin gets its own rewrite, and the worker offers it only the kinds its
+sessions serve. The other row is never touched: routing is decided on
+side-effect-free reads (the write-back table's row included) before lookup,
+which may park or re-queue a row. Provisional and awaiting-approval rows count
+too. A `gpu_kernel` row counts as `java_udf`, as in the worker.
+
+### Write-back readers agree on a key's newest row (2026-12-10)
+
+A reader picked a key's row from the shared table with `ORDER BY updated_at
+DESC LIMIT 1`, on one-second stamps. Two writers publishing in the same
+second tied, and which row a reader served depended on append order.
+Catalog stamps now carry microseconds (rows written before still sort
+correctly against them, and `parse_iso` reads both forms), and ties on
+`updated_at` break on `created_at`, then the payload columns, so every
+reader picks the same row. Writers with skewed clocks still order by their
+own clocks: a writer whose clock is behind can lose to an older row.
+
+### register_impl no longer overwrites rows it should leave alone (2026-12-10)
+
+`register_impl` replaced the catalog row in any status. If its reconstruction
+smoke test then failed, the rewrite that had been serving was gone: the key
+was left failed with nothing to serve. It also overwrote a row a worker was
+still transpiling, and re-registering the exact rewrite a reviewer had
+rejected, or that was awaiting approval, put it in service, since human rows
+are never gated. Now a failed smoke test puts the previous local success
+back, publish state included (a shared-table row is never copied in this
+way), and `register_impl` raises `ValueError` for a `running` or
+`provisional` row whose claim is younger than `claimTimeoutSeconds`, and for
+the same payload that is awaiting approval or was rejected (also after a
+retry cleared the review stamp, through `rejected_digests`). A different
+payload still replaces the row and clears its review. Catalogs gain
+`get_local()`, which never falls through to the shared table.
 
 ### Library approve and reject require the reviewed digest (2026-12-10)
 

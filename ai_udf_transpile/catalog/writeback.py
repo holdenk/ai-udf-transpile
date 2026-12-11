@@ -248,12 +248,20 @@ class WritebackCatalog:
             rows = self._spark.sql(
                 f"SELECT * FROM {self._table} "
                 f"WHERE udf_key = {_sql_str(udf_key)} AND status = 'success' "
-                "ORDER BY updated_at DESC LIMIT 1"
+                # Payload columns break same-updated_at ties (rows from
+                # before sub-second stamps), so every reader picks the same one.
+                "ORDER BY updated_at DESC, created_at DESC, target_kind DESC, catalyst_sql DESC, "
+                "impl_source DESC, impl_class DESC, impl_entry DESC LIMIT 1"
             ).collect()
         except Exception:
             logger.debug("writeback lookup against %s failed", self._table, exc_info=True)
             return None
         return _row_from_spark(rows[0]) if rows else None
+
+    def remote_success(self, udf_key: str) -> Optional[CacheRow]:
+        """The shared-table row lookup would act on for ``udf_key``; no local side effects."""
+        remote = self._remote_success(udf_key)
+        return None if remote is None else _untrusted_origin(remote)
 
     def _backfill(self, remote: CacheRow) -> None:
         """Warm the local cache with a remote success; marked written-back so it never echoes."""
@@ -282,6 +290,9 @@ class WritebackCatalog:
     def get(self, udf_key: str) -> Optional[CacheRow]:
         row = self._staging.get(udf_key)
         return row if row is not None else self._remote_success(udf_key)
+
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
+        return self._staging.get(udf_key)
 
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]:
         kind, row = self._staging.lookup(udf_key, spark=spark)

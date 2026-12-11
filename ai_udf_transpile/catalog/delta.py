@@ -16,6 +16,7 @@ from ai_udf_transpile.catalog import (
     CacheRow,
     dumps,
     failure_retry_blocked,
+    iso_format,
     iso_now,
     loads_dict,
     loads_list,
@@ -24,6 +25,7 @@ from ai_udf_transpile.catalog import (
     rejection_error,
     require_digest,
     tolerance_serves,
+    utc_now,
 )
 from ai_udf_transpile.targets import TranspileResult
 
@@ -189,6 +191,9 @@ class DeltaCatalog:
         return _row_from_spark(rows[0])
 
     def get(self, udf_key: str) -> Optional[CacheRow]:
+        return self._select(udf_key)
+
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
         return self._select(udf_key)
 
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]:
@@ -403,7 +408,11 @@ class DeltaCatalog:
         tolerance: Optional[float] = None,
         reviewed_by: Optional[str] = None,
         reviewed_at: Optional[str] = None,
+        publish_ready: bool = False,
+        written_back_at: Optional[str] = None,
     ) -> None:
+        # publish_ready / written_back_at are SQLite staging flags; a Delta
+        # catalog has no write-back staging to restore.
         if not return_type or not input_types:
             raise ValueError("upsert_success requires known types")
         now = iso_now()
@@ -543,11 +552,9 @@ class DeltaCatalog:
         return self._review(udf_key, sets, reviewer, expected_digest)
 
     def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int:
-        from datetime import datetime, timedelta, timezone
+        from datetime import timedelta
 
-        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=timeout_seconds)).strftime(
-            "%Y-%m-%dT%H:%M:%S"
-        )
+        cutoff = iso_format(utc_now() - timedelta(seconds=timeout_seconds))
         now = iso_now()
         before = self.spark.sql(
             f"SELECT COUNT(*) AS n FROM {self.table} WHERE status IN ('running', 'provisional')"

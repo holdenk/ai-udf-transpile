@@ -66,17 +66,31 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Microseconds: write-back readers pick a key's newest row by updated_at,
+# and two rows stamped in the same second tied. Older rows have no
+# fraction; as strings they still sort before any later stamp, because the
+# first 19 characters differ unless the second is the same, and then the
+# shorter string sorts first.
+_ISO_FORMATS = ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S")
+
+
+def iso_format(value: datetime) -> str:
+    return value.strftime(_ISO_FORMATS[0])
+
+
 def iso_now() -> str:
-    return utc_now().strftime("%Y-%m-%dT%H:%M:%S")
+    return iso_format(utc_now())
 
 
 def parse_iso(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
-    try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+    for fmt in _ISO_FORMATS:
+        try:
+            return datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
 
 
 def dumps(value: Any) -> str:
@@ -131,6 +145,9 @@ class CacheRow:
     # Local SQLite staging flag: set once this success row has been appended
     # to the configured write-back table. Not a shared-table column.
     written_back_at: Optional[str] = None
+    # Local SQLite staging flag: the success passed every check and may be
+    # appended to the write-back table. Not a shared-table column.
+    publish_ready: bool = False
     # Manual approval (requireApproval). Set when a person approved the
     # current payload, or rejected it (then status is failed). Cleared
     # whenever a new payload is written: a fresh rewrite needs a fresh review.
@@ -189,6 +206,10 @@ class CacheRow:
 
 class Catalog(Protocol):
     def get(self, udf_key: str) -> Optional[CacheRow]: ...
+
+    def get_local(self, udf_key: str) -> Optional[CacheRow]:
+        """This catalog's own row: never a shared-table row (``get`` may fall through)."""
+        ...
 
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]: ...
 
@@ -252,6 +273,8 @@ class Catalog(Protocol):
         tolerance: Optional[float] = None,
         reviewed_by: Optional[str] = None,
         reviewed_at: Optional[str] = None,
+        publish_ready: bool = False,
+        written_back_at: Optional[str] = None,
     ) -> None: ...
 
     def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None: ...

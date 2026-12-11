@@ -8,7 +8,6 @@ SQLite/Delta. Do not deploy a broker.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import logging
 import os
 import sys
@@ -27,8 +26,8 @@ from ai_udf_transpile.targets import (
     KIND_GPU_KERNEL,
     KIND_JAVA_UDF,
     KIND_RUST,
-    NO_RUST_SUFFIX,
     TranspileResult,
+    excluded_kinds,
 )
 from ai_udf_transpile.verify import (
     hypothesis_check,
@@ -67,7 +66,7 @@ def _reported_model(backend: Any) -> Optional[str]:
 
 
 def _no_rust_row(row: Any) -> bool:
-    return (getattr(row, "spark_version", "") or "").endswith(NO_RUST_SUFFIX)
+    return KIND_RUST in excluded_kinds(getattr(row, "spark_version", ""))
 
 
 def _rust_offered(spark: Any, input_types: list[str], return_type: str) -> bool:
@@ -133,7 +132,9 @@ def process_row(
         else:
             job = row.as_job()
             wanted = conf.get_csv(conf.TARGETS, spark, conf.DEFAULTS[conf.TARGETS])
-            job.targets = [k for k in job.targets if k in wanted]
+            # A twin row exists because its sessions do not serve these kinds.
+            excluded = excluded_kinds(row.spark_version)
+            job.targets = [k for k in job.targets if k in wanted and k not in excluded]
             if not _no_rust_row(row) and _rust_offered(spark, job.input_types, job.return_type):
                 job.targets = [*job.targets, KIND_RUST]
             if not job.targets:
@@ -248,11 +249,11 @@ def process_row(
                     set_catalog(catalog)
                     if spark is not None:
                         set_session(spark)
-            from ai_udf_transpile.transpiler import no_rust_routing
+            from ai_udf_transpile.transpiler import twin_routing
 
             # A twin row is reached through its twin key; without forcing it,
-            # a session that can run Rust would smoke-test the Rust row instead.
-            with no_rust_routing() if _no_rust_row(row) else contextlib.nullcontext():
+            # a session that serves the main row's kind would smoke-test that row.
+            with twin_routing(excluded_kinds(row.spark_version)):
                 smoke_err = sql_reconstruction_error(result) or smoke_test_reconstruction(
                     spark,
                     source_text=row.source_text,
