@@ -149,7 +149,7 @@ def test_legacy_row_without_tests_gets_code_scope(reviewer_client, parked):
     parked._conn.execute("UPDATE cache SET test_digest = NULL, test_spec_json = NULL WHERE udf_key = 'k'")
     row = parked.get("k")
     page = reviewer_client.get("/row/k/").content.decode()
-    assert "approve rewrite" in page and "No test spec recorded" in page
+    assert "approve rewrite" in page and "None recorded (legacy row)" in page
     response = _decide(reviewer_client, row, "approve", scope="code", test_digest="")
     assert "approved; served" in _messages(response)
     assert parked.get("k").status == "success" and parked.get("k").reviewed_by == "alice"
@@ -369,3 +369,96 @@ def test_export_download(reviewer_client, parked):
     assert entry["code_digest"] == row.code_digest
     assert [a["reviewer"] for a in entry["approvals"]] == ["alice"]
     assert json.loads(reviewer_client.get("/export/", {"project": "ml"}).content)["entries"] == []
+
+
+def test_catalog_names_the_udf_and_shows_this_projects_newest_decision(reviewer_client, parked):
+    row = parked.get("k")
+    page = reviewer_client.get("/", {"project": "etl"}).content.decode()
+    assert ">greet</a>" in page and "decision in etl" in page
+    _decide(reviewer_client, row, "approve", project="etl")
+    page = reviewer_client.get("/", {"status": "all", "project": "etl"}).content.decode()
+    assert "approved by alice" in page and "(same tests)" not in page
+    assert "approved by alice" not in reviewer_client.get("/", {"status": "all"}).content.decode()
+    # A decision on other tests is shown as such: the gate does not count it for these.
+    parked._conn.execute("UPDATE cache SET test_digest = ? WHERE udf_key = 'k'", ("e" * 64,))
+    page = reviewer_client.get("/", {"status": "all", "project": "etl"}).content.decode()
+    assert 'approved by alice <span class="muted">(different tests)</span>' in page
+    parked.record_approval(
+        Approval(
+            project="ml", code_digest=row.code_digest, scope=SCOPE_TESTS, decision=REJECT, reviewer="dave"
+        )
+    )
+    assert (
+        "rejected in <code>ml</code> by dave"
+        in reviewer_client.get("/row/k/", {"project": "etl"}).content.decode()
+    )
+    assert "rejected by dave" in reviewer_client.get("/", {"status": "all", "project": "ml"}).content.decode()
+
+
+def test_row_page_heading_is_the_function_name(reader_client, parked):
+    page = reader_client.get("/row/k/").content.decode()
+    assert "<h1>greet<span" in page and "<title>greet</title>" in page
+
+
+def test_a_row_that_failed_verification_is_not_called_legacy(reader_client, parked):
+    parked._conn.execute(
+        "UPDATE cache SET status = 'failed', test_digest = NULL, test_spec_json = NULL WHERE udf_key = 'k'"
+    )
+    page = reader_client.get("/row/k/").content.decode()
+    assert "legacy" not in page and "did not pass verification" in page
+    parked._conn.execute("UPDATE cache SET status = 'pending' WHERE udf_key = 'k'")
+    assert "none yet: not verified" in reader_client.get("/row/k/").content.decode()
+
+
+def test_samples_are_a_table_that_marks_null_and_empty(reader_client, parked, monkeypatch):
+    from aut_ui.review import data
+
+    monkeypatch.setattr(data, "SAMPLES_SHOWN", 4)
+    parked.record_samples("k", [[None], [" Ada "], [""], ['{"a": 1}']])
+    page = reader_client.get("/row/k/").content.decode()
+    assert '<table class="samples">' in page and "<th>name</th>" in page
+    assert '<td class="null"><span>NULL</span></td>' in page
+    assert '<td class="null"><span>&quot;&quot;</span></td>' in page
+    assert '<td class="str"><span> Ada </span></td>' in page
+    assert '<td class="str"><span>{&quot;a&quot;: 1}</span></td>' in page
+    assert "The latest 4 sampled rows." in page
+
+
+def test_annotation_errors_scroll_to_the_form(reviewer_client, parked):
+    page = reviewer_client.get("/row/k/").content.decode()
+    assert 'action="/row/k/annotate/#annotations"' in page and 'id="annotations"' in page
+
+
+def test_reader_is_told_the_annotations_are_the_tested_ones(reader_client, parked):
+    row = parked.get("k")
+    parked.set_annotations("default", row.code_digest, {**ANNOTATIONS, "notes": "codes A or B"}, "alice")
+    page = reader_client.get("/row/k/").content.decode()
+    assert "The tests above ran" not in page, "re-verification pending: the shown tests are the old ones"
+    assert "<details><summary>" in page and "alice" in page
+    from ai_udf_transpile.backends.fake import FakeBackend
+    from ai_udf_transpile.worker import process_row
+
+    assert parked.claim("k", "fake")
+    process_row(parked, parked.get("k"), FakeBackend(), spark=None, verify_fn=lambda **k: (True, None))
+    page = reader_client.get("/row/k/").content.decode()
+    assert "The tests above ran with these annotations. Notes: codes A or B" in page
+
+
+def test_login_page_has_no_nav_links(client, db):
+    page = client.get("/login/").content.decode()
+    assert 'href="/export/' not in page and "log out" not in page
+
+
+@pytest.mark.parametrize(
+    ("source", "name"),
+    [
+        ("def greet(name: str) -> str:\n    return name\n", "greet"),
+        ("@cached\nasync def fetch(x):\n    return x\n", "fetch"),
+        ("lambda x: x + 1", ""),
+        ("", ""),
+    ],
+)
+def test_udf_name(source, name):
+    from aut_ui.review.data import udf_name
+
+    assert udf_name(source) == name

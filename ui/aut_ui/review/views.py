@@ -45,14 +45,17 @@ def index(request):
     status = request.GET.get("status", DEFAULT_STATUS)
     with data.open_catalog() as catalog:
         counts = catalog.status_counts()
-        rows = catalog.list_rows(None if status == "all" else status, ROW_LIMIT)
+        rows = [
+            {**data.summary(r), "decision": data.latest_decision(catalog, r, project)}
+            for r in catalog.list_rows(None if status == "all" else status, ROW_LIMIT)
+        ]
     tabs = [("all", sum(counts.values())), *sorted(counts.items())]
     context = {
         "project": project,
         "status": status,
         "tabs": tabs,
         "total": dict(tabs).get(status, 0),
-        "rows": [data.summary(r) for r in rows],
+        "rows": rows,
     }
     return render(request, "review/catalog.html", context)
 

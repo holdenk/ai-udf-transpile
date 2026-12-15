@@ -2,33 +2,53 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}ai-udf-transpile review{% endblock %}</title>
 <style>
 body { font: 14px/1.4 system-ui, sans-serif; margin: 0; color: #222; }
-header { background: #234; color: #fff; padding: .5em 1em; display: flex; gap: 1em; align-items: center; }
+header { background: #234; color: #fff; padding: .5em 1em; display: flex; flex-wrap: wrap; gap: .4em 1em; align-items: center; }
 header a { color: #fff; }
 header form { margin: 0 0 0 auto; }
 main { padding: 1em; max-width: 72em; }
+h1 { font-size: 1.6em; margin: .4em 0 .1em; overflow-wrap: anywhere; }
+h1 .sig { font: 1rem ui-monospace, monospace; color: #555; margin-left: .5em; }
 table { border-collapse: collapse; width: 100%; }
 th, td { border-bottom: 1px solid #ddd; padding: .3em .5em; text-align: left; vertical-align: top; }
+td code { overflow-wrap: anywhere; }
 pre { background: #f5f5f5; padding: .6em; overflow-x: auto; white-space: pre-wrap; }
 code { background: #f5f5f5; }
-.tabs a { margin-right: 1em; }
+.scroll { overflow-x: auto; }
+.key, .muted { color: #666; }
+.key { overflow-wrap: anywhere; }
+.tabs a { margin-right: 1em; display: inline-block; }
 .tabs a.on { font-weight: bold; }
+.status { display: inline-block; padding: 0 .4em; border-radius: 3px; background: #eee; white-space: nowrap; }
+.status.awaiting_approval { background: #fff4d6; }
+.status.success { background: #e3f2e5; }
+.status.failed { background: #fbe4e4; }
+.messages { padding: 0; }
 .messages li { list-style: none; padding: .4em .6em; margin-bottom: .3em; background: #e8f4e8; }
 .messages li.error { background: #fbe4e4; }
 .warn { background: #fff4d6; padding: .4em .6em; }
 .err { color: #a00; }
+table.samples td { font-family: ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+table.samples td.null { color: #888; font-style: italic; }
+table.samples td.str span { background: #eaf0fa; }
+button.approve { background: #1e7a34; border: 1px solid #165c27; color: #fff; padding: .3em .9em; }
+button.reject { background: #fff; border: 1px solid #a00; color: #a00; padding: .3em .9em; }
+input[name=reason] { width: 100%; max-width: 40em; box-sizing: border-box; }
+textarea { width: 100%; max-width: 60em; box-sizing: border-box; font-family: ui-monospace, monospace; }
+details summary { cursor: pointer; }
 fieldset { margin: 1em 0; }
 </style>
 </head>
 <body>
 <header>
 <strong>ai-udf-transpile review</strong>
+{% if user.is_authenticated %}
 <a href="{% url 'catalog' %}?project={{ project|urlencode }}">catalog</a>
 <a href="{% url 'export' %}?project={{ project|urlencode }}">export</a>
 {% if user.is_staff %}<a href="{% url 'admin:index' %}">admin</a>{% endif %}
-{% if user.is_authenticated %}
 <form method="post" action="{% url 'logout' %}">{% csrf_token %}
 {{ user.get_username }}{% if not can_review %} (read-only){% endif %}
 <button>log out</button></form>

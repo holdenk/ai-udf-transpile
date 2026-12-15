@@ -7,6 +7,21 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Review UI: function names, this project's decision, readable samples (2026-12-15)
+
+From a screenshot pass over the Django UI. The catalog and row pages name
+each UDF by its Python function (the 64-character key stays, smaller), and
+the catalog shows each row's newest decision in the selected project, marked
+when it was made on other tests or another rewrite. That replaces "reviewed
+by", which tests-scope decisions never fill in. A failed or pending row is no
+longer called a "legacy row": it has no tests because it never passed
+verification. Sampled rows are a table under the parameter names, with `NULL`
+and the empty string marked. Other projects' rejects read "rejected", not
+"rejectd". An annotation error scrolls to the form. Approve and reject look
+different. A reader sees the tested annotations once instead of three times,
+and older annotations are collapsed. The pages fit a phone, and the login
+page shows no navigation links.
+
 ### Reviewer annotations beat string formats (2026-12-11)
 
 A reviewer's annotation for a parameter wins over a format set with

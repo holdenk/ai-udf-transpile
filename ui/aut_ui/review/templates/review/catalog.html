@@ -1,4 +1,5 @@
 {% extends "review/base.html" %}
+{% load review_extras %}
 {% block content %}
 <form method="get">
 <label>project <input name="project" value="{{ project }}"></label>
@@ -9,19 +10,20 @@
 {% for name, n in tabs %}<a href="?status={{ name|urlencode }}&amp;project={{ project|urlencode }}"{% if name == status %} class="on"{% endif %}>{{ name }} ({{ n }})</a>{% endfor %}
 </p>
 {% if rows|length < total %}<p>showing {{ rows|length }} of {{ total }}</p>{% endif %}
+<div class="scroll">
 <table>
-<tr><th>key</th><th>signature</th><th>origin / model</th><th>status</th><th>tests</th><th>reviewed by</th></tr>
+<tr><th>UDF</th><th>signature</th><th>status</th><th>decision in {{ project }}</th><th>origin / model</th></tr>
 {% for r in rows %}
 <tr>
-<td><a href="{% url 'row' r.udf_key %}?project={{ project|urlencode }}"><code>{{ r.udf_key|slice:":12" }}</code></a></td>
+<td><a href="{% url 'row' r.udf_key %}?project={{ project|urlencode }}">{{ r.name|default:"(unnamed)" }}</a><br><span class="key"><code>{{ r.udf_key|slice:":12" }}</code></span></td>
 <td>{{ r.signature }}</td>
+<td><span class="status {{ r.status }}">{{ r.status }}</span></td>
+<td>{% if r.decision %}{{ r.decision.decision|decided }} by {{ r.decision.reviewer }}{% if not r.decision.current %} <span class="muted">({{ r.decision.match }})</span>{% endif %}{% else %}<span class="muted">none</span>{% endif %}</td>
 <td>{{ r.origin|default:"?" }} / {{ r.model|default:"?" }}</td>
-<td>{{ r.status }}</td>
-<td><code>{{ r.test_digest|default:""|slice:":12" }}</code></td>
-<td>{{ r.reviewed_by|default:"" }}</td>
 </tr>
 {% empty %}
-<tr><td colspan="6">no rows with status {{ status }}</td></tr>
+<tr><td colspan="5">no rows with status {{ status }}</td></tr>
 {% endfor %}
 </table>
+</div>
 {% endblock %}

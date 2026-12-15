@@ -119,7 +119,8 @@ of a rerun workaround. It talks to the catalog only through the library; no
 ORM models over the catalog, no Spark session. Reviewers are the `reviewers`
 group (or superusers); everyone else logged in is read-only.
 
-Pages: catalog by status with counts, row detail (source, rewrite, test spec,
+Pages: catalog by status with counts, each UDF by its function name and its
+newest decision in the project, row detail (source, rewrite, test spec,
 samples, approval history, signals, annotation history), annotate (JSON,
 validated, optional "pin sampled rows as examples"), approve/reject tests,
 export download. Read-only JSON at `/api/`. A decision says what happened

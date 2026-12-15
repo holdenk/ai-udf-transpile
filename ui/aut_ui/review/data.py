@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import re
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -16,6 +17,9 @@ from ai_udf_transpile.review import signal
 from ai_udf_transpile.targets import KIND_JAVA_UDF, KIND_RUST
 
 SAMPLES_SHOWN = 3
+# Statuses a rewrite reaches only after verification passed: no test spec there means a legacy row.
+_VERIFIED = {"success", "awaiting_approval", "provisional"}
+_DEF = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(\w+)[ \t]*\(", re.M)
 
 
 @contextmanager
@@ -40,10 +44,17 @@ def json_native(value):
     return value is None or isinstance(value, (str, int, bool))
 
 
+def udf_name(source_text):
+    """The Python function's name, for people; the key stays the identity. Empty if there is none."""
+    found = _DEF.search(source_text or "")
+    return found.group(1) if found else ""
+
+
 def summary(row):
     params = ", ".join(f"{p}: {t}" for p, t in zip(row.param_names, row.input_types))
     return {
         "udf_key": row.udf_key,
+        "name": udf_name(row.source_text),
         "signature": f"({params}) -> {row.return_type}",
         "status": row.status,
         "origin": row.origin,
@@ -66,6 +77,16 @@ def _rewrite(row):
     return "catalyst", row.catalyst_sql or ""
 
 
+def sample_cell(value):
+    """(css class, text) for one sampled value. Strings stay raw, so a JSON payload reads as
+    JSON; NULL and the empty string are marked so neither passes for text."""
+    if value is None:
+        return "null", "NULL"
+    if isinstance(value, str):
+        return ("str", value) if value else ("null", '""')
+    return "value", json.dumps(value, ensure_ascii=False, default=str)
+
+
 def samples_digest(samples):
     """What the reviewer was shown, so a pin applies to those rows and not whatever arrived since."""
     return hashlib.sha256(json.dumps(samples, sort_keys=True, default=str).encode()).hexdigest()
@@ -85,6 +106,30 @@ def _approval(a, row, pdigest):
     }
 
 
+def latest_decision(catalog, row, project):
+    """The newest decision on this code in ``project`` -- the one the gate reads -- or None."""
+    found = catalog.approvals_for(row.code_digest, project) if row.code_digest else []
+    if not found:
+        return None
+    match = signal(found[0], row.test_digest, payload_digest(row))
+    return {
+        "decision": found[0].decision,
+        "reviewer": found[0].reviewer,
+        "created_at": found[0].created_at,
+        "match": match,
+        "current": match.startswith("same"),
+    }
+
+
+def _no_tests(row):
+    """Why a row has no test spec, in words a reviewer can act on."""
+    if row.status in _VERIFIED:
+        return "none recorded (legacy row): decisions cover only this exact rewrite"
+    if row.status == "failed":
+        return "none: this rewrite did not pass verification"
+    return "none yet: not verified"
+
+
 def detail(catalog, row, project):
     cdigest = row.code_digest
     pdigest = payload_digest(row)
@@ -94,9 +139,11 @@ def detail(catalog, row, project):
     approvals = [_approval(a, row, pdigest) for a in catalog.approvals_for(cdigest)]
     current = catalog.annotations_for(project, cdigest)
     kind, rewrite = _rewrite(row)
+    tested = {k: v for k, v in (current.annotations if current else {}).items() if k != "notes"}
     return {
         **summary(row),
         "project": project,
+        "param_names": row.param_names,
         "code_digest": cdigest,
         "payload_digest": pdigest,
         "source_text": row.source_text,
@@ -114,13 +161,18 @@ def detail(catalog, row, project):
         }
         if spec
         else None,
+        "no_tests": None if spec else _no_tests(row),
         "samples": samples,
+        "sample_cells": [[sample_cell(v) for v in s] for s in samples],
         "samples_digest": samples_digest(samples),
         "no_samples": not samples and sampleable(row.input_types),
         "approvals": [a for a in approvals if a["project"] == project],
         "signals": [a for a in approvals if a["project"] != project],
         "annotations": current.annotations if current else {},
         "annotation_id": current.id if current else "",
+        # The current annotations are the ones the shown tests ran (notes are for people).
+        "annotations_tested": bool(spec) and tested == annotations,
+        "notes": (current.annotations.get("notes") if current else "") or "",
         "annotation_history": [
             {"author": r.author, "created_at": r.created_at, "annotations": r.annotations}
             for r in catalog.annotation_history(project, cdigest)
