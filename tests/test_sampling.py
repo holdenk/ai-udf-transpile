@@ -186,6 +186,7 @@ def test_samples_captured_end_to_end(spark, sqlite_path, accumulator):
     enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
     spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
     conf.set_value(conf.SAMPLING, "true")  # opt-in
+    conf.set_value(conf.PARTY_ON_STRINGS, "true")  # the hook only samples a UDF it accepts
     conf.set_value(conf.SAMPLING_ACCUMULATOR, "true" if accumulator else "false")
     sinks_before = len(sampling._sinks)
     udf = UserDefinedFunction(greet, StringType())  # cache miss -> func wrapped

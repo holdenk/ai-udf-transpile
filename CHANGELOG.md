@@ -7,6 +7,41 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### String inputs need partyOnStrings; JSON draws keep the sampled keys (2026-12-11)
+
+With `partyOnStrings` off (the default), a string parameter drew only `NULL`.
+Without samples, a string UDF was then verified on no string content at all,
+and an identity rewrite of a string reversal passed. Now a UDF with a `string`
+input is not transpiled unless `partyOnStrings` is on. The hook declines it
+and `prefill` skips it with the reason, so the Python UDF runs. Breaking: set
+`spark.sql.experimental.aiUdfTranspile.partyOnStrings=true` to keep transpiling
+string UDFs. The `string` category in `inputCategories` is still required too,
+and the return type does not matter.
+
+A string rewrite is always verified as if the flag were on: random text and
+`NULL`, the built-in adversarial strings (`1_000`, `nan`, `ß`, ...), and any
+sampled rows. The worker and `register_impl` verify that way even in a session
+with the flag off, because only a session with the flag on serves the row.
+`hypothesis_check` itself now draws random text for strings with or without
+`party_on_strings`, and `_strategy_for` no longer takes `party_on_strings`.
+
+A JSON or query-string parameter mixes in plain text and `NULL`. The old
+`one_of(documents, documents, documents, none)` did not weight documents,
+because `st.one_of` drops repeated branches, so an explicit selector now picks
+a document four times in six and text or `NULL` once each. Half the
+JSON draws now keep every top-level sampled key, so a parser that indexes them
+is compared instead of raising `KeyError`. A nested object keeps its keys only
+when its value takes the observed type. Values still switch to another type
+about half the time.
+
+Every benchmark sets `partyOnStrings=true` before `enable()`, because the inline
+worker may poll at once. That covers `bench_catalog`, `bench_micro`,
+`bench_tpcds_udfs`, `bench_fhi_udfs`, `bench_bytecode_vs_static` and
+`fill_targets`; the `bench/` harness already did. `bench_catalog` did not set
+it before and would have served no string UDF. `bench_fhi_udfs
+--sampled-strings-only` is gone: with the flag off it would now refuse every
+string UDF.
+
 ### The gate and prompts cover the bugs filed against Spark's own transpiler (2026-12-11)
 
 The bugs and fixes filed under SPARK-54783 (Spark's static Python UDF
@@ -60,6 +95,7 @@ gate five of them survived or a correct rewrite was rejected.
 arms over the same seeded data with setup excluded, a per-query baseline subtracted and a plan
 check per arm. It reports coverage, speedup, slower-than-Python cases and time payback of the
 one-time rewrite cost. Code only: no results and no AI catalogs. See `bench/README.md`.
+
 ### Serving honours `targets` (2026-12-10)
 
 The worker asked for and accepted only the kinds in `targets`, but serving

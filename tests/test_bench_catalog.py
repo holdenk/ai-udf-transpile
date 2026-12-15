@@ -21,6 +21,7 @@ from pyspark.sql.types import DoubleType, LongType  # noqa: E402
 from pyspark.sql.udf import UserDefinedFunction  # noqa: E402
 
 from ai_udf_transpile import (  # noqa: E402
+    conf,
     enable,
     shutdown,
 )
@@ -46,6 +47,7 @@ def test_strict_comet_allows_a_sample_on_which_both_arms_raise(spark, sqlite_pat
     try:
         _pin_session(session)
         session.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
+        conf.set_value(conf.PARTY_ON_STRINGS, "true")  # parse_number takes str: refused without it
         UserDefinedFunction(parse_number, DoubleType())
         catalog = get_catalog()
         key = catalog._conn.execute("SELECT udf_key FROM cache").fetchone()[0]

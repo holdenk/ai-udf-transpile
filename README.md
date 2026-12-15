@@ -44,12 +44,15 @@ A working experiment, not a dependency:
   and compares outputs at a tolerance; a wrong-but-lucky rewrite can pass.
   The vacuous-pass traps (python raises on every example, SQL returns
   anything) are closed, but "verified" means "matched every sampled input",
-  not "faithful". String columns are not invented: a string may hold a
-  date, JSON, or a number. Set
-  `spark.sql.experimental.aiUdfTranspile.partyOnStrings` to generate
-  string values anyway, or turn on [real-row sampling](#real-row-sampling)
-  (off by default) so verification also runs on rows your job actually
-  saw. What is generated, how rows are judged, and how the gate itself is
+  not "faithful". Generated strings are the weakest evidence: random text
+  rarely looks like the date, JSON, or number a column really holds. So
+  UDFs with string inputs are refused (the Python UDF runs) unless
+  `spark.sql.experimental.aiUdfTranspile.partyOnStrings` is on; then they
+  are verified on random text, built-in adversarial strings (`1_000`,
+  `nan`, `ß`, ...), and, with [real-row sampling](#real-row-sampling)
+  (off by default), rows your job actually saw. When those rows are JSON
+  or query strings, Hypothesis draws more documents with the same keys.
+  What is generated, how rows are judged, and how the gate itself is
   tested: [docs/PROPERTY_TESTING.md](docs/PROPERTY_TESTING.md). And for
   service-calling UDFs the gate is only as
   strong as the verification env: with the service unreachable, a
@@ -136,8 +139,10 @@ f = udf(plus_one, LongType())  # first call: Python path; worker may fill cache
 Types must be known: every public parameter needs a recognized annotation
 (`int` / `float` / `str` / `bool` / `bytes` / `datetime`, or `list[...]` /
 `dict[...]` for array/map inputs) and `udf(..., returnType)` must be an
-atomic Spark type. `numeric`, `string`, `bool`, and `binary` inputs engage
-by default; `timestamp`, `map`, and `array` inputs engage only when
+atomic Spark type. `numeric`, `bool`, and `binary` inputs engage by
+default. `string` inputs engage only with
+`spark.sql.experimental.aiUdfTranspile.partyOnStrings=true` (off by
+default). `timestamp`, `map`, and `array` inputs engage only when
 `spark.sql.experimental.aiUdfTranspile.inputCategories` opts in. Untyped
 UDFs are ignored by this plugin (Spark's built-in `catalyst` transpiler
 may still try them).
@@ -187,7 +192,7 @@ python -m ai_udf_transpile.prefill jobs/ --dry-run   # list what it would key; n
 It recognizes `@udf(...)` defs, `udf(fn, returnType)` / `F.udf(f=fn, ...)`
 calls, and `spark.udf.register("name", fn, returnType)`, with the same
 gates as the runtime (annotated params, atomic return type,
-`inputCategories`). Anything whose runtime key it cannot prove statically
+`inputCategories`, `partyOnStrings` for string inputs). Anything whose runtime key it cannot prove statically
 is skipped with a reason (`-v` lists them): lambdas, functions imported
 from another module, closures over locals, non-literal or non-stdlib
 captures, names rebound at module level, Arrow or nondeterministic UDFs.
@@ -667,7 +672,7 @@ beat Python. The numbers, what changed and why are in
 
 ```bash
 examples/run_demos.sh --bench-fhi                       # or: python examples/bench_fhi_udfs.py
-python examples/bench_fhi_udfs.py --ai --only fhi_deidentify_text --sampled-strings-only
+python examples/bench_fhi_udfs.py --ai --only fhi_deidentify_text
 ```
 
 The perf graphs are generated from that CSV by a CLI tool

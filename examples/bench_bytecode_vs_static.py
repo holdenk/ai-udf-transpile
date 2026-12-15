@@ -171,7 +171,7 @@ def main() -> int:
     sqlite = os.path.join(tempfile.mkdtemp(prefix="ai-udf-bench-bc-"), "cache.sqlite")
     catalog = enable(spark, sqlite_path=sqlite, backend="bytecode", inline_worker=False)
     spark.conf.set(PY_TRANSPLIERS_CONF, "ai")
-    # greet raises on NULL; the name column really is text.
+    # greet takes text: string inputs are refused without it.
     conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
     bc_udfs: dict[str, UserDefinedFunction] = {}
     for name, fn, rtype, _df, _cols, _sample in functions:

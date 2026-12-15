@@ -27,8 +27,10 @@ BINARY_CODEX = PREFIX + "binary.codex"
 MAX_EXAMPLES = PREFIX + "maxExamples"
 # What the AI backends see: source (AST), bytecode, or source+bytecode.
 AI_REPRESENTATION = PREFIX + "aiRepresentation"
-# Invent string values during Hypothesis. Off: a string column may hold a
-# date, JSON, or a number, so random text is not evidence.
+# Transpile UDFs with string inputs. Off (the default): they are refused and
+# the Python UDF runs, since generated strings are weak evidence for a string
+# UDF. A string rewrite is always verified on random text, the built-in
+# adversarial strings ("1_000", "nan", "ß", ...) and any sampled rows.
 PARTY_ON_STRINGS = PREFIX + "partyOnStrings"
 # Fail verification when a string parameter was compared on fewer than this
 # many rows where both sides returned a value and that parameter was not NULL.

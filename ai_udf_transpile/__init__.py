@@ -372,7 +372,8 @@ def register_impl(
             func=func,
             samples=samples,
             tolerance=tolerance,
-            party_on_strings=conf.get_bool(conf.PARTY_ON_STRINGS, spark, False),
+            # Served only with partyOnStrings on, so verified that way (as the worker does).
+            party_on_strings=True,
             min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
             structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
             string_formats=string_formats,

@@ -34,6 +34,35 @@ def test_process_row_fake_success(tmp_path):
     assert row.origin == "fake"
 
 
+# A string row is only served with partyOnStrings on, so the worker verifies it
+# with the built-in strings even in a session with the flag off.
+def test_process_row_verifies_strings_with_party_even_when_off(tmp_path):
+    from ai_udf_transpile.backends.fake import greet
+
+    conf.set_value(conf.PARTY_ON_STRINGS, "false")
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    cat.insert_pending(
+        udf_key="k",
+        source_text=canonical_source_from_func(greet),
+        param_names=["name"],
+        input_types=["string"],
+        input_categories=["string"],
+        return_type="string",
+        spark_version="test",
+        closure_fingerprint="",
+        captures={},
+    )
+    assert cat.claim("k", "fake")
+    seen = []
+
+    def verify(**kwargs):
+        seen.append(kwargs["party_on_strings"])
+        return True, None
+
+    process_row(cat, cat.get("k"), FakeBackend(), spark=None, verify_fn=verify)
+    assert seen == [True]
+
+
 def test_process_row_hypothesis_failure_keeps_candidate(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
     src = canonical_source_from_func(plus_one)

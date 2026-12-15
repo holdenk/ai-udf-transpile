@@ -27,7 +27,7 @@ pytest.importorskip("pyspark")
 from pyspark.sql.types import StringType
 from pyspark.sql.udf import UserDefinedFunction
 
-from ai_udf_transpile import enable, register_impl
+from ai_udf_transpile import conf, enable, register_impl
 from ai_udf_transpile.backends.fake import kms_encrypt
 from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
@@ -100,6 +100,7 @@ def test_hallucinated_sql_with_boto3_is_the_documented_gap(spark):
 
 
 def test_fake_backend_declines_and_cooldown(spark, sqlite_path):
+    conf.set_value(conf.PARTY_ON_STRINGS, "true")  # string inputs are refused without it
     enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=True)
     spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
     UserDefinedFunction(kms_encrypt, StringType())

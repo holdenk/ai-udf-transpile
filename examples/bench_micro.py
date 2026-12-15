@@ -279,10 +279,10 @@ def use_kind(spark: SparkSession, run: KindRun, backend: str, *, inline_worker: 
     # Before enable(): the inline worker's first poll may claim a pending row
     # left in a resumed catalog, and must ask for this kind only.
     conf.set_value(conf.TARGETS, run.kind, spark)
+    # zfill/backwards/edit_distance take text: string inputs are refused without it.
+    conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
     catalog = enable(spark, sqlite_path=run.sqlite, backend=backend, inline_worker=inline_worker)
     spark.conf.set(PY_TRANSPLIERS_CONF, "ai")  # the built-in has its own arm
-    # zfill/backwards/edit_distance take text, and zfill raises on NULL.
-    conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
     conf.set_value(conf.POLL_INTERVAL, "0.2", spark)
     return catalog
 

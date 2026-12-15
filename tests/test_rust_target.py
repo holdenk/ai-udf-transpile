@@ -1562,6 +1562,7 @@ def test_a_session_that_cannot_run_rust_never_parks_the_rust_row(tmp_path):
     prior_catalog, prior_session = T.get_catalog(), T._SESSION_REF
     T._SESSION_REF = None  # spark=None: this session cannot run Rust
     T.set_catalog(cat)
+    conf.set_value(conf.PARTY_ON_STRINGS, "true")  # backwards takes str: refused without it
     try:
         tree = ast.parse("def backwards(name: str) -> str:\n    return name[::-1]\n")
 
@@ -1598,6 +1599,7 @@ def test_no_rust_routing_forces_the_twin_key(tmp_path):
     prior_catalog, prior_session = T.get_catalog(), T._SESSION_REF
     T._SESSION_REF = None
     T.set_catalog(cat)
+    conf.set_value(conf.PARTY_ON_STRINGS, "true")  # backwards takes str: refused without it
     try:
         tree = ast.parse("def backwards(name: str) -> str:\n    return name[::-1]\n")
 

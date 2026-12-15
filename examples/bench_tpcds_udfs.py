@@ -362,10 +362,11 @@ def main() -> int:
     sqlite = os.environ.get("AI_UDF_TRANSPILE_SQLITE") or os.path.join(
         tempfile.mkdtemp(prefix="ai-udf-tpcds-"), "cache.sqlite"
     )
+    # These patterns' strings are the values under test, and string inputs are
+    # refused without it. Before enable(): the inline worker may poll at once.
+    conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
     catalog = enable(spark, sqlite_path=sqlite, backend=ai_backend(spark), inline_worker=True)
     spark.conf.set(PY_TRANSPLIERS_CONF, "ai")
-    # strlen/upper raise on NULL. These patterns' strings are the values under test.
-    conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
     conf.set_value(conf.POLL_INTERVAL, "0.2", spark)
 
     # -- Seed samples: run each UDF once on domain-shaped rows so Hypothesis
