@@ -366,12 +366,12 @@ class DeltaCatalog:
         after = self._select(udf_key)
         return after is not None and after.status == "success"
 
-    def requeue(self, udf_key: str) -> None:
+    def requeue(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
         self.spark.sql(
             f"""
             UPDATE {self.table}
-            SET status = 'pending', claimed_at = NULL, updated_at = {_sql_str(iso_now())}
-            WHERE udf_key = {_sql_str(udf_key)} AND status IN ('running', 'provisional')
+            SET status = 'pending', claimed_at = NULL, claim_token = NULL, updated_at = {_sql_str(iso_now())}
+            WHERE udf_key = {_sql_str(udf_key)} AND status IN ('running', 'provisional'){_owned(claim_token)}
             """
         )
 

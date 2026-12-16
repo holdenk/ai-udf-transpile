@@ -528,8 +528,8 @@ class WritebackCatalog:
     def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool:
         return self._staging.promote_success(udf_key, claim_token=claim_token)
 
-    def requeue(self, udf_key: str) -> None:
-        self._staging.requeue(udf_key)
+    def requeue(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
+        self._staging.requeue(udf_key, claim_token=claim_token)
 
     def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
         self._staging.mark_awaiting_approval(udf_key, claim_token=claim_token)

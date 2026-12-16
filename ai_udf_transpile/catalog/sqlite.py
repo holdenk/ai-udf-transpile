@@ -510,13 +510,16 @@ class SqliteCatalog:
             )
             return cur.rowcount == 1
 
-    def requeue(self, udf_key: str) -> None:
-        """Back to pending: a worker's result was verified against tests that changed under it."""
+    def requeue(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
+        """Back to pending: a worker's result was verified against tests that changed under it.
+        With a token, only while that worker's claim still holds the row."""
+        owned, owned_args = _owned(claim_token)
         with self._lock:
             self._conn.execute(
-                "UPDATE cache SET status = 'pending', claimed_at = NULL, publish_ready = 0, updated_at = ? "
-                "WHERE udf_key = ? AND status IN ('running', 'provisional')",
-                (iso_now(), udf_key),
+                "UPDATE cache SET status = 'pending', claimed_at = NULL, claim_token = NULL, "
+                "publish_ready = 0, updated_at = ? "
+                "WHERE udf_key = ? AND status IN ('running', 'provisional')" + owned,
+                (iso_now(), udf_key, *owned_args),
             )
 
     def mark_publish_ready(self, udf_key: str) -> None:

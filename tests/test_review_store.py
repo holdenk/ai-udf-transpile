@@ -418,6 +418,18 @@ def test_requeue_only_takes_a_row_a_worker_holds(tmp_path):
     assert cat.get("k").status == "failed"
 
 
+def test_requeue_with_a_reclaimed_token_leaves_the_new_claim_alone(tmp_path):
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    pending(cat)
+    first = cat.claim("k", "fake")
+    cat._conn.execute("UPDATE cache SET status = 'pending' WHERE udf_key = 'k'")  # reclaimed
+    second = cat.claim("k", "fake")
+    cat.requeue("k", claim_token=first)
+    assert (cat.get("k").status, cat.get("k").claim_token) == ("running", second)
+    cat.requeue("k", claim_token=second)
+    assert (cat.get("k").status, cat.get("k").claim_token) == ("pending", None)
+
+
 def test_merge_remote_adds_once_marks_written_back_and_requeues(tmp_path):
     cat = parked(tmp_path / "c.sqlite")
     row = cat.get("k")

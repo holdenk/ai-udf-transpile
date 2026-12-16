@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import pytest
+from conftest import _ConfOnlySession
 from review_helpers import ScriptedBackend, parked, pending, review_tests, run
 
 from ai_udf_transpile import conf, review
 from ai_udf_transpile.catalog import AWAITING_APPROVAL, HIT, WAIT
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.targets import TranspileResult
+from ai_udf_transpile.worker import process_row
 
 DATE = {"params": {"p0": {"format": "date"}}}
 
@@ -154,6 +156,55 @@ def test_a_seed_is_not_exempt_from_approval(tmp_path):
     _approve_tests(cat)
     _repend(cat)
     assert run(cat).status == "success"
+
+
+def test_a_seed_that_does_not_compile_goes_to_the_backend(tmp_path, monkeypatch):
+    import ai_udf_transpile.worker as worker_mod
+
+    def no_javac(spark, source, class_name=None):
+        raise RuntimeError("cannot find symbol")
+
+    monkeypatch.setattr("ai_udf_transpile.javac.compile_java", no_javac)
+    monkeypatch.setattr(worker_mod, "smoke_test_reconstruction", lambda *a, **k: None)
+    conf.set_value(conf.REQUIRE_APPROVAL, "none")
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    row = pending(cat)
+    java = TranspileResult(kind="java_udf", java_source="class A {}", class_name="A", entry="e")
+    cat.put_seed("default", row.code_digest, java)
+    backend = ScriptedBackend("fresh")
+    token = cat.claim("k", "fake")
+    process_row(
+        cat,
+        cat.get("k"),
+        backend,
+        spark=_ConfOnlySession(),
+        verify_fn=lambda **k: (True, None),
+        claim_token=token,
+    )
+    done = cat.get("k")
+    assert (done.status, done.catalyst_sql, done.origin) == ("success", "fresh", "scripted")
+    assert len(backend.jobs) == 1 and cat.seed_for("default", row.code_digest) is None
+
+
+def test_a_reclaimed_attempt_does_not_requeue_the_new_claim(tmp_path):
+    cat = parked(tmp_path / "c.sqlite")
+    row = _approve_tests(cat)
+    _repend(cat)
+    first = cat.claim("k", "fake")
+    taken = {}
+
+    def verify(**kwargs):
+        # This attempt's claim went stale, another worker took the row, and
+        # the tests changed before this attempt finished verifying.
+        _repend(cat)
+        taken["token"] = cat.claim("k", "other")
+        ann = review.validate_annotations(DATE, ["p0"], ["string"])
+        cat.set_annotations("default", row.code_digest, ann, "alice")
+        return True, None
+
+    process_row(cat, cat.get("k"), ScriptedBackend(), spark=None, verify_fn=verify, claim_token=first)
+    after = cat.get("k")
+    assert (after.status, after.claim_token) == ("running", taken["token"]), "the new attempt keeps the row"
 
 
 def test_a_failing_annotation_read_fails_the_row_instead_of_verifying_without_it(tmp_path):

@@ -174,7 +174,8 @@ def process_row(
                 catalog.mark_failed(key, error, origin=origin, claim_token=token, **kw)
                 return
             catalog.fail_seed(project, cdigest)
-            process_row(catalog, row, backend, spark, verify_fn=verify_fn)  # now to the backend
+            # now to the backend, under the same claim
+            process_row(catalog, row, backend, spark, verify_fn=verify_fn, claim_token=token)
 
         rejected = rejected_rewrite(result) or _rust_refusal(spark, result, row) or unasked
         if rejected:
@@ -189,7 +190,16 @@ def process_row(
         ):
             from ai_udf_transpile.javac import compile_java
 
-            compiled = compile_java(spark, result.java_source, result.class_name)
+            try:
+                compiled = compile_java(spark, result.java_source, result.class_name)
+            except Exception as exc:
+                if origin != "manifest":
+                    raise  # failed below, keeping the source that did not compile
+                # A review file's rewrite that does not build here: like one that
+                # fails verification, the seed is dropped and the backend asked.
+                logger.info("seed did not compile key=%s: %s", key[:12], exc)
+                fail(f"{type(exc).__name__}: {exc}")
+                return
             result.binary = compiled.jar_bytes
             result.class_name = compiled.class_name
         max_examples = conf.get_int(conf.MAX_EXAMPLES, spark, int(conf.default_max_examples()))
@@ -244,7 +254,8 @@ def process_row(
                     party_on_strings=party_on_strings,
                 )
             ):
-                catalog.requeue(key)  # annotated while verifying: these results are for old tests
+                # Annotated while verifying: these results are for old tests.
+                catalog.requeue(key, claim_token=token)
                 logger.info("annotations changed during verification key=%s; requeued", key[:12])
                 return
             catalog.mark_success(
