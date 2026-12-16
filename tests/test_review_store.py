@@ -313,6 +313,18 @@ def test_lookup_does_not_serve_another_projects_approval(tmp_path):
     assert cat.lookup("k")[0] == HIT
 
 
+def test_a_row_another_project_parked_is_served_again_on_its_existing_approval(tmp_path):
+    conf.set_value(conf.PROJECT, "etl")
+    cat = parked(tmp_path / "c.sqlite")
+    assert review_tests(cat, "k", APPROVE, project="etl")
+    conf.set_value(conf.PROJECT, "ml")
+    assert cat.lookup("k")[1].status == AWAITING_APPROVAL, "ml has not approved: parked"
+    conf.set_value(conf.PROJECT, "etl")
+    kind, row = cat.lookup("k")
+    assert kind == HIT and row.status == "success", "etl's approval still covers these tests"
+    assert [a.project for a in cat.approvals_for(row.code_digest)] == ["etl"], "no new decision needed"
+
+
 def test_a_reject_revokes_a_row_served_under_tests(tmp_path):
     cat = parked(tmp_path / "c.sqlite")
     assert review_tests(cat, "k", APPROVE)
