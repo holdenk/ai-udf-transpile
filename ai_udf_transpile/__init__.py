@@ -89,6 +89,7 @@ def enable(
     """
     from ai_udf_transpile.catalog import open_catalog
     from ai_udf_transpile.catalog.delta import require_delta
+    from ai_udf_transpile.export import import_configured
     from ai_udf_transpile.transpiler import register_transpiler, set_catalog, set_session
     from ai_udf_transpile.worker import maybe_start_inline, stop_inline
 
@@ -141,6 +142,7 @@ def enable(
 
     opened = open_catalog(spark, sqlite_path=path)
     set_catalog(opened)
+    import_configured(opened, spark)
 
     use_inline = (
         conf.get_bool(conf.INLINE_WORKER, spark, True) if inline_worker is None else bool(inline_worker)
@@ -241,6 +243,8 @@ def _restore_success(catalog: Any, row: Any) -> None:
         tolerance=row.tolerance,
         reviewed_by=row.reviewed_by,
         reviewed_at=row.reviewed_at,
+        test_digest=row.test_digest,
+        test_spec=row.test_spec,
         publish_ready=row.publish_ready,
         written_back_at=row.written_back_at,
     )

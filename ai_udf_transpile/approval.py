@@ -30,7 +30,8 @@ import ast
 import re
 from typing import Any, Iterable, Optional
 
-from ai_udf_transpile import conf
+from ai_udf_transpile import conf, review
+from ai_udf_transpile.catalog import payload_digest
 
 # Origins that are not AI output.
 EXEMPT_ORIGINS = frozenset({"human", "bytecode"})
@@ -208,6 +209,31 @@ def row_approval_reasons(row: Any, spark: Any = None, *, origin: Optional[str] =
     )
 
 
-def blocks_serving(row: Any, spark: Any = None) -> bool:
-    """A success row that approval policy says must not be served yet."""
-    return not getattr(row, "reviewed_at", None) and bool(row_approval_reasons(row, spark))
+SERVE, PARK, STALE = "serve", "park", "stale"
+
+
+def gate(row: Any, spark: Any = None, catalog: Any = None) -> str:
+    """What requireApproval says about serving a verified row.
+
+    SERVE; PARK (this project has not approved it); STALE (verified against tests this
+    project's annotations no longer give). A row without a test digest keeps the old
+    ``reviewed_at`` rule; with one, only a decision in the current project counts.
+    """
+    if not row_approval_reasons(row, spark):
+        return SERVE
+    if not row.test_digest:
+        return SERVE if row.reviewed_at else PARK
+    project = review.current_project(spark)
+    recorded = catalog.annotations_for(project, row.code_digest)
+    if row.test_digest != review.current_digest(row, recorded.annotations if recorded else {}):
+        return STALE
+    pdigest = payload_digest(row)
+    latest = review.latest_decision(
+        [
+            a
+            for a in catalog.approvals_for(row.code_digest, project)
+            if (a.scope == review.SCOPE_TESTS and a.test_digest == row.test_digest)
+            or (a.scope == review.SCOPE_CODE and a.payload_digest == pdigest)
+        ]
+    )
+    return SERVE if latest is not None and latest.decision == review.APPROVE else PARK

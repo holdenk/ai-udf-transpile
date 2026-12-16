@@ -13,10 +13,11 @@ import os
 import sys
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Callable, Optional
 
-from ai_udf_transpile import conf
-from ai_udf_transpile.approval import row_approval_reasons
+from ai_udf_transpile import conf, review
+from ai_udf_transpile.approval import SERVE, STALE, gate, row_approval_reasons
 from ai_udf_transpile.backends import get_backend
 from ai_udf_transpile.backends.base import BackendDecline
 from ai_udf_transpile.catalog import Catalog, configured_tolerance, open_catalog, publish_verified
@@ -117,7 +118,12 @@ def process_row(
     origin = getattr(backend, "name", "unknown")
     model: Optional[str] = None
     result: Optional[TranspileResult] = None
+    seed: Optional[TranspileResult] = None
     try:
+        project = review.current_project(spark)
+        cdigest = row.code_digest
+        recorded = catalog.annotations_for(project, cdigest)
+        annotations = recorded.annotations if recorded else {}
         if (
             (row.origin == "human")
             and (row.catalyst_sql or row.impl_class or row.impl_source)
@@ -139,16 +145,23 @@ def process_row(
                 job.targets = [*job.targets, KIND_RUST]
             if not job.targets:
                 raise BackendDecline(f"no rewrite kind offered for targets={sorted(wanted)}")
-            with make_sandbox(
-                job,
-                inputs=conf.get_value(conf.AI_REPRESENTATION, spark),
-                gpu_kernel=(
-                    offered_abi(spark, job.input_types, job.return_type)
-                    if KIND_JAVA_UDF in job.targets
-                    else None
-                ),
-            ) as sandbox:
-                result = backend.run(job, sandbox)
+            job.annotations = annotations
+            seed = catalog.seed_for(project, cdigest)
+            if seed is not None:
+                # A rewrite from a review file; once it fails, the backend takes over.
+                # A copy: compiling fills in this one, and fail_seed names the stored seed.
+                result, origin = replace(seed), "manifest"
+            else:
+                with make_sandbox(
+                    job,
+                    inputs=conf.get_value(conf.AI_REPRESENTATION, spark),
+                    gpu_kernel=(
+                        offered_abi(spark, job.input_types, job.return_type)
+                        if KIND_JAVA_UDF in job.targets
+                        else None
+                    ),
+                ) as sandbox:
+                    result = backend.run(job, sandbox)
         model = result.model
         kind = KIND_JAVA_UDF if result.kind == KIND_GPU_KERNEL else result.kind
         unasked = (
@@ -156,16 +169,20 @@ def process_row(
             if origin != "human" and kind not in job.targets
             else None
         )
+
+        def fail(error: str, *, verification_failed: bool = False, **kw: Any) -> None:
+            if origin != "manifest":
+                if verification_failed and origin != "human":  # a human payload is not an AI answer
+                    kw["verification_failed"] = True
+                catalog.mark_failed(key, error, origin=origin, claim_token=token, **kw)
+                return
+            catalog.fail_seed(project, cdigest, seed)
+            # now to the backend, under the same claim
+            process_row(catalog, row, backend, spark, verify_fn=verify_fn, claim_token=token)
+
         rejected = rejected_rewrite(result) or _rust_refusal(spark, result, row) or unasked
         if rejected:
-            catalog.mark_failed(
-                key,
-                rejected,
-                origin=origin,
-                model=model or _reported_model(backend),
-                result=result,
-                claim_token=token,
-            )
+            fail(rejected, model=model or _reported_model(backend), result=result, verification_failed=True)
             logger.info("transpile rejected key=%s: %s", key[:12], rejected)
             return
         if (
@@ -176,7 +193,16 @@ def process_row(
         ):
             from ai_udf_transpile.javac import compile_java
 
-            compiled = compile_java(spark, result.java_source, result.class_name)
+            try:
+                compiled = compile_java(spark, result.java_source, result.class_name)
+            except Exception as exc:
+                if origin != "manifest":
+                    raise  # failed below, keeping the source that did not compile
+                # A review file's rewrite that does not build here: like one that
+                # fails verification, the seed is dropped and the backend asked.
+                logger.info("seed did not compile key=%s: %s", key[:12], exc)
+                fail(f"{type(exc).__name__}: {exc}")
+                return
             result.binary = compiled.jar_bytes
             result.class_name = compiled.class_name
         max_examples = conf.get_int(conf.MAX_EXAMPLES, spark, int(conf.default_max_examples()))
@@ -209,6 +235,8 @@ def process_row(
             samples=samples,
             tolerance=tolerance,
             party_on_strings=party_on_strings,
+            annotations=annotations,
+            param_names=row.param_names,
             min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
             structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
             string_formats=string_formats,
@@ -216,6 +244,23 @@ def process_row(
         if ok:
             # Provisional until the smoke test passes, so a concurrent query
             # does not pick up a rewrite that fails plan analysis.
+            spec = review.spec_for(
+                cdigest, annotations, tolerance=tolerance, party_on_strings=party_on_strings
+            )
+            tdigest = review.spec_digest(spec)
+            latest = catalog.annotations_for(project, cdigest)
+            if tdigest != review.spec_digest(
+                review.spec_for(
+                    cdigest,
+                    latest.annotations if latest else {},
+                    tolerance=tolerance,
+                    party_on_strings=party_on_strings,
+                )
+            ):
+                # Annotated while verifying: these results are for old tests.
+                catalog.requeue(key, claim_token=token)
+                logger.info("annotations changed during verification key=%s; requeued", key[:12])
+                return
             catalog.mark_success(
                 key,
                 result,
@@ -223,6 +268,8 @@ def process_row(
                 hypothesis_passed=True,
                 visible=False,
                 tolerance=tolerance,
+                test_digest=tdigest,
+                test_spec=spec,
                 claim_token=token,
             )
             # The reconstruction hook reads the process-global catalog/session.
@@ -251,13 +298,19 @@ def process_row(
                     return_type=row.return_type,
                 )
             if smoke_err:
-                catalog.mark_failed(key, smoke_err, origin=origin, model=model, claim_token=token)
+                fail(smoke_err, model=model, verification_failed=True)
                 logger.info("transpile failed (reconstruction) key=%s: %s", key[:12], smoke_err)
                 return
-            reasons = row_approval_reasons(row, spark, origin=origin)
-            if reasons:
-                # Passed every automated check, but requireApproval says a
-                # person signs off first: not served, not published.
+            fresh = catalog.get(key)
+            verdict = gate(fresh, spark, catalog) if fresh is not None else SERVE
+            if verdict == STALE:
+                # Annotated after the check above: these results are for old tests.
+                catalog.requeue(key, claim_token=token)
+                logger.info("annotations changed before approval key=%s; requeued", key[:12])
+                return
+            if verdict != SERVE:
+                # Passed every automated check, but requireApproval says a person
+                # in this project signs off first: not served, not published.
                 catalog.mark_awaiting_approval(key, claim_token=token)
                 logger.info(
                     "transpile awaiting approval key=%s origin=%s model=%s (%s); "
@@ -265,7 +318,7 @@ def process_row(
                     key[:12],
                     origin,
                     model,
-                    "; ".join(reasons),
+                    "; ".join(row_approval_reasons(fresh, spark)),
                 )
                 return
             if not catalog.promote_success(key, claim_token=token):
@@ -282,9 +335,7 @@ def process_row(
                 result.kind,
             )
             return
-        catalog.mark_failed(
-            key, err or "hypothesis failed", origin=origin, model=model, result=result, claim_token=token
-        )
+        fail(err or "hypothesis failed", model=model, result=result, verification_failed=True)
         logger.info("transpile failed key=%s origin=%s: %s", key[:12], origin, err)
     except BackendDecline as exc:
         try:
@@ -396,6 +447,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Poll the AI UDF transpile catalog")
     parser.add_argument("--sqlite-path", default=os.environ.get("AI_UDF_TRANSPILE_SQLITE"))
     parser.add_argument("--backend", default=os.environ.get("AI_UDF_TRANSPILE_BACKEND", "fake"))
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("AI_UDF_TRANSPILE_PROJECT") or review.DEFAULT_PROJECT,
+        help="project whose annotations and approvals apply (default: $AI_UDF_TRANSPILE_PROJECT)",
+    )
     parser.add_argument("--poll-interval", type=float, default=2.0)
     parser.add_argument("--once", action="store_true", help="process at most one row and exit")
     parser.add_argument("--no-spark", action="store_true", help="skip SparkSession (verify will fail)")
@@ -408,6 +464,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     conf.set_value(conf.CATALOG, "sqlite")
     conf.set_value(conf.SQLITE_PATH, args.sqlite_path)
     conf.set_value(conf.BACKEND, args.backend)
+    conf.set_value(conf.PROJECT, args.project)
     conf.set_value(conf.POLL_INTERVAL, args.poll_interval)
 
     spark = None

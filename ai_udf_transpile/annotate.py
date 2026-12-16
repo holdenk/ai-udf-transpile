@@ -34,7 +34,7 @@ def _string_indexes(input_types: list[str]) -> list[int]:
 
 def list_annotations(catalog: Any, out: TextIO) -> int:
     """Print every UDF with a string parameter and the format annotated on each. Returns the row count."""
-    rows = [row for row in catalog.list_rows() if len(_string_indexes(row.input_types)) > 0]
+    rows = [row for row in catalog.list_rows(limit=sys.maxsize) if len(_string_indexes(row.input_types)) > 0]
     if len(rows) == 0:
         print("no UDF with a string parameter in the catalog", file=out)
         return 0
@@ -76,7 +76,7 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
             list_annotations(catalog, out)
             return 0
         try:
-            row = resolve(catalog.list_rows(), args.key, kind="catalog row")
+            row = resolve(catalog.list_rows(limit=sys.maxsize), args.key, kind="catalog row")
             if args.command == "set":
                 catalog.set_string_format(row.udf_key, args.index, args.format)
                 print(f"set {row.udf_key} parameter {args.index} to {args.format}", file=out)

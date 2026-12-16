@@ -1,0 +1,93 @@
+{% extends "review/base.html" %}
+{% load review_extras %}
+{% block title %}{{ row.name|default:row.udf_key|slice:":40" }}{% endblock %}
+{% block content %}
+<h1>{{ row.name|default:"(unnamed)" }}<span class="sig">{{ row.signature }}</span></h1>
+<p class="key"><code>{{ row.udf_key }}</code></p>
+<p><span class="status {{ row.status }}">{{ row.status }}</span> &mdash; project <code>{{ project }}</code>{% if can_review and row.decidable %} &middot; <a href="#decide">decide</a>{% endif %}</p>
+<table>
+<tr><th>origin</th><td>{{ row.origin|default:"?" }} (backend {{ row.backend|default:"?" }}, model {{ row.model|default:"?" }})</td></tr>
+<tr><th>attempts</th><td>{{ row.attempts }} (verification retries: {{ row.verification_retries }}, where the AI answered and verification rejected it)</td></tr>
+<tr><th>flags</th><td>{% if row.flags %}{{ row.flags|join:"; " }}{% else %}none{% endif %}</td></tr>
+<tr><th>test digest</th><td>{% if row.test_digest %}<code>{{ row.test_digest }}</code>{% else %}{{ row.no_tests }}{% endif %}</td></tr>
+<tr><th>payload digest</th><td><code>{{ row.payload_digest }}</code></td></tr>
+<tr><th>code digest</th><td><code>{{ row.code_digest }}</code></td></tr>
+{% if row.reviewed_by %}<tr><th>reviewed</th><td>{{ row.reviewed_by }} {{ row.reviewed_at|stamp }}</td></tr>{% endif %}
+{% if row.error %}<tr><th>error</th><td>{{ row.error }}</td></tr>{% endif %}
+</table>
+
+<h2>Python</h2>
+<pre>{{ row.source_text }}</pre>
+{% if row.captures %}<h3>captures</h3><pre>{{ row.captures|pretty }}</pre>{% endif %}
+
+<h2>Rewrite ({{ row.rewrite_kind }})</h2>
+<pre>{{ row.rewrite|default:"(none)" }}</pre>
+
+<h2>Tests</h2>
+{% if row.test_spec %}
+<p>tolerance {{ row.test_spec.tolerance }}, partyOnStrings {{ row.test_spec.party_on_strings }}, pinned examples {{ row.test_spec.pinned_examples }}</p>
+{% if row.test_spec.annotations %}<pre>{{ row.test_spec.annotations|pretty }}</pre>
+{% else %}<p class="muted">No annotations: built-in edge cases, generated values and the real rows sampled by then.</p>{% endif %}
+{% else %}<p>{{ row.no_tests|capfirst }}.</p>{% endif %}
+
+<h2>Sampled real inputs</h2>
+{% if row.samples %}
+<p class="muted">The latest {{ row.samples|length }} sampled row{{ row.samples|length|pluralize }}. Verification uses the rows sampled when it runs, so one that arrived since may not have been checked.</p>
+<div class="scroll"><table class="samples">
+<tr>{% for p in row.param_names %}<th>{{ p }}</th>{% endfor %}</tr>
+{% for s in row.sample_cells %}<tr>{% for kind, text in s %}<td class="{{ kind }}"><span>{{ text }}</span></td>{% endfor %}</tr>{% endfor %}
+</table></div>
+{% elif row.no_samples %}<p class="warn">No real input rows were sampled: verification uses only built-in and generated values.</p>
+{% else %}<p class="muted">none</p>{% endif %}
+
+<h2>Approvals in project {{ project }}</h2>
+<ul>
+{% for a in row.approvals %}
+<li>{{ a.created_at|stamp }} {{ a.reviewer }} {{ a.decision }} {{ a.scope }} <code>{% if a.scope == "tests" %}{{ a.test_digest|slice:":16" }}{% else %}{{ a.payload_digest|slice:":16" }}{% endif %}</code>{% if a.reason %} &mdash; {{ a.reason }}{% endif %}</li>
+{% empty %}<li>none</li>{% endfor %}
+</ul>
+
+<h2>Signals from other projects</h2>
+<p>Same code, different data: shown for context, never counted as an approval here.</p>
+<ul>
+{% for a in row.signals %}
+<li>{{ a.decision|decided }} in <code>{{ a.project }}</code> by {{ a.reviewer }} {{ a.created_at|stamp }} ({{ a.match }}){% if a.reason %} &mdash; {{ a.reason }}{% endif %}</li>
+{% empty %}<li>none</li>{% endfor %}
+</ul>
+
+{% if can_review and row.decidable %}
+<h2 id="decide">Decide</h2>
+<form method="post" action="{% url 'decide' row.udf_key %}">{% csrf_token %}
+<input type="hidden" name="project" value="{{ project }}">
+<input type="hidden" name="scope" value="{% if row.test_digest %}tests{% else %}code{% endif %}">
+<input type="hidden" name="test_digest" value="{{ row.test_digest|default:'' }}">
+<input type="hidden" name="payload_digest" value="{{ row.payload_digest }}">
+{% if row.status == "success" %}<p>This row is served. A reject here stops serving it in <code>{{ project }}</code> at its next lookup.</p>{% endif %}
+<p>{% if row.test_digest %}Are these tests sufficient for <code>{{ project }}</code>? Any rewrite that passes them will be served.{% else %}No tests recorded: this decision covers only the rewrite above.{% endif %}</p>
+<p><label>reason<br><input name="reason"></label></p>
+<button class="approve" name="decision" value="approve">{% if row.test_digest %}approve tests{% else %}approve rewrite{% endif %}</button>
+<button class="reject" name="decision" value="reject">{% if row.test_digest %}reject tests{% else %}reject rewrite{% endif %}</button>
+</form>
+{% endif %}
+
+<h2 id="annotations">Annotations</h2>
+{% if can_review %}
+<form method="post" action="{% url 'annotate' row.udf_key %}#annotations">{% csrf_token %}
+<input type="hidden" name="project" value="{{ project }}">
+<input type="hidden" name="annotation_id" value="{{ row.annotation_id }}">
+<input type="hidden" name="samples_digest" value="{{ row.samples_digest }}">
+{% if annotate_error %}<p class="err">{{ annotate_error }}</p>{% endif %}
+<textarea name="annotations" rows="14">{% if annotate_text is not None %}{{ annotate_text }}{% else %}{{ row.annotations|pretty }}{% endif %}</textarea>
+<p><label><input type="checkbox" name="pin"> pin latest sampled rows as examples</label></p>
+<button>save annotations</button>
+<p>Changing annotations changes the test digest: parked rewrites go back through verification.</p>
+</form>
+{% elif not row.annotations %}<p class="muted">none</p>
+{% elif row.annotations_tested %}<p>The tests above ran with these annotations.{% if row.notes %} Notes: {{ row.notes }}{% endif %}</p>
+{% else %}<pre>{{ row.annotations|pretty }}</pre>{% endif %}
+
+<h3>history</h3>
+{% for h in row.annotation_history %}
+<details><summary>{{ h.created_at|stamp }} {{ h.author }}</summary><pre>{{ h.annotations|pretty }}</pre></details>
+{% empty %}<p class="muted">none</p>{% endfor %}
+{% endblock %}

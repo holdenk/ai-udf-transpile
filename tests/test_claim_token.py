@@ -181,7 +181,8 @@ def test_delta_worker_writes_carry_the_claim_token():
     cat.promote_success("k", claim_token="tok")
     cat.mark_failed("k", "boom", claim_token="tok")
     cat.mark_awaiting_approval("k", claim_token="tok")
-    assert len(sql) == 4
+    cat.requeue("k", claim_token="tok")
+    assert len(sql) == 5
     for statement in sql:
         assert "AND claim_token = 'tok'" in statement
 
