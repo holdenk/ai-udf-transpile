@@ -462,3 +462,76 @@ def test_udf_name(source, name):
     from aut_ui.review.data import udf_name
 
     assert udf_name(source) == name
+
+
+def test_a_tie_shows_the_reject_the_gate_counts(reviewer_client, parked):
+    row = parked.get("k")
+    for decision, who in ((REJECT, "dave"), (APPROVE, "erin")):  # the approve is stored last
+        parked.record_approval(
+            Approval(
+                project="default",
+                code_digest=row.code_digest,
+                scope=SCOPE_TESTS,
+                decision=decision,
+                reviewer=who,
+                test_digest=row.test_digest,
+                created_at="2026-12-01T10:00:00.000000",
+            )
+        )
+    page = reviewer_client.get("/", {"status": "all"}).content.decode()
+    assert "rejected by dave" in page and "approved by erin" not in page
+
+
+def test_a_gpu_kernel_row_shows_its_java_and_its_kernel(reader_client, parked):
+    parked._conn.execute(
+        "UPDATE cache SET target_kind = 'gpu_kernel', impl_source = 'class LowBits {}', "
+        "impl_entry = '__device__ void udf() {}', catalyst_sql = NULL WHERE udf_key = 'k'"
+    )
+    page = reader_client.get("/row/k/").content.decode()
+    assert (
+        "Rewrite (gpu_kernel)" in page and "class LowBits {}" in page and "__device__ void udf() {}" in page
+    )
+
+
+def test_a_bad_hidden_annotate_field_is_a_400(reviewer_client, parked):
+    form = {"annotations": "{}", "annotation_id": "9" * 33}
+    response = reviewer_client.post("/row/k/annotate/", form)
+    assert response.status_code == 400 and "at most 32 characters" in response.content.decode()
+
+
+def test_a_save_that_lands_after_the_page_check_is_refused(reviewer_client, parked, monkeypatch):
+    from aut_ui.review import views
+
+    row = parked.get("k")
+    parked.record_samples("k", [["Ada"]])
+    page = _api_row(reviewer_client)
+    real_pin = views.pin_examples
+
+    def racing(annotations, rows):
+        # Another reviewer's save commits between this request's check and its write.
+        parked.set_annotations("default", row.code_digest, ANNOTATIONS, "bob")
+        return real_pin(annotations, rows)
+
+    monkeypatch.setattr(views, "pin_examples", racing)
+    form = {"annotations": "{}", "pin": "on", "samples_digest": page["samples_digest"], "annotation_id": ""}
+    response = reviewer_client.post("/row/k/annotate/", form)
+    assert response.status_code == 409 and "changed since this page" in response.content.decode()
+    assert [r.author for r in parked.annotation_history("default", row.code_digest)] == ["bob"]
+
+
+def test_a_served_row_with_tests_can_still_be_rejected(reviewer_client, parked):
+    row = parked.get("k")
+    _decide(reviewer_client, row, "approve")
+    page = reviewer_client.get("/row/k/").content.decode()
+    assert 'id="decide"' in page and "A reject here stops serving it" in page
+    [note] = _messages(_decide(reviewer_client, parked.get("k"), "reject"))
+    assert "stops being served at its next lookup" in note
+    parked._conn.execute("UPDATE cache SET test_digest = NULL, test_spec_json = NULL WHERE udf_key = 'k'")
+    assert 'id="decide"' not in reviewer_client.get("/row/k/").content.decode(), "legacy: exact rewrite only"
+
+
+def test_samples_are_not_called_the_inputs_it_was_checked_on(reader_client, parked):
+    parked.record_samples("k", [["Ada"]])
+    page = reader_client.get("/row/k/").content.decode()
+    assert "Sampled real inputs" in page and "may not have been checked" in page
+    assert "checked on" not in page

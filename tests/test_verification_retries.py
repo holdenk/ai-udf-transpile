@@ -82,7 +82,8 @@ def test_new_annotations_start_the_budget_over(tmp_path):
     cat = parked(tmp_path / "c.sqlite")
     cat._conn.execute("UPDATE cache SET verification_retries = 2 WHERE udf_key = 'k'")
     row = cat.get("k")
-    cat.set_annotations("default", row.code_digest, validate_annotations({}, ["p0"], ["string"]), "alice")
+    date = validate_annotations({"params": {"p0": {"format": "date"}}}, ["p0"], ["string"])
+    cat.set_annotations("default", row.code_digest, date, "alice")
     again = cat.get("k")
     assert (again.status, again.attempt_count, again.verification_retries) == ("pending", 0, 0)
 

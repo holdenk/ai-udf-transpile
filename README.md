@@ -1005,8 +1005,9 @@ A Django review UI (catalog browser, annotate, approve tests, export) lives in
 
 ```bash
 pip install -e ui
-cd ui && AI_UDF_UI_DEBUG=1 AI_UDF_TRANSPILE_SQLITE=/tmp/ai_udf_transpile.sqlite \
-  python manage.py migrate && python manage.py createsuperuser && python manage.py runserver
+cd ui
+export AI_UDF_UI_DEBUG=1 AI_UDF_TRANSPILE_SQLITE=/tmp/ai_udf_transpile.sqlite
+python manage.py migrate && python manage.py createsuperuser && python manage.py runserver
 ```
 
 Reviewers are the `reviewers` group. Design, the gate rule, and what is not

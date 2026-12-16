@@ -10,7 +10,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from ai_udf_transpile import approve
 from ai_udf_transpile.export import build_review_file, dumps_review_file
-from ai_udf_transpile.review import SCOPE_TESTS, pin_examples
+from ai_udf_transpile.review import SCOPE_TESTS, AnnotationConflict, pin_examples, test_annotations
 from aut_ui.review import data
 from aut_ui.review.access import reviewer_only
 from aut_ui.review.forms import AnnotateForm, DecisionForm
@@ -127,10 +127,11 @@ def annotate(request, udf_key):
             )
 
         if not form.is_valid():
-            return refuse("; ".join(form.errors["annotations"]), 400)
+            return refuse("; ".join(e for errors in form.errors.values() for e in errors), 400)
+        changed = "refused: the annotations were changed since this page was shown"
         current = catalog.annotations_for(project, row.code_digest)
         if form.cleaned_data["annotation_id"] != (str(current.id) if current else ""):
-            return refuse("refused: the annotations were changed since this page was shown", 409)
+            return refuse(changed, 409)
         annotations = form.cleaned_data["annotations"]
         pinned = skipped = 0
         if form.cleaned_data["pin"]:
@@ -140,11 +141,23 @@ def annotate(request, udf_key):
             usable = [s for s in samples if len(s) == len(row.param_names) and data.json_native(s)]
             pinned, skipped = len(usable), len(samples) - len(usable)
             annotations = pin_examples(annotations, usable)
-        catalog.set_annotations(project, row.code_digest, annotations, request.user.get_username())
+        try:
+            # Checked again in the write's own transaction: another save may have landed since.
+            catalog.set_annotations(
+                project,
+                row.code_digest,
+                annotations,
+                request.user.get_username(),
+                expected_id=form.cleaned_data["annotation_id"],
+            )
+        except AnnotationConflict:
+            return refuse(changed, 409)
     note = (
         f"; pinned {pinned} sampled row(s), skipped {skipped} (not JSON-native)" if pinned or skipped else ""
     )
-    messages.success(request, f"annotations saved{note}; parked rewrites will be re-verified")
+    retest = test_annotations(annotations) != test_annotations(current.annotations if current else {})
+    then = "parked rewrites will be re-verified" if retest else "the tests are unchanged"
+    messages.success(request, f"annotations saved{note}; {then}")
     return redirect(_row_url(udf_key, project))
 
 

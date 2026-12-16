@@ -10,7 +10,7 @@ import pytest
 from review_helpers import decision_on, parked, run
 
 from ai_udf_transpile import approve, conf, review
-from ai_udf_transpile.catalog import AWAITING_APPROVAL
+from ai_udf_transpile.catalog import AWAITING_APPROVAL, payload_digest
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.review import APPROVE, REJECT, SCOPE_CODE, SCOPE_TESTS, Approval
 
@@ -194,6 +194,21 @@ def test_interactive_review_of_a_row_without_tests_decides_the_rewrite(tmp_path)
     counts = approve.review(cat, reviewer="d", input_fn=lambda p: prompts.append(p) or "y", out=io.StringIO())
     assert counts["approved"] == 1 and prompts[0].startswith("approve this rewrite?")
     assert [a.scope for a in cat.approvals_for(row.code_digest)] == [SCOPE_CODE]
+
+
+def test_interactive_review_with_scope_code_decides_the_rewrite(tmp_path, monkeypatch):
+    path, row = _setup(tmp_path)
+    prompts = []
+    real = approve.review
+
+    def answering(catalog, **kw):
+        return real(catalog, input_fn=lambda p: prompts.append(p) or "y", **kw)
+
+    monkeypatch.setattr(approve, "review", answering)
+    assert _cli(path, "--scope", "code")[0] == 0
+    assert prompts[0].startswith("approve this rewrite?"), "row has tests, but code scope was asked for"
+    [a] = SqliteCatalog(path).approvals_for(row.code_digest)
+    assert (a.scope, a.decision, a.payload_digest) == (SCOPE_CODE, APPROVE, payload_digest(row))
 
 
 # -- --annotate ---------------------------------------------------------------

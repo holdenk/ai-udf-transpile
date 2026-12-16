@@ -207,6 +207,27 @@ def test_a_reclaimed_attempt_does_not_requeue_the_new_claim(tmp_path):
     assert (after.status, after.claim_token) == ("running", taken["token"]), "the new attempt keeps the row"
 
 
+def test_a_result_whose_tests_changed_before_the_approval_check_is_requeued(tmp_path):
+    ann = review.validate_annotations(DATE, ["p0"], ["string"])
+
+    class Racing(SqliteCatalog):
+        raced = False
+
+        def mark_success(self, key, *args, **kwargs):
+            if not self.raced:
+                self.raced = True
+                # Recorded after the worker's last look at the annotations, while the row still runs.
+                self.set_annotations("default", self.get(key).code_digest, ann, "alice")
+            return super().mark_success(key, *args, **kwargs)
+
+    conf.set_value(conf.REQUIRE_APPROVAL, "all")
+    cat = Racing(tmp_path / "c.sqlite")
+    pending(cat)
+    assert run(cat).status == "pending", "verified against the old tests: not parked, verified again"
+    again = run(cat)
+    assert again.status == AWAITING_APPROVAL and again.test_spec["annotations"] == ann
+
+
 def test_a_failing_annotation_read_fails_the_row_instead_of_verifying_without_it(tmp_path):
     class Flaky(SqliteCatalog):
         def annotations_for(self, *a):

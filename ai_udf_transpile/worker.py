@@ -13,10 +13,11 @@ import os
 import sys
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Callable, Optional
 
 from ai_udf_transpile import conf, review
-from ai_udf_transpile.approval import SERVE, gate, row_approval_reasons
+from ai_udf_transpile.approval import SERVE, STALE, gate, row_approval_reasons
 from ai_udf_transpile.backends import get_backend
 from ai_udf_transpile.backends.base import BackendDecline
 from ai_udf_transpile.catalog import Catalog, configured_tolerance, open_catalog, publish_verified
@@ -117,6 +118,7 @@ def process_row(
     origin = getattr(backend, "name", "unknown")
     model: Optional[str] = None
     result: Optional[TranspileResult] = None
+    seed: Optional[TranspileResult] = None
     try:
         project = review.current_project(spark)
         cdigest = row.code_digest
@@ -147,7 +149,8 @@ def process_row(
             seed = catalog.seed_for(project, cdigest)
             if seed is not None:
                 # A rewrite from a review file; once it fails, the backend takes over.
-                result, origin = seed, "manifest"
+                # A copy: compiling fills in this one, and fail_seed names the stored seed.
+                result, origin = replace(seed), "manifest"
             else:
                 with make_sandbox(
                     job,
@@ -173,7 +176,7 @@ def process_row(
                     kw["verification_failed"] = True
                 catalog.mark_failed(key, error, origin=origin, claim_token=token, **kw)
                 return
-            catalog.fail_seed(project, cdigest)
+            catalog.fail_seed(project, cdigest, seed)
             # now to the backend, under the same claim
             process_row(catalog, row, backend, spark, verify_fn=verify_fn, claim_token=token)
 
@@ -299,7 +302,13 @@ def process_row(
                 logger.info("transpile failed (reconstruction) key=%s: %s", key[:12], smoke_err)
                 return
             fresh = catalog.get(key)
-            if fresh is not None and gate(fresh, spark, catalog) != SERVE:
+            verdict = gate(fresh, spark, catalog) if fresh is not None else SERVE
+            if verdict == STALE:
+                # Annotated after the check above: these results are for old tests.
+                catalog.requeue(key, claim_token=token)
+                logger.info("annotations changed before approval key=%s; requeued", key[:12])
+                return
+            if verdict != SERVE:
                 # Passed every automated check, but requireApproval says a person
                 # in this project signs off first: not served, not published.
                 catalog.mark_awaiting_approval(key, claim_token=token)

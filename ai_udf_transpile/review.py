@@ -54,6 +54,10 @@ class AnnotationError(ValueError):
     pass
 
 
+class AnnotationConflict(Exception):
+    """The annotations changed since the caller read them."""
+
+
 def _sha(value: Any) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
@@ -96,22 +100,28 @@ def current_project(spark: Any = None) -> str:
 # -- annotations --------------------------------------------------------------
 
 
+def _one_of(value: Any, allowed: Any, where: str, what: str) -> str:
+    """``value`` if it is one of the ``allowed`` names; a list or object is refused, not hashed."""
+    if not isinstance(value, str) or value not in allowed:
+        raise AnnotationError(f"{where}: {what} {value!r} not one of {sorted(allowed)}")
+    return value
+
+
 def _field(spec: Any, where: str, depth: int) -> dict:
     if not isinstance(spec, dict):
         raise AnnotationError(f"{where}: expected an object")
-    ftype = spec.get("type", "string")
-    if ftype not in FIELD_TYPES:
-        raise AnnotationError(f"{where}: type {ftype!r} not one of {sorted(FIELD_TYPES)}")
-    presence = spec.get("presence", "always")
-    if presence not in PRESENCE:
-        raise AnnotationError(f"{where}: presence {presence!r} not one of {sorted(PRESENCE)}")
+    ftype = _one_of(spec.get("type", "string"), FIELD_TYPES, where, "type")
+    presence = _one_of(spec.get("presence", "always"), PRESENCE, where, "presence")
     out: dict[str, Any] = {"type": ftype, "presence": presence}
     if depth >= _MAX_DEPTH and ftype in ("object", "array"):
         raise AnnotationError(f"{where}: nested deeper than {_MAX_DEPTH}")
     if ftype == "object":
         out["fields"] = _fields(spec.get("fields", {}), where, depth + 1)
     if ftype == "array":
-        out["items"] = _field({**spec.get("items", {}), "presence": "always"}, f"{where}[]", depth + 1)
+        items = spec.get("items", {})
+        if not isinstance(items, dict):
+            raise AnnotationError(f"{where}[]: expected an object")
+        out["items"] = _field({**items, "presence": "always"}, f"{where}[]", depth + 1)
         out["items"].pop("presence")
     return out
 
@@ -128,9 +138,7 @@ def _param(name: str, spark_type: str, spec: Any) -> dict:
         raise AnnotationError(f"{where}: expected an object")
     if spark_type.strip().lower() != "string":
         raise AnnotationError(f"{where}: formats annotate string inputs, not {spark_type}")
-    fmt = spec.get("format")
-    if fmt not in FORMATS:
-        raise AnnotationError(f"{where}: format {fmt!r} not one of {sorted(FORMATS)}")
+    fmt = _one_of(spec.get("format"), FORMATS, where, "format")
     out: dict[str, Any] = {"format": fmt, "nullable": bool(spec.get("nullable", True))}
     if fmt == "json":
         out["fields"] = _fields(spec.get("fields", {}), where, 1)
@@ -145,10 +153,7 @@ def _param(name: str, spark_type: str, spec: Any) -> dict:
             raise AnnotationError(f"{where}: enum needs a non-empty list of string values")
         out["values"] = list(values)
     elif fmt == "number":
-        kind = spec.get("kind", "float")
-        if kind not in NUMBER_KINDS:
-            raise AnnotationError(f"{where}: kind {kind!r} not one of {sorted(NUMBER_KINDS)}")
-        out["kind"] = kind
+        out["kind"] = _one_of(spec.get("kind", "float"), NUMBER_KINDS, where, "kind")
     return out
 
 
@@ -202,7 +207,7 @@ def pin_examples(annotations: dict, rows: list[list]) -> dict:
 
 def spec_for(cdigest: str, annotations: Optional[dict], *, tolerance: float, party_on_strings: bool) -> dict:
     """What a reviewer approves. Notes are for people and do not change the tests."""
-    tests = {k: v for k, v in (annotations or {}).items() if k != "notes"}
+    tests = test_annotations(annotations)
     return {
         "spec_version": SPEC_VERSION,
         "code_digest": cdigest,
@@ -210,6 +215,11 @@ def spec_for(cdigest: str, annotations: Optional[dict], *, tolerance: float, par
         "tolerance": float(tolerance or 0.0),
         "party_on_strings": bool(party_on_strings),
     }
+
+
+def test_annotations(annotations: Optional[dict]) -> dict:
+    """The part of ``annotations`` that shapes the tests: everything but the notes."""
+    return {k: v for k, v in (annotations or {}).items() if k != "notes"}
 
 
 def spec_digest(spec: dict) -> str:

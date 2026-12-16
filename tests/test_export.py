@@ -371,6 +371,34 @@ def test_entry_whose_digest_does_not_match_its_signature_is_skipped(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("approvals", [None]),
+        ("approvals", "approve"),
+        ("approvals", [{"decision": "approve"}]),
+        ("rewrite", {"kind": "catalyst", "sql": 42}),
+        ("rewrite", {"kind": "cobol", "sql": "1"}),
+        ("rewrite", {"kind": "java_udf", "class_name": "A"}),
+        ("rewrite", ["catalyst"]),
+    ],
+)
+def test_a_malformed_record_skips_its_entry_and_the_import_goes_on(tmp_path, caplog, field, value):
+    data = export.build_review_file(_reviewed(tmp_path / "a.sqlite", annotations={"notes": "n"}), "etl")
+    good = copy.deepcopy(data["entries"][0])
+    data["entries"][0][field] = value
+    digest = good["code_digest"]
+    fresh = _fresh(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="ai_udf_transpile.export"):
+        counts = export.import_review_file(fresh, data)
+    assert counts == {"annotations": 0, "approvals": 0, "seeds": 0, "skipped": 1}
+    assert fresh.annotations_for("etl", digest) is None and fresh.approvals_for(digest) == []
+    assert fresh.seed_for("etl", digest) is None, "nothing from a skipped entry is stored"
+    data["entries"].append(good)
+    counts = export.import_review_file(fresh, data)
+    assert (counts["skipped"], counts["approvals"], counts["seeds"]) == (1, len(good["approvals"]), 1)
+
+
+@pytest.mark.parametrize(
     "bad",
     [
         {"format": "other", "version": 1, "project": "etl", "entries": []},

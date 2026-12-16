@@ -7,6 +7,24 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Review: fixes from code review (2026-12-16)
+
+A parked row whose tests are stale for the current project (another project's
+annotations) is verified again at lookup, as a served one already was, and a
+worker requeues a result whose tests changed before its approval check
+instead of parking it. A notes-only annotation edit, or an imported record
+older than the current one, no longer restarts verified rows. An attempt that
+was reclaimed cannot requeue the next attempt's row; a review-file rewrite
+that does not compile is dropped like one that fails verification, and only
+the seed that was tried is dropped. `approve --scope code` is honoured in
+interactive review. Review-file import refuses malformed approvals and seeds
+per entry, before storing anything from it; malformed annotation values are
+annotation errors, not crashes. In the UI: a served row with tests keeps its
+decide form, so a reviewer can revoke it; an annotation save is checked
+against concurrent saves in the write's transaction; any bad form field is a
+400; ties show the reject the gate counts; GPU kernel rows show their Java and
+CUDA; sampled rows are no longer called the inputs a rewrite was checked on.
+
 ### Review UI: function names, this project's decision, readable samples (2026-12-15)
 
 From a screenshot pass over the Django UI. The catalog and row pages name

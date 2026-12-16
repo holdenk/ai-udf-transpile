@@ -356,6 +356,19 @@ def test_review_tests_refuses_tests_that_are_stale_under_the_annotations(tmp_pat
     assert len(cat.approvals_for(row.code_digest)) == 1
 
 
+def test_lookup_requeues_a_row_parked_under_another_projects_tests(tmp_path):
+    conf.set_value(conf.REQUIRE_APPROVAL, "all")
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    row = pending(cat)
+    cat.set_annotations("ml", row.code_digest, DATE, "alice")
+    assert run(cat).status == AWAITING_APPROVAL, "parked under default's tests"
+    conf.set_value(conf.PROJECT, "etl")
+    assert cat.lookup("k")[0] == WAIT and cat.get("k").status == AWAITING_APPROVAL, "etl has the same tests"
+    conf.set_value(conf.PROJECT, "ml")
+    kind, again = cat.lookup("k")
+    assert (kind, again.status) == (WAIT, "pending"), "ml's tests differ: verified again under them"
+
+
 # -- annotations -------------------------------------------------------------
 
 
@@ -384,6 +397,48 @@ def test_annotations_requeue_parked_rows_and_clear_their_tests(tmp_path):
     assert (again.test_digest, again.test_spec) == (None, {}), "a stale spec cannot be approved"
     assert cat.get("other").status == AWAITING_APPROVAL, "a different UDF is not requeued"
     assert cat.oldest_pending().udf_key == "k"
+
+
+def test_annotations_that_leave_the_tests_alone_keep_parked_rows(tmp_path):
+    cat = parked(tmp_path / "c.sqlite")
+    row = cat.get("k")
+    cat.set_annotations("default", row.code_digest, {"notes": "for the next reviewer"}, "alice")
+    assert (cat.get("k").status, cat.get("k").test_digest) == (AWAITING_APPROVAL, row.test_digest), "notes"
+    cat.set_annotations("default", row.code_digest, DATE, "alice")
+    reparked = run(cat)
+    assert reparked.status == AWAITING_APPROVAL and reparked.test_digest != row.test_digest
+    older = review.AnnotationRecord("default", row.code_digest, {}, "carol", "2001-01-01T00:00:00")
+    cat.merge_remote([], [older])
+    assert cat.annotation_history("default", row.code_digest)[-1].author == "carol", "history keeps it"
+    after = cat.get("k")
+    assert (after.status, after.test_digest) == (AWAITING_APPROVAL, reparked.test_digest), "not the newest"
+
+
+def test_set_annotations_refuses_a_stale_expected_id(tmp_path):
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    with pytest.raises(review.AnnotationConflict):
+        cat.set_annotations("etl", "cd", {"notes": "x"}, "alice", expected_id="7")
+    first = cat.set_annotations("etl", "cd", {"notes": "one"}, "alice", expected_id="")
+    cat.set_annotations("etl", "cd", {"notes": "two"}, "bob", expected_id=str(first.id))
+    with pytest.raises(review.AnnotationConflict):
+        cat.set_annotations("etl", "cd", {"notes": "three"}, "carol", expected_id=str(first.id))
+    assert [r.author for r in cat.annotation_history("etl", "cd")] == ["bob", "alice"]
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"format": []},
+        {"format": {"date": 1}},
+        {"format": "number", "kind": ["int"]},
+        {"format": "json", "fields": {"a": {"type": []}}},
+        {"format": "json", "fields": {"a": {"presence": {}}}},
+        {"format": "json", "fields": {"a": {"type": "array", "items": []}}},
+    ],
+)
+def test_malformed_annotation_values_are_annotation_errors(spec):
+    with pytest.raises(review.AnnotationError):
+        review.validate_annotations({"params": {"p0": spec}}, ["p0"], ["string"])
 
 
 def test_annotations_also_restart_a_row_still_being_checked(tmp_path):
@@ -486,6 +541,17 @@ def test_a_failed_seed_stays_failed_until_its_payload_changes(tmp_path):
     assert cat.seed_for("etl", "cd") is None, "the same file again does not revive it"
     cat.put_seed("etl", "cd", TranspileResult(kind="catalyst", sql="2"))
     assert cat.seed_for("etl", "cd").sql == "2"
+
+
+def test_failing_the_seed_that_was_tried_leaves_a_replacement_alone(tmp_path):
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    cat.put_seed("etl", "cd", TranspileResult(kind="catalyst", sql="1"))
+    tried = cat.seed_for("etl", "cd")
+    cat.put_seed("etl", "cd", TranspileResult(kind="catalyst", sql="2"))  # imported meanwhile
+    cat.fail_seed("etl", "cd", tried)
+    assert cat.seed_for("etl", "cd").sql == "2", "not tried yet"
+    cat.fail_seed("etl", "cd", cat.seed_for("etl", "cd"))
+    assert cat.seed_for("etl", "cd") is None
 
 
 # -- listing -----------------------------------------------------------------

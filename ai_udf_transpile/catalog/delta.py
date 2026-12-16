@@ -652,7 +652,7 @@ class DeltaCatalog:
     def approvals_for(self, code_digest: str, project: Optional[str] = None) -> list[Approval]:
         return []
 
-    def fail_seed(self, project: str, code_digest: str) -> None:
+    def fail_seed(self, project: str, code_digest: str, seed: Optional[TranspileResult] = None) -> None:
         return
 
     def record_samples(self, udf_key: str, samples: list[list]) -> None:

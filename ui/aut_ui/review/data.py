@@ -13,8 +13,9 @@ from django.core.exceptions import ImproperlyConfigured
 from ai_udf_transpile.approve import risk_flags, sampleable
 from ai_udf_transpile.catalog import payload_digest
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
-from ai_udf_transpile.review import signal
-from ai_udf_transpile.targets import KIND_JAVA_UDF, KIND_RUST
+from ai_udf_transpile.review import latest_decision as newest
+from ai_udf_transpile.review import signal, test_annotations
+from ai_udf_transpile.targets import KIND_GPU_KERNEL, KIND_JAVA_UDF, KIND_RUST
 
 SAMPLES_SHOWN = 3
 # Statuses a rewrite reaches only after verification passed: no test spec there means a legacy row.
@@ -74,6 +75,10 @@ def _rewrite(row):
         return KIND_JAVA_UDF, row.impl_source or "(binary only, no source stored)"
     if row.target_kind == KIND_RUST:
         return KIND_RUST, row.impl_source or "(no source stored)"
+    if row.target_kind == KIND_GPU_KERNEL:
+        # The Java UDF it falls back to, and the CUDA kernel (stored as the entry).
+        java = row.impl_source or "(binary only, no source stored)"
+        return KIND_GPU_KERNEL, f"{java}\n\n/* CUDA kernel */\n{row.impl_entry or '(no kernel stored)'}"
     return "catalyst", row.catalyst_sql or ""
 
 
@@ -109,13 +114,14 @@ def _approval(a, row, pdigest):
 def latest_decision(catalog, row, project):
     """The newest decision on this code in ``project`` -- the one the gate reads -- or None."""
     found = catalog.approvals_for(row.code_digest, project) if row.code_digest else []
-    if not found:
+    latest = newest(found)  # a reject beats an approve stamped the same instant, as in the gate
+    if latest is None:
         return None
-    match = signal(found[0], row.test_digest, payload_digest(row))
+    match = signal(latest, row.test_digest, payload_digest(row))
     return {
-        "decision": found[0].decision,
-        "reviewer": found[0].reviewer,
-        "created_at": found[0].created_at,
+        "decision": latest.decision,
+        "reviewer": latest.reviewer,
+        "created_at": latest.created_at,
         "match": match,
         "current": match.startswith("same"),
     }
@@ -139,7 +145,7 @@ def detail(catalog, row, project):
     approvals = [_approval(a, row, pdigest) for a in catalog.approvals_for(cdigest)]
     current = catalog.annotations_for(project, cdigest)
     kind, rewrite = _rewrite(row)
-    tested = {k: v for k, v in (current.annotations if current else {}).items() if k != "notes"}
+    tested = test_annotations(current.annotations if current else {})
     return {
         **summary(row),
         "project": project,
@@ -162,6 +168,8 @@ def detail(catalog, row, project):
         if spec
         else None,
         "no_tests": None if spec else _no_tests(row),
+        # A parked row, or a served one whose tests a reject would revoke.
+        "decidable": row.status == "awaiting_approval" or (row.status == "success" and bool(row.test_digest)),
         "samples": samples,
         "sample_cells": [[sample_cell(v) for v in s] for s in samples],
         "samples_digest": samples_digest(samples),

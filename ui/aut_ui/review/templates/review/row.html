@@ -4,7 +4,7 @@
 {% block content %}
 <h1>{{ row.name|default:"(unnamed)" }}<span class="sig">{{ row.signature }}</span></h1>
 <p class="key"><code>{{ row.udf_key }}</code></p>
-<p><span class="status {{ row.status }}">{{ row.status }}</span> &mdash; project <code>{{ project }}</code>{% if can_review and row.status == "awaiting_approval" %} &middot; <a href="#decide">decide</a>{% endif %}</p>
+<p><span class="status {{ row.status }}">{{ row.status }}</span> &mdash; project <code>{{ project }}</code>{% if can_review and row.decidable %} &middot; <a href="#decide">decide</a>{% endif %}</p>
 <table>
 <tr><th>origin</th><td>{{ row.origin|default:"?" }} (backend {{ row.backend|default:"?" }}, model {{ row.model|default:"?" }})</td></tr>
 <tr><th>attempts</th><td>{{ row.attempts }} (verification retries: {{ row.verification_retries }}, where the AI answered and verification rejected it)</td></tr>
@@ -27,12 +27,12 @@
 {% if row.test_spec %}
 <p>tolerance {{ row.test_spec.tolerance }}, partyOnStrings {{ row.test_spec.party_on_strings }}, pinned examples {{ row.test_spec.pinned_examples }}</p>
 {% if row.test_spec.annotations %}<pre>{{ row.test_spec.annotations|pretty }}</pre>
-{% else %}<p class="muted">No annotations: built-in edge cases, generated values and the sampled rows below.</p>{% endif %}
+{% else %}<p class="muted">No annotations: built-in edge cases, generated values and the real rows sampled by then.</p>{% endif %}
 {% else %}<p>{{ row.no_tests|capfirst }}.</p>{% endif %}
 
-<h2>Real inputs it was checked on</h2>
+<h2>Sampled real inputs</h2>
 {% if row.samples %}
-<p class="muted">The latest {{ row.samples|length }} sampled row{{ row.samples|length|pluralize }}.</p>
+<p class="muted">The latest {{ row.samples|length }} sampled row{{ row.samples|length|pluralize }}. Verification uses the rows sampled when it runs, so one that arrived since may not have been checked.</p>
 <div class="scroll"><table class="samples">
 <tr>{% for p in row.param_names %}<th>{{ p }}</th>{% endfor %}</tr>
 {% for s in row.sample_cells %}<tr>{% for kind, text in s %}<td class="{{ kind }}"><span>{{ text }}</span></td>{% endfor %}</tr>{% endfor %}
@@ -55,13 +55,14 @@
 {% empty %}<li>none</li>{% endfor %}
 </ul>
 
-{% if can_review and row.status == "awaiting_approval" %}
+{% if can_review and row.decidable %}
 <h2 id="decide">Decide</h2>
 <form method="post" action="{% url 'decide' row.udf_key %}">{% csrf_token %}
 <input type="hidden" name="project" value="{{ project }}">
 <input type="hidden" name="scope" value="{% if row.test_digest %}tests{% else %}code{% endif %}">
 <input type="hidden" name="test_digest" value="{{ row.test_digest|default:'' }}">
 <input type="hidden" name="payload_digest" value="{{ row.payload_digest }}">
+{% if row.status == "success" %}<p>This row is served. A reject here stops serving it in <code>{{ project }}</code> at its next lookup.</p>{% endif %}
 <p>{% if row.test_digest %}Are these tests sufficient for <code>{{ project }}</code>? Any rewrite that passes them will be served.{% else %}No tests recorded: this decision covers only the rewrite above.{% endif %}</p>
 <p><label>reason<br><input name="reason"></label></p>
 <button class="approve" name="decision" value="approve">{% if row.test_digest %}approve tests{% else %}approve rewrite{% endif %}</button>

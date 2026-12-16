@@ -38,8 +38,9 @@ A row with a test digest is served under `requireApproval` iff:
    if it is a `tests` decision on the row's test digest, or a `code` decision
    on its payload digest), **and**
 2. the row's test digest is still the digest of the *current* annotations.
-   If not, lookup requeues the row to pending (a remote row is neither served
-   nor parked here).
+   If not, lookup requeues the row to pending, whether it was served or
+   parked (under another project's annotations, say); a remote row is
+   neither served nor parked here.
 
 A later reject therefore revokes a row that was already served, at its next
 lookup; `reviewed_by`/`reviewed_at` are not consulted. Rows without a test
@@ -78,9 +79,13 @@ Formats: `json` (fields present always/sometimes, nested objects/arrays),
 `examples` always run, first, and are never cut by the example cap. Changing
 annotations changes the test digest: parked (and still-verifying) rows go
 back through verification against the new tests, test digest cleared (fresh
-retry budget). The backend sees the annotations in `types.json`. A worker that
-sees the annotations change mid-verification requeues the row instead of
-writing a stale digest; one that cannot read them fails the row.
+retry budget). A notes-only edit, or an imported record older than the
+current one, leaves the tests, and the rows, as they are. The backend sees the
+annotations in `types.json`. A worker that sees the annotations change
+mid-verification, or before its approval check, requeues the row instead of
+writing a stale digest; one that cannot read them fails the row. A UI save is
+refused (409) if another save landed after the page was shown, checked in the
+same transaction as the write.
 
 ## Where it lives
 
@@ -122,8 +127,9 @@ group (or superusers); everyone else logged in is read-only.
 Pages: catalog by status with counts, each UDF by its function name and its
 newest decision in the project, row detail (source, rewrite, test spec,
 samples, approval history, signals, annotation history), annotate (JSON,
-validated, optional "pin sampled rows as examples"), approve/reject tests,
-export download. Read-only JSON at `/api/`. A decision says what happened
+validated, optional "pin sampled rows as examples"), approve/reject tests
+(also on a served row with tests, so a reviewer can revoke it), export
+download. Read-only JSON at `/api/`. A decision says what happened
 ("approved; served", "decision recorded; row is success, unchanged; it stops
 being served at its next lookup", or refused). Behind a TLS proxy set
 `AI_UDF_UI_BEHIND_PROXY=1` (trusts `X-Forwarded-Proto`) and

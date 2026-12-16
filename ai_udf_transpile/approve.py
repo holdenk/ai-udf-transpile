@@ -247,12 +247,14 @@ def review(
     out: TextIO = sys.stdout,
     triggers: Any = None,
     project: str = DEFAULT_PROJECT,
+    scope: str = SCOPE_TESTS,
 ) -> dict[str, int]:
     """Interactive loop over every parked rewrite. Returns counts per decision.
 
     Each row prompts y (tests are sufficient) / n (reject, optional reason) /
     skip (also Enter); q stops early. a / r are accepted as aliases for y / n.
-    A row with no recorded tests is decided on the exact rewrite instead.
+    ``scope`` code decides each exact rewrite; so does tests scope on a row with
+    no recorded tests.
     """
     counts = {"approved": 0, "rejected": 0, "skipped": 0}
     rows = catalog.awaiting_approval()
@@ -264,8 +266,8 @@ def review(
     for index, row in enumerate(rows, 1):
         print(f"\n=== [{index}/{len(rows)}] ===", file=out)
         print(describe(row, catalog, triggers=triggers, project=project), file=out)
-        scope = SCOPE_TESTS if row.test_digest else SCOPE_CODE
-        question = "are these tests sufficient?" if scope == SCOPE_TESTS else "approve this rewrite?"
+        row_scope = SCOPE_TESTS if scope == SCOPE_TESTS and row.test_digest else SCOPE_CODE
+        question = "are these tests sufficient?" if row_scope == SCOPE_TESTS else "approve this rewrite?"
         pinned = payload_digest(row)
         while True:
             try:
@@ -277,7 +279,7 @@ def review(
                     catalog,
                     row.udf_key,
                     True,
-                    scope=scope,
+                    scope=row_scope,
                     reviewer=reviewer,
                     project=project,
                     tests=row.test_digest or "",
@@ -297,7 +299,7 @@ def review(
                     catalog,
                     row.udf_key,
                     False,
-                    scope=scope,
+                    scope=row_scope,
                     reviewer=reviewer,
                     project=project,
                     reason=reason,
@@ -512,7 +514,7 @@ def main(argv: Optional[list[str]] = None, *, out: TextIO = sys.stdout) -> int:
                 print(f"{verb if ok else 'unchanged'} {row.udf_key}", file=out)
                 status = status if ok else 1
             return status
-        review(catalog, reviewer=reviewer, out=out, triggers=triggers, project=project)
+        review(catalog, reviewer=reviewer, out=out, triggers=triggers, project=project, scope=args.scope)
         return 0
     finally:
         catalog.close()

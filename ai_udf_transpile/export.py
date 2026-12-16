@@ -26,7 +26,13 @@ from typing import Any, Optional, TextIO, Union
 from ai_udf_transpile import conf, review
 from ai_udf_transpile.catalog import CacheRow
 from ai_udf_transpile.review import DEFAULT_PROJECT, REWRITE_FIELDS, Approval
-from ai_udf_transpile.targets import TranspileResult
+from ai_udf_transpile.targets import (
+    KIND_CATALYST,
+    KIND_GPU_KERNEL,
+    KIND_JAVA_UDF,
+    KIND_RUST,
+    TranspileResult,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,18 +131,57 @@ def _import_annotations(catalog: Any, project: str, entry: dict) -> int:
     return 1
 
 
-def _import_approvals(catalog: Any, project: str, entry: dict) -> int:
+_SEED_KINDS = (KIND_CATALYST, KIND_JAVA_UDF, KIND_RUST, KIND_GPU_KERNEL)
+
+
+def _check_approval(raw: Any) -> None:
+    """ValueError unless ``raw`` is a decision record this version can store and read back."""
+    if not isinstance(raw, dict):
+        raise ValueError("approvals: expected objects")
+    for name, allowed in (
+        ("scope", (review.SCOPE_TESTS, review.SCOPE_CODE)),
+        ("decision", (review.APPROVE, review.REJECT)),
+    ):
+        if not isinstance(raw.get(name), str) or raw[name] not in allowed:
+            raise ValueError(f"approval {name} {raw.get(name)!r} not one of {list(allowed)}")
+    if not isinstance(raw.get("reviewer"), str) or not raw["reviewer"]:
+        raise ValueError("approval needs a reviewer")
+    for name in ("reason", "udf_key", "test_digest", "payload_digest"):
+        if raw.get(name) is not None and not isinstance(raw[name], str):
+            raise ValueError(f"approval {name}: expected a string")
+    if raw.get("spec") is not None and not isinstance(raw["spec"], dict):
+        raise ValueError("approval spec: expected an object")
+
+
+def _approvals(project: str, entry: dict) -> list[Approval]:
+    """The entry's decisions, checked first so a bad one skips the entry before anything is stored.
+    One with no time or a future one is left out (logged)."""
     digest = entry["code_digest"]
-    known = {a.identity() for a in catalog.approvals_for(digest, project)}
-    added = 0
-    for raw in entry.get("approvals", []):
+    raws = entry.get("approvals", [])
+    if not isinstance(raws, list):
+        raise ValueError("approvals: expected a list")
+    out = []
+    for raw in raws:
+        _check_approval(raw)
         stamp = raw.get("created_at")
         if not review.datable(stamp):
             logger.warning("skipping approval for %s dated %r (missing or in the future)", digest, stamp)
             continue
-        approval = Approval(
-            project=project, code_digest=digest, created_at=stamp, **{f: raw[f] for f in _APPROVAL_FIELDS}
+        out.append(
+            Approval(
+                project=project,
+                code_digest=digest,
+                created_at=stamp,
+                **{f: raw[f] for f in _APPROVAL_FIELDS},
+            )
         )
+    return out
+
+
+def _import_approvals(catalog: Any, project: str, digest: str, approvals: list[Approval]) -> int:
+    known = {a.identity() for a in catalog.approvals_for(digest, project)}
+    added = 0
+    for approval in approvals:
         if approval.identity() not in known:
             catalog.record_approval(approval)
             known.add(approval.identity())
@@ -144,14 +189,22 @@ def _import_approvals(catalog: Any, project: str, entry: dict) -> int:
     return added
 
 
-def _import_rewrite(catalog: Any, project: str, entry: dict) -> int:
+def _seed(entry: dict) -> Optional[TranspileResult]:
+    """The entry's rewrite, checked: a kind this version knows, string fields, and its source."""
     raw = entry.get("rewrite")
     if not raw:
-        return 0
-    catalog.put_seed(
-        project, entry["code_digest"], TranspileResult(**{f: raw[f] for f in REWRITE_FIELDS if f in raw})
-    )
-    return 1
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("rewrite: expected an object")
+    if not isinstance(raw.get("kind"), str) or raw["kind"] not in _SEED_KINDS:
+        raise ValueError(f"rewrite kind {raw.get('kind')!r} not one of {list(_SEED_KINDS)}")
+    for name in REWRITE_FIELDS:
+        if raw.get(name) is not None and not isinstance(raw[name], str):
+            raise ValueError(f"rewrite {name}: expected a string")
+    seed = TranspileResult(**{f: raw[f] for f in REWRITE_FIELDS if f in raw})
+    if not (seed.sql if seed.kind == KIND_CATALYST else seed.impl_source):
+        raise ValueError(f"rewrite: no source for a {seed.kind} rewrite")
+    return seed
 
 
 def import_review_file(catalog: Any, data_or_path: Union[dict, str, "os.PathLike[str]"]) -> dict[str, int]:
@@ -176,10 +229,14 @@ def import_review_file(catalog: Any, data_or_path: Union[dict, str, "os.PathLike
             )
             if expected != digest:
                 raise ValueError("code_digest does not match the entry's signature")
+            approvals = _approvals(project, entry)
+            seed = _seed(entry)
             if "annotations" in entry:
                 counts["annotations"] += _import_annotations(catalog, project, entry)
-            counts["approvals"] += _import_approvals(catalog, project, entry)
-            counts["seeds"] += _import_rewrite(catalog, project, entry)
+            counts["approvals"] += _import_approvals(catalog, project, digest, approvals)
+            if seed is not None:
+                catalog.put_seed(project, digest, seed)
+                counts["seeds"] += 1
         except (KeyError, TypeError, ValueError) as exc:
             logger.warning("review file: skipping entry %s: %s: %s", entry_id, type(exc).__name__, exc)
             counts["skipped"] += 1

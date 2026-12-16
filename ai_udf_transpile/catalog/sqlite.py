@@ -224,6 +224,10 @@ def _row_from_sql(raw: sqlite3.Row) -> CacheRow:
     return row
 
 
+def _seed_payload(result: TranspileResult) -> str:
+    return dumps({f: getattr(result, f) for f in REWRITE_FIELDS})
+
+
 def _owned(claim_token: Optional[str]) -> tuple[str, tuple]:
     """WHERE suffix for a worker write: only while its claim still holds the row."""
     if claim_token is None:
@@ -341,6 +345,16 @@ class SqliteCatalog:
                 released = self._release_parked(row, spark)
                 if released is not None:
                     return HIT, released
+                if not tolerance_serves(row.tolerance, spark) or gate(row, spark, self) == STALE:
+                    # Parked under tests this project does not give (another project's
+                    # annotations, a looser tolerance): verify again, as a served row would.
+                    self._conn.execute(
+                        "UPDATE cache SET status = 'pending', error = NULL, publish_ready = 0, "
+                        "written_back_at = NULL, updated_at = ? "
+                        "WHERE udf_key = ? AND status = ?",
+                        (iso_now(), udf_key, AWAITING_APPROVAL),
+                    )
+                    return WAIT, self._fetch(udf_key)
             if row.status in {"pending", "running"}:
                 return WAIT, row
             if row.status == "failed":
@@ -940,29 +954,56 @@ class SqliteCatalog:
     # -- annotations -------------------------------------------------------
 
     def _add_annotations(
-        self, project: str, code_digest: str, annotations: dict, author: str, created_at: str, synced: bool
+        self,
+        project: str,
+        code_digest: str,
+        annotations: dict,
+        author: str,
+        created_at: str,
+        synced: bool,
+        expected_id: Optional[str] = None,
     ) -> AnnotationRecord:
-        """Append a record. Rows verified against the old tests (parked, or mid-verification) restart."""
+        """Append a record. If that changes this project's tests, rows verified against the old ones
+        (parked, or mid-verification) restart; a notes edit or an older record leaves them be.
+
+        ``expected_id``: the id of the newest record the caller saw ("" for none); otherwise
+        AnnotationConflict, checked in the same transaction as the write."""
         with self._immediate():
+            before = self.annotations_for(project, code_digest)
+            if expected_id is not None and (str(before.id) if before else "") != expected_id:
+                raise review.AnnotationConflict(f"annotations for {code_digest[:12]} changed since read")
             cur = self._conn.execute(
                 "INSERT INTO annotations (project, code_digest, annotations_json, author, created_at, "
                 "written_back_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (project, code_digest, dumps(annotations), author, created_at, iso_now() if synced else None),
             )
-            self._conn.execute(
-                "UPDATE cache SET status = 'pending', attempt_count = 0, verification_retries = 0, "
-                "claimed_at = NULL, claim_token = NULL, error = NULL, "
-                "publish_ready = 0, test_digest = NULL, test_spec_json = NULL, updated_at = ? "
-                "WHERE code_digest = ? AND status IN (?, 'provisional')",
-                (iso_now(), code_digest, AWAITING_APPROVAL),
-            )
+            after = self.annotations_for(project, code_digest)
+            if review.test_annotations(before.annotations if before else {}) != review.test_annotations(
+                after.annotations if after else {}
+            ):
+                self._conn.execute(
+                    "UPDATE cache SET status = 'pending', attempt_count = 0, verification_retries = 0, "
+                    "claimed_at = NULL, claim_token = NULL, error = NULL, "
+                    "publish_ready = 0, test_digest = NULL, test_spec_json = NULL, updated_at = ? "
+                    "WHERE code_digest = ? AND status IN (?, 'provisional')",
+                    (iso_now(), code_digest, AWAITING_APPROVAL),
+                )
         return AnnotationRecord(project, code_digest, annotations, author, created_at, cur.lastrowid)
 
     def set_annotations(
-        self, project: str, code_digest: str, annotations: dict, author: str
+        self,
+        project: str,
+        code_digest: str,
+        annotations: dict,
+        author: str,
+        *,
+        expected_id: Optional[str] = None,
     ) -> AnnotationRecord:
-        """Append annotations (the caller validates); parked rewrites go back to pending, fresh budget."""
-        return self._add_annotations(project, code_digest, annotations, author, review.now(), False)
+        """Append annotations (the caller validates). If the tests change, parked rewrites go back
+        to pending with a fresh budget. ``expected_id``: see ``_add_annotations``."""
+        return self._add_annotations(
+            project, code_digest, annotations, author, review.now(), False, expected_id
+        )
 
     def annotation_history(self, project: str, code_digest: str) -> list[AnnotationRecord]:
         """Newest first."""
@@ -1003,7 +1044,7 @@ class SqliteCatalog:
 
     def put_seed(self, project: str, code_digest: str, result: TranspileResult) -> None:
         """A rewrite imported from a review file. The same payload again changes nothing, failure included."""
-        payload = dumps({f: getattr(result, f) for f in REWRITE_FIELDS})
+        payload = _seed_payload(result)
         with self._lock:
             self._conn.execute(
                 "INSERT INTO seeds (project, code_digest, payload_json, created_at) VALUES (?, ?, ?, ?) "
@@ -1021,12 +1062,16 @@ class SqliteCatalog:
             ).fetchone()
         return TranspileResult(**loads_dict(raw[0])) if raw else None
 
-    def fail_seed(self, project: str, code_digest: str) -> None:
-        """The seed did not verify here: never serve it again unless the file changes it."""
+    def fail_seed(self, project: str, code_digest: str, seed: Optional[TranspileResult] = None) -> None:
+        """The seed did not verify here: never serve it again unless the file changes it.
+
+        With ``seed`` (as ``seed_for`` returned it), only while that is still the stored payload:
+        a replacement imported meanwhile has not been tried yet."""
+        only, only_args = ("", ()) if seed is None else (" AND payload_json = ?", (_seed_payload(seed),))
         with self._lock:
             self._conn.execute(
-                "UPDATE seeds SET failed_at = ? WHERE project = ? AND code_digest = ?",
-                (iso_now(), project, code_digest),
+                "UPDATE seeds SET failed_at = ? WHERE project = ? AND code_digest = ?" + only,
+                (iso_now(), project, code_digest, *only_args),
             )
 
     # -- write-back staging ------------------------------------------------

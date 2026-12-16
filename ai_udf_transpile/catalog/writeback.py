@@ -587,9 +587,20 @@ class WritebackCatalog:
         return recorded
 
     def set_annotations(
-        self, project: str, code_digest: str, annotations: dict, author: str
+        self,
+        project: str,
+        code_digest: str,
+        annotations: dict,
+        author: str,
+        *,
+        expected_id: Optional[str] = None,
     ) -> AnnotationRecord:
-        record = self._staging.set_annotations(project, code_digest, annotations, author)
+        if expected_id is not None:
+            # The id was read after a pull (annotations_for); compare against the same view.
+            self._pull_annotations(code_digest)
+        record = self._staging.set_annotations(
+            project, code_digest, annotations, author, expected_id=expected_id
+        )
         self._flush_reviews()
         return record
 
@@ -612,8 +623,8 @@ class WritebackCatalog:
     def put_seed(self, project: str, code_digest: str, result: TranspileResult) -> None:
         self._staging.put_seed(project, code_digest, result)
 
-    def fail_seed(self, project: str, code_digest: str) -> None:
-        self._staging.fail_seed(project, code_digest)
+    def fail_seed(self, project: str, code_digest: str, seed: Optional[TranspileResult] = None) -> None:
+        self._staging.fail_seed(project, code_digest, seed)
 
     def seed_for(self, project: str, code_digest: str) -> Optional[TranspileResult]:
         return self._staging.seed_for(project, code_digest)
