@@ -236,7 +236,7 @@ def jar_has_class(jar_bytes: Optional[bytes], class_name: str) -> bool:
 
 
 def kernel_enabled(spark: Any = None) -> bool:
-    return conf.get_bool(conf.GPU_KERNEL, spark, False)
+    return conf.get_bool(conf.GPU_KERNEL, spark)
 
 
 def rapids_active(spark: Any) -> bool:

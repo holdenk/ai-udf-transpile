@@ -121,7 +121,7 @@ def parse_triggers(raw: Optional[str]) -> frozenset[str]:
 
 
 def configured_triggers(spark: Any = None) -> frozenset[str]:
-    return parse_triggers(conf.get_value(conf.REQUIRE_APPROVAL, spark, conf.DEFAULTS[conf.REQUIRE_APPROVAL]))
+    return parse_triggers(conf.get_value(conf.REQUIRE_APPROVAL, spark))
 
 
 def _root(name: str) -> str:

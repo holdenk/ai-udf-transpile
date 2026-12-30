@@ -94,7 +94,7 @@ def datable(stamp: Any) -> bool:
 
 
 def current_project(spark: Any = None) -> str:
-    return conf.get_value(conf.PROJECT, spark, DEFAULT_PROJECT).strip() or DEFAULT_PROJECT
+    return conf.get_value(conf.PROJECT, spark).strip() or DEFAULT_PROJECT
 
 
 # -- annotations --------------------------------------------------------------

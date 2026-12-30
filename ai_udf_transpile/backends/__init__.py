@@ -69,7 +69,7 @@ def ai_backend(spark: Any = None) -> str:
 
 
 def get_backend(name: Optional[str] = None, spark: Any = None) -> Backend:
-    chosen = (name or conf.get_value(conf.BACKEND, spark, conf.default_backend())).strip().lower()
+    chosen = (name or conf.get_value(conf.BACKEND, spark)).strip().lower()
     if chosen == "auto":
         chosen = pick_auto(spark)
     if chosen == "fake":

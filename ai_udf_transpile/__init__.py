@@ -144,9 +144,7 @@ def enable(
     set_catalog(opened)
     import_configured(opened, spark)
 
-    use_inline = (
-        conf.get_bool(conf.INLINE_WORKER, spark, True) if inline_worker is None else bool(inline_worker)
-    )
+    use_inline = conf.get_bool(conf.INLINE_WORKER, spark) if inline_worker is None else bool(inline_worker)
     conf.set_value(conf.INLINE_WORKER, "true" if use_inline else "false", spark)
     if use_inline:
         maybe_start_inline(spark, opened)
@@ -182,7 +180,7 @@ def _claim_fresh(row: Any, spark: Any) -> bool:
     from ai_udf_transpile.catalog import parse_iso, utc_now
 
     claimed = parse_iso(row.claimed_at)
-    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT]))
+    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark)
     return claimed is not None and utc_now() - claimed < timedelta(seconds=timeout)
 
 
@@ -372,14 +370,14 @@ def register_impl(
             input_types=in_types,
             return_type=out_type,
             spark=spark,
-            max_examples=conf.get_int(conf.MAX_EXAMPLES, spark, int(conf.default_max_examples())),
+            max_examples=conf.get_int(conf.MAX_EXAMPLES, spark),
             func=func,
             samples=samples,
             tolerance=tolerance,
             # Served only with partyOnStrings on, so verified that way (as the worker does).
             party_on_strings=True,
-            min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
-            structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
+            min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark),
+            structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark),
             string_formats=string_formats,
         )
         if not ok:

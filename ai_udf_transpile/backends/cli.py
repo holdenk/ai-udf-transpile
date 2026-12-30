@@ -342,7 +342,7 @@ class CliBackend:
         prompt_path = sandbox / "PROMPT.md"
         prompt_text = prompt_path.read_text(encoding="utf-8") if prompt_path.exists() else ""
         argv = self.build_argv(sandbox, prompt_text)
-        timeout = conf.get_int(conf.CLI_TIMEOUT, self.spark, int(conf.DEFAULTS[conf.CLI_TIMEOUT]))
+        timeout = conf.get_int(conf.CLI_TIMEOUT, self.spark)
         env = os.environ.copy()
         logger.debug("running CLI backend %s: %s", self.name, argv)
         try:

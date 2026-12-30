@@ -37,7 +37,7 @@ class EnsembleBackend:
         if backends is not None:
             self._backend_names = backends
         else:
-            raw = conf.get_value(conf.ENSEMBLE_BACKENDS, spark, conf.DEFAULTS[conf.ENSEMBLE_BACKENDS])
+            raw = conf.get_value(conf.ENSEMBLE_BACKENDS, spark)
             self._backend_names = [b.strip().lower() for b in raw.split(",") if b.strip()]
 
     def _sub_backends(self) -> list[tuple[str, Any]]:

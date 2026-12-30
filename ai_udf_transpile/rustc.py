@@ -419,7 +419,7 @@ def resolve_sdk(spark: Any = None) -> SdkSpec:
     is to rebuild against the SDK of the Comet you run. So the identity is
     part of every UDF name: a new SDK means new builds.
     """
-    explicit = conf.get_value(conf.RUST_COMET_SDK, spark, "").strip()
+    explicit = conf.get_value(conf.RUST_COMET_SDK, spark).strip()
     if explicit.startswith("{"):
         return SdkSpec(dependency=explicit, ident=f"toml:{explicit}")
     if explicit:
@@ -452,7 +452,7 @@ def resolve_sdk(spark: Any = None) -> SdkSpec:
 
 
 def build_dir(spark: Any = None) -> Path:
-    configured = conf.get_value(conf.RUST_BUILD_DIR, spark, "").strip()
+    configured = conf.get_value(conf.RUST_BUILD_DIR, spark).strip()
     # Absolute: cargo runs inside the generated crate and resolves a relative
     # CARGO_TARGET_DIR against that, not against the driver's directory.
     if configured:
@@ -462,7 +462,7 @@ def build_dir(spark: Any = None) -> Path:
 
 
 def _cargo(spark: Any = None) -> str:
-    binary = conf.get_value(conf.RUST_CARGO, spark, conf.DEFAULTS[conf.RUST_CARGO])
+    binary = conf.get_value(conf.RUST_CARGO, spark)
     found = shutil.which(binary)
     if not found:
         raise RustUnavailable(f"cargo not found ({binary!r}); install Rust or set {conf.RUST_CARGO}")
@@ -478,7 +478,7 @@ def _lib_filename(name: str) -> str:
 
 
 def _run_cargo(spark: Any, args: list[str], cwd: Path, target: Path) -> subprocess.CompletedProcess:
-    timeout = conf.get_int(conf.RUST_BUILD_TIMEOUT, spark, int(conf.DEFAULTS[conf.RUST_BUILD_TIMEOUT]))
+    timeout = conf.get_int(conf.RUST_BUILD_TIMEOUT, spark)
     env = os.environ.copy()
     env["CARGO_TERM_COLOR"] = "never"
     env["CARGO_TARGET_DIR"] = str(target)
@@ -799,7 +799,7 @@ def register_rust_udf(spark: Any, compiled: CompiledRust, input_types: list[str]
 
 
 def target_enabled(spark: Any = None) -> bool:
-    return KIND_RUST in conf.get_csv(conf.TARGETS, spark, conf.DEFAULTS[conf.TARGETS])
+    return KIND_RUST in conf.get_csv(conf.TARGETS, spark)
 
 
 def _session_conf(spark: Any, key: str, default: str = "") -> str:
@@ -850,7 +850,7 @@ def rust_unservable(spark: Any) -> Optional[str]:
     if reason:
         return reason
     master = _session_conf(spark, "spark.master")
-    if not master.startswith("local") and not conf.get_bool(conf.RUST_SHARED_BUILD_DIR, spark, False):
+    if not master.startswith("local") and not conf.get_bool(conf.RUST_SHARED_BUILD_DIR, spark):
         return (
             f"master {master!r} is not local and {conf.RUST_SHARED_BUILD_DIR} is off: "
             "executors could not load the library"
@@ -878,8 +878,8 @@ def rust_offered(spark: Any, input_types: list[str], return_type: str) -> bool:
     root = "\0".join(
         [
             str(build_dir(spark)),
-            conf.get_value(conf.RUST_COMET_SDK, spark, ""),
-            conf.get_value(conf.RUST_CARGO, spark, conf.DEFAULTS[conf.RUST_CARGO]),
+            conf.get_value(conf.RUST_COMET_SDK, spark),
+            conf.get_value(conf.RUST_CARGO, spark),
             os.environ.get("AI_UDF_TRANSPILE_COMET_HOME", ""),
             os.environ.get("COMET_HOME", ""),
         ]

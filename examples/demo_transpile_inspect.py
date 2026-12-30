@@ -108,11 +108,11 @@ def verify_candidate(
         input_types=in_types,
         return_type=out_type,
         spark=spark,
-        max_examples=conf.get_int(conf.MAX_EXAMPLES, spark, int(conf.default_max_examples())),
+        max_examples=conf.get_int(conf.MAX_EXAMPLES, spark),
         func=func,
         samples=[],
         tolerance=configured_tolerance(spark),
-        party_on_strings=conf.get_bool(conf.PARTY_ON_STRINGS, spark, False),
+        party_on_strings=conf.get_bool(conf.PARTY_ON_STRINGS, spark),
     )
     return ok, err
 

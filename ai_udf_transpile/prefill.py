@@ -305,8 +305,8 @@ def prefill_paths(
     # Like poll_once: a run killed mid-claim leaves rows 'running'; past
     # claimTimeoutSeconds they go back to pending (or failed at maxRetries)
     # so this run can pick them up instead of reporting them in-flight forever.
-    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT]))
-    max_retries = conf.get_int(conf.MAX_RETRIES, spark, int(conf.DEFAULTS[conf.MAX_RETRIES]))
+    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark)
+    max_retries = conf.get_int(conf.MAX_RETRIES, spark)
     catalog.reclaim_stale(timeout, max_retries)
     for path in iter_python_files(paths, exclude):
         try:

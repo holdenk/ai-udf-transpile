@@ -224,10 +224,20 @@ def set_value(key: str, value: Any, spark: Any = None) -> None:
         logger.debug("spark.conf.set(%s) failed; using runtime overlay", key, exc_info=True)
 
 
+def default_for(key: str) -> str:
+    """The value a key has when nobody set it: DEFAULTS, or its environment-derived default."""
+    dynamic = {
+        BACKEND: default_backend,
+        AUTO_BACKEND_PRIORITY: default_auto_backend_priority,
+        MAX_EXAMPLES: default_max_examples,
+    }.get(key)
+    return dynamic() if dynamic else DEFAULTS.get(key, "")
+
+
 def get_value(key: str, spark: Any = None, default: Optional[str] = None) -> str:
     if key in _RUNTIME:
         return _RUNTIME[key]
-    fallback = default if default is not None else DEFAULTS.get(key, "")
+    fallback = default if default is not None else default_for(key)
     if spark is None:
         return fallback
     try:
@@ -238,28 +248,26 @@ def get_value(key: str, spark: Any = None, default: Optional[str] = None) -> str
         return fallback
 
 
-def get_bool(key: str, spark: Any = None, default: bool = False) -> bool:
-    fallback = "true" if default else "false"
-    return get_value(key, spark, fallback).strip().lower() in _TRUE
+def get_bool(key: str, spark: Any = None) -> bool:
+    return get_value(key, spark).strip().lower() in _TRUE
 
 
-def get_int(key: str, spark: Any = None, default: int = 0) -> int:
+def get_float(key: str, spark: Any = None) -> float:
     try:
-        return int(get_value(key, spark, str(default)))
-    except (TypeError, ValueError):
-        logger.debug("conf %s is not an int; using %s", key, default)
-        return default
+        return float(get_value(key, spark))
+    except ValueError:
+        logger.debug("conf %s is not a number; using its default", key)
+        return float(default_for(key))
 
 
-def get_float(key: str, spark: Any = None, default: float = 0.0) -> float:
+def get_int(key: str, spark: Any = None) -> int:
     try:
-        return float(get_value(key, spark, str(default)))
-    except (TypeError, ValueError):
-        logger.debug("conf %s is not a float; using %s", key, default)
-        return default
+        return int(get_value(key, spark))
+    except ValueError:
+        logger.debug("conf %s is not an int; using its default", key)
+        return int(default_for(key))
 
 
-def get_csv(key: str, spark: Any = None, default: Optional[str] = None) -> set[str]:
+def get_csv(key: str, spark: Any = None) -> set[str]:
     """Comma-separated conf value as a lowercase set."""
-    raw = get_value(key, spark, default)
-    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+    return {part.strip().lower() for part in get_value(key, spark).split(",") if part.strip()}

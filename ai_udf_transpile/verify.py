@@ -1732,7 +1732,7 @@ def _query_deadline(spark: Any) -> Iterator[None]:
 
     from ai_udf_transpile import conf
 
-    seconds = conf.get_float(conf.VERIFY_QUERY_TIMEOUT, spark, 300.0)
+    seconds = conf.get_float(conf.VERIFY_QUERY_TIMEOUT, spark)
     sc = getattr(spark, "sparkContext", None)
     if seconds <= 0 or sc is None:
         yield

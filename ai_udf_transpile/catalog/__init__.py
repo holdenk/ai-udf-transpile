@@ -356,7 +356,7 @@ UNCHECKED_TOLERANCE = 1e308
 def configured_tolerance(spark: Any = None) -> float:
     """Session absolute tolerance. Negative or non-numeric values count as 0."""
     try:
-        value = conf.get_float(conf.TOLERANCE, spark, float(conf.DEFAULTS[conf.TOLERANCE]))
+        value = conf.get_float(conf.TOLERANCE, spark)
     except (TypeError, ValueError):
         return 0.0
     if value < 0 or value != value:
@@ -412,7 +412,7 @@ def rejection_error(reviewer: str, reason: str = "") -> str:
 
 
 def cooldown_active(row: CacheRow, spark: Any = None) -> bool:
-    seconds = conf.get_int(conf.FAIL_COOLDOWN, spark, int(conf.DEFAULTS[conf.FAIL_COOLDOWN]))
+    seconds = conf.get_int(conf.FAIL_COOLDOWN, spark)
     failed_at = parse_iso(row.failed_at)
     if failed_at is None:
         return False
@@ -420,7 +420,7 @@ def cooldown_active(row: CacheRow, spark: Any = None) -> bool:
 
 
 def retries_exhausted(row: CacheRow, spark: Any = None) -> bool:
-    max_retries = conf.get_int(conf.MAX_RETRIES, spark, int(conf.DEFAULTS[conf.MAX_RETRIES]))
+    max_retries = conf.get_int(conf.MAX_RETRIES, spark)
     return row.attempt_count >= max_retries
 
 
@@ -442,16 +442,16 @@ def failure_retry_blocked(row: CacheRow, spark: Any = None) -> bool:
 
 
 def open_catalog(spark: Any = None, *, sqlite_path: Optional[str] = None) -> Catalog:
-    kind = conf.get_value(conf.CATALOG, spark, conf.DEFAULTS[conf.CATALOG]).strip().lower()
+    kind = conf.get_value(conf.CATALOG, spark).strip().lower()
     if kind == "sqlite":
         from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 
-        path = sqlite_path or conf.get_value(conf.SQLITE_PATH, spark, "")
+        path = sqlite_path or conf.get_value(conf.SQLITE_PATH, spark)
         if not path:
             raise ValueError("sqlite catalog requires spark.sql.experimental.aiUdfTranspile.sqlitePath")
         sqlite = SqliteCatalog(path)
         catalog: Catalog = sqlite
-        table = conf.get_value(conf.WRITEBACK_TABLE, spark, conf.DEFAULTS[conf.WRITEBACK_TABLE]).strip()
+        table = conf.get_value(conf.WRITEBACK_TABLE, spark).strip()
         if table:
             if spark is None:
                 logger.warning(
@@ -460,10 +460,8 @@ def open_catalog(spark: Any = None, *, sqlite_path: Optional[str] = None) -> Cat
             else:
                 from ai_udf_transpile.catalog.writeback import WritebackCatalog
 
-                fmt = conf.get_value(conf.WRITEBACK_FORMAT, spark, conf.DEFAULTS[conf.WRITEBACK_FORMAT])
-                threshold = conf.get_int(
-                    conf.WRITEBACK_THRESHOLD, spark, int(conf.DEFAULTS[conf.WRITEBACK_THRESHOLD])
-                )
+                fmt = conf.get_value(conf.WRITEBACK_FORMAT, spark)
+                threshold = conf.get_int(conf.WRITEBACK_THRESHOLD, spark)
                 catalog = WritebackCatalog(sqlite, spark, table, fmt.strip().lower(), threshold)
         return catalog
     if kind == "delta":
@@ -471,6 +469,6 @@ def open_catalog(spark: Any = None, *, sqlite_path: Optional[str] = None) -> Cat
 
         if spark is None:
             raise ValueError("delta catalog requires a SparkSession")
-        table = conf.get_value(conf.TABLE, spark, conf.DEFAULTS[conf.TABLE])
+        table = conf.get_value(conf.TABLE, spark)
         return DeltaCatalog(spark, table)
     raise ValueError(f"unknown catalog {kind!r}; use sqlite or delta")

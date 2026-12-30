@@ -116,8 +116,8 @@ def main() -> int:
             err = "not queued (the plugin hook declined this UDF)"
             if key:
                 catalog.reclaim_stale(
-                    conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT])),
-                    conf.get_int(conf.MAX_RETRIES, spark, int(conf.DEFAULTS[conf.MAX_RETRIES])),
+                    conf.get_int(conf.CLAIM_TIMEOUT, spark),
+                    conf.get_int(conf.MAX_RETRIES, spark),
                 )
                 token = catalog.claim(key, backend.name)
                 err = "" if token else "row not claimable (running or parked)"

@@ -114,7 +114,7 @@ def test_rust_is_an_opt_in_kind_not_a_reserved_one():
     assert KIND_RUST in OPT_IN_KINDS
     assert KIND_RUST in SERVABLE_KINDS
     assert KIND_RUST not in RESERVED_KINDS
-    assert KIND_RUST not in conf.get_csv(conf.TARGETS, None, conf.DEFAULTS[conf.TARGETS])
+    assert KIND_RUST not in conf.get_csv(conf.TARGETS, None)
     assert KIND_RUST not in TranspileJob("k", "", [], [], [], "bigint").targets
 
 

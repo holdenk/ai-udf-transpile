@@ -137,7 +137,7 @@ def process_row(
             origin = "human"
         else:
             job = row.as_job()
-            wanted = conf.get_csv(conf.TARGETS, spark, conf.DEFAULTS[conf.TARGETS])
+            wanted = conf.get_csv(conf.TARGETS, spark)
             # A twin row exists because its sessions do not serve these kinds.
             excluded = excluded_kinds(row.spark_version)
             job.targets = [k for k in job.targets if k in wanted and k not in excluded]
@@ -205,7 +205,7 @@ def process_row(
                 return
             result.binary = compiled.jar_bytes
             result.class_name = compiled.class_name
-        max_examples = conf.get_int(conf.MAX_EXAMPLES, spark, int(conf.default_max_examples()))
+        max_examples = conf.get_int(conf.MAX_EXAMPLES, spark)
         # A string rewrite is only ever served with partyOnStrings on, so it
         # is always verified that way, even by a worker whose session has the
         # flag off (a row queued by another session in a shared catalog).
@@ -237,8 +237,8 @@ def process_row(
             party_on_strings=party_on_strings,
             annotations=annotations,
             param_names=row.param_names,
-            min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
-            structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
+            min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark),
+            structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark),
             string_formats=string_formats,
         )
         if ok:
@@ -391,8 +391,8 @@ def poll_once(
             _ansi_warned = True
         return False
     _ansi_warned = False
-    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT]))
-    max_retries = conf.get_int(conf.MAX_RETRIES, spark, int(conf.DEFAULTS[conf.MAX_RETRIES]))
+    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark)
+    max_retries = conf.get_int(conf.MAX_RETRIES, spark)
     catalog.reclaim_stale(timeout, max_retries)
     row = catalog.oldest_pending()
     if row is None:
@@ -416,7 +416,7 @@ def _loop(catalog: Catalog, spark: Any) -> None:
         except Exception:
             logger.exception("inline worker poll failed")
         # Read per iteration so a conf change applies without a restart.
-        interval = conf.get_float(conf.POLL_INTERVAL, spark, float(conf.DEFAULTS[conf.POLL_INTERVAL]))
+        interval = conf.get_float(conf.POLL_INTERVAL, spark)
         _stop.wait(interval)
 
 

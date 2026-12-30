@@ -121,12 +121,12 @@ def test_get_value_swallows_spark_conf_errors():
 
 def test_get_int_falls_back_on_bad_value():
     conf.set_value(conf.MAX_RETRIES, "notanumber")
-    assert conf.get_int(conf.MAX_RETRIES, default=7) == 7
+    assert conf.get_int(conf.MAX_RETRIES) == 3
 
 
 def test_get_float_falls_back_on_bad_value():
     conf.set_value(conf.TOLERANCE, "notafloat")
-    assert conf.get_float(conf.TOLERANCE, default=1.5) == 1.5
+    assert conf.get_float(conf.TOLERANCE) == 0.0
 
 
 # ----------------------------------------------------------- backends/__init__
