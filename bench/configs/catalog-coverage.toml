@@ -26,6 +26,4 @@ list = ["python", "static", "ai_sql", "ai_java"]
 
 [ai]
 representation = "source"
-backend = ""          # replay only: never call a model
-replay_only = true
 catalog_dir = "catalogs/source"  # <dir>/catalyst.sqlite and <dir>/java_udf.sqlite, from aibench.fill

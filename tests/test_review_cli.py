@@ -9,18 +9,15 @@ import json
 import pytest
 from review_helpers import decision_on, parked, run
 
-from ai_udf_transpile import approve, conf, review
+from ai_udf_transpile import approve, review
 from ai_udf_transpile.catalog import AWAITING_APPROVAL, payload_digest
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.review import APPROVE, REJECT, SCOPE_CODE, SCOPE_TESTS, Approval
 
 
 @pytest.fixture(autouse=True)
-def _reset_conf(monkeypatch):
+def _no_project_env(monkeypatch):
     monkeypatch.delenv("AI_UDF_TRANSPILE_PROJECT", raising=False)
-    conf.reset_runtime()
-    yield
-    conf.reset_runtime()
 
 
 def _cli(path, *args):

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from typing import Any, Optional
 
 # Python annotation → (input category, Spark simpleString used in the cache key / DDL)
@@ -39,23 +40,26 @@ def categories_for_spark_types(input_types: list[str]) -> list[str]:
     return out
 
 
-ATOMIC_RETURN_PREFIXES = (
-    "tinyint",
-    "smallint",
-    "int",
-    "bigint",
-    "float",
-    "double",
-    "decimal",
-    "string",
-    "boolean",
-    "binary",
-    "byte",
-    "short",
-    "long",
-)
+# DDL type strings -> Spark simpleString, for _parse_datatype_string parity.
+_DDL_SIMPLE = {
+    "tinyint": "tinyint",
+    "byte": "tinyint",
+    "smallint": "smallint",
+    "short": "smallint",
+    "int": "int",
+    "integer": "int",
+    "bigint": "bigint",
+    "long": "bigint",
+    "float": "float",
+    "real": "float",
+    "double": "double",
+    "string": "string",
+    "boolean": "boolean",
+    "binary": "binary",
+}
+_DECIMAL_RE = re.compile(r"^(?:decimal|dec|numeric)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?$")
 
-_NUMERIC_RETURN_TYPE_NAMES = {
+_ATOMIC_RETURN_TYPE_NAMES = {
     "ByteType",
     "ShortType",
     "IntegerType",
@@ -64,8 +68,6 @@ _NUMERIC_RETURN_TYPE_NAMES = {
     "DoubleType",
     "DecimalType",
     "NumericType",
-}
-_ATOMIC_RETURN_TYPE_NAMES = _NUMERIC_RETURN_TYPE_NAMES | {
     "StringType",
     "BooleanType",
     "BinaryType",
@@ -114,70 +116,51 @@ def _annotation_mapping(annotation: Optional[ast.AST]) -> Optional[tuple[str, st
     return None
 
 
-def _public_args(function_ast: ast.FunctionDef, public_params: list[str]) -> list[ast.arg]:
+def _mapped_params(function_ast: ast.FunctionDef, public_params: list[str], part: int) -> Optional[list[str]]:
+    """One part of ANNOTATION_MAP's (category, simpleString) per public param."""
     n = len(public_params)
-    return function_ast.args.args[-n:] if n else []
+    out: list[str] = []
+    for arg in function_ast.args.args[-n:] if n else []:
+        mapped = _annotation_mapping(arg.annotation)
+        if mapped is None:
+            return None
+        out.append(mapped[part])
+    return out
 
 
 def input_categories(function_ast: ast.FunctionDef, public_params: list[str]) -> Optional[list[str]]:
-    cats: list[str] = []
-    for arg in _public_args(function_ast, public_params):
-        mapped = _annotation_mapping(arg.annotation)
-        if mapped is None:
-            return None
-        cats.append(mapped[0])
-    return cats
+    return _mapped_params(function_ast, public_params, 0)
 
 
 def input_spark_types(function_ast: ast.FunctionDef, public_params: list[str]) -> Optional[list[str]]:
-    types: list[str] = []
-    for arg in _public_args(function_ast, public_params):
-        mapped = _annotation_mapping(arg.annotation)
-        if mapped is None:
-            return None
-        types.append(mapped[1])
-    return types
+    return _mapped_params(function_ast, public_params, 1)
 
 
-def _is_atomic_simple(simple: str) -> bool:
-    return any(simple == p or simple.startswith(p + "(") for p in ATOMIC_RETURN_PREFIXES)
-
-
-def _is_supported_return_simple(simple: str) -> bool:
-    if _is_atomic_simple(simple):
-        return True
-    # array of an atomic (e.g. array<string>) -- scatter-style UDFs.
-    if simple.startswith("array<") and simple.endswith(">"):
-        return _is_atomic_simple(simple[6:-1].strip())
-    return False
+def simple_from_ddl(text: str) -> Optional[str]:
+    """The simpleString of an atomic DDL type ("long" -> "bigint"), else None."""
+    t = " ".join(text.lower().split())
+    m = _DECIMAL_RE.match(t)
+    if m:
+        return f"decimal({m.group(1) or 10},{m.group(2) or 0})"
+    return _DDL_SIMPLE.get(t)
 
 
 def return_spark_type(return_type: Any) -> Optional[str]:
-    if return_type is None:
-        return None
+    """The simpleString Spark reports for an atomic return type, or an array of one."""
     if isinstance(return_type, str):
-        simple = return_type.strip().lower()
-        if _is_supported_return_simple(simple):
-            # Canonical lowercase, so "DOUBLE" and DoubleType() key identically.
-            return simple
-        return None
-    simple_fn = getattr(return_type, "simpleString", None)
-    if callable(simple_fn):
-        try:
-            simple = str(simple_fn())
-        except Exception:
-            simple = ""
-        if _is_supported_return_simple(simple.lower()):
-            return simple
-    name = type(return_type).__name__
-    if name in _ATOMIC_RETURN_TYPE_NAMES:
-        if callable(simple_fn):
-            try:
-                return str(simple_fn())
-            except Exception:
-                pass
-        return name
-    return None
+        text = return_type.strip().lower()
+        if text.startswith("array<") and text.endswith(">"):
+            element = simple_from_ddl(text[6:-1])
+            return element and f"array<{element}>"
+        return simple_from_ddl(text)
+    try:
+        simple = str(return_type.simpleString())
+    except Exception:
+        simple = ""
+    known = return_spark_type(simple)
+    if known is None and type(return_type).__name__ in _ATOMIC_RETURN_TYPE_NAMES:
+        return simple or type(return_type).__name__
+    return known
 
 
 def types_known(

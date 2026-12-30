@@ -195,12 +195,6 @@ def twin_routing(excluded: Iterable[str]) -> Iterator[None]:
         _TWIN_ROUTING.reset(token)
 
 
-@contextlib.contextmanager
-def no_rust_routing() -> Iterator[None]:
-    with twin_routing({KIND_RUST}):
-        yield
-
-
 # Statuses whose row holds a payload that is served, or will be once checked
 # or approved. A failed or pending row's kind is no promise of the next one.
 _LIVE = frozenset({"success", "provisional", AWAITING_APPROVAL})
@@ -216,7 +210,9 @@ def _unwanted_kind(row: Any, spark: Any) -> Optional[str]:
     if row is None or not row.target_kind:
         return None
     if row.target_kind == KIND_RUST:
-        return KIND_RUST if _rust_elsewhere(row, spark) else None
+        from ai_udf_transpile.rustc import rust_unservable
+
+        return KIND_RUST if rust_unservable(spark) else None
     if row.status not in _LIVE:
         return None
     kind = KIND_JAVA_UDF if row.target_kind == KIND_GPU_KERNEL else row.target_kind
@@ -259,15 +255,6 @@ def route_key(catalog: Any, spark: Any, version: str, key_of: Callable[[str], st
         if found is None:
             return twin_version, key
         excluded.add(found)
-
-
-def _rust_elsewhere(row: Any, spark: Any) -> bool:
-    """A served Rust row this session could never attach (no target, no Comet)."""
-    if row.target_kind != "rust":
-        return False
-    from ai_udf_transpile.rustc import rust_unservable
-
-    return rust_unservable(spark) is not None
 
 
 def _gpu_kernel_column(

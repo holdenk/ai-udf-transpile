@@ -1,78 +1,61 @@
 # SPDX-License-Identifier: Apache-2.0
-"""AI-only examples, Spark half: the built-in static transpiler declines
-them and the fake SQL matches Python under Hypothesis. The no-JVM half
-(bytecode declines, fake SQL shape) lives in test_ai_only_examples_unit.py
-so the lint/unit CI leg runs it."""
+"""AI-only examples and sample UDFs, Spark half: the built-in static
+transpiler declines the AI-only ones, and each fake SQL fixture matches its
+Python under Hypothesis. The no-JVM half is test_ai_only_examples_unit.py."""
 
 from __future__ import annotations
 
 import pytest
-from test_ai_only_examples_unit import EXAMPLES, _func, _spark_type
+from review_helpers import check_sql
+from test_ai_only_examples_unit import AI_ONLY, SAMPLES, _func
 
-from ai_udf_transpile import conf, enable
-from ai_udf_transpile.backends.fake import FakeBackend, canonical_source_from_func
-from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
-from ai_udf_transpile.verify import hypothesis_check
-from ai_udf_transpile.worker import poll_once
+pytest.importorskip("pyspark")
+
+from pyspark.sql.udf import UserDefinedFunction
+
+from ai_udf_transpile.backends.fake import FIXTURES
+from ai_udf_transpile.keys import canonical_source_from_func
 
 pytestmark = pytest.mark.spark
 
 TRANSPILE_CONF = "spark.sql.experimental.optimizer.transpilePyUDFs"
 PY_TRANSPLIERS_CONF = "spark.sql.experimental.optimizer.pyTranspilers"
 
-# Hypothesis-friendly subset: functions where the SQL faithfully matches
-# Python for all generated inputs.  Excluded:
-#   title_case   initcap disagrees on apostrophes (word boundary differs)
-#   trim_ws      Python strip() handles more whitespace (e.g. \x1d) than Spark trim
-#   np_log/log10  log of <=0 diverges: numpy nan vs Spark NULL
-#   np_exp        numpy vs Spark float precision mismatch
-#   to_iso_date   datetime input type not handled by the transpile hook
-HYPOTHESIS_OK = [
-    e
-    for e in EXAMPLES
-    if e[0] not in ("title_case", "trim_whitespace", "np_log", "math_log10", "np_exp", "to_iso_date")
-]
+# Fixtures the gate rejects, or passes only by luck:
+#   title_case       initcap disagrees on word boundaries (apostrophes, emoji)
+#   trim_whitespace  Python strip() handles more whitespace (e.g. \x1d) than Spark trim
+#   np_log           log of <=0 diverges: numpy -inf/nan vs Spark NULL
+#   np_exp           numpy vs Spark float precision mismatch
+#   common_round2    round is half-up on the printed decimal: 1.005 gives 1.01, Python 1.0
+WRONG = {"title_case", "trim_whitespace", "np_log", "np_exp", "common_round2"}
+
+# Rows for UDFs that raise on almost every random string.
+ROWS = {
+    "udfb_extractclass": [["ec::h2020::777541"]],
+    "udfb_extractid": [["ec::h2020::777541"]],
+    "udfb_converttoeuro": [[100.0, currency] for currency in ("EUR", "USD", "GBP", "CHF")],
+}
 
 
-@pytest.mark.parametrize("name,itype,rtype,sql,needs_np", EXAMPLES)
-def test_static_transpiler_declines(spark, name, itype, rtype, sql, needs_np):
-    if needs_np:
-        pytest.importorskip("numpy")
-    from pyspark.sql.udf import UserDefinedFunction
-
+@pytest.mark.parametrize("name,itypes,rtype", AI_ONLY)
+def test_static_transpiler_declines(spark, name, itypes, rtype):
     func = _func(name)
     spark.conf.set(TRANSPILE_CONF, "true")
     spark.conf.set(PY_TRANSPLIERS_CONF, "catalyst")
     try:
-        udf = UserDefinedFunction(func, _spark_type(rtype))
+        udf = UserDefinedFunction(func, rtype)
         assert not udf.transpiled, f"static transpiler unexpectedly converted {name}"
     finally:
         spark.conf.set(TRANSPILE_CONF, "false")
         spark.conf.unset(PY_TRANSPLIERS_CONF)
 
 
-@pytest.mark.parametrize("name,itype,rtype,sql,needs_np", HYPOTHESIS_OK)
-def test_ai_sql_matches_python(spark, sqlite_path, name, itype, rtype, sql, needs_np):
-    if needs_np:
-        pytest.importorskip("numpy")
-    from pyspark.sql.udf import UserDefinedFunction
-
+@pytest.mark.parametrize("name,itypes,rtype", [e for e in AI_ONLY + SAMPLES if e[0] not in WRONG])
+def test_ai_sql_matches_python(spark, name, itypes, rtype):
     func = _func(name)
-    catalog = enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
+    sql = FIXTURES[canonical_source_from_func(func)].sql
     # The fixture SQL was written against string contents, not just NULL.
-    conf.set_value(conf.PARTY_ON_STRINGS, "true")
-    spark.conf.set(PY_TRANSPLIERS_CONF, "ai")
-    UserDefinedFunction(func, _spark_type(rtype))
-    assert poll_once(catalog, FakeBackend(), spark)
-    ok, err = hypothesis_check(
-        source_text=canonical_source_from_func(func),
-        captures={},
-        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
-        input_types=[itype] if not isinstance(itype, list) else itype,
-        return_type=rtype,
-        spark=spark,
-        max_examples=50,
-        func=func,
-        party_on_strings=True,
+    ok, err = check_sql(
+        func, sql, spark, itypes, rtype, max_examples=50, party_on_strings=True, samples=ROWS.get(name)
     )
     assert ok, f"AI SQL for {name} failed Hypothesis: {err}"

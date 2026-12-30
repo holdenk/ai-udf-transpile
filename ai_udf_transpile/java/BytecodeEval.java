@@ -253,8 +253,7 @@ public final class BytecodeEval {
                     if (lb == 0) {
                         throw new ArithmeticException("modulo by zero");
                     }
-                    // n % 1 and n % -1 are 0. floorMod(MIN_VALUE, -1) throws.
-                    stack[sp++] = (lb == 1 || lb == -1) ? Long.valueOf(0L) : Long.valueOf(Math.floorMod(la, lb));
+                    stack[sp++] = Long.valueOf(Math.floorMod(la, lb));
                 } else {
                     if (db == 0.0) {
                         throw new ArithmeticException("modulo by zero");
@@ -341,7 +340,7 @@ public final class BytecodeEval {
         if (numeric(a) && numeric(b)) {
             return cmpNum(a, b) == 0;
         }
-        return a.equals(b);
+        return java.util.Objects.deepEquals(a, b);  // byte[] by content
     }
 
     // -1, 0, 1, or 2 when unordered (NaN). Long vs double stays exact past 2^53.
@@ -395,29 +394,14 @@ public final class BytecodeEval {
     }
 
     static boolean truth(Object o) {
-        if (o == null || o == Boolean.FALSE) {
+        if (o == null) {
             return false;
         }
         if (o instanceof Boolean) {
             return (Boolean) o;
         }
-        if (o instanceof Long) {
-            return ((Long) o).longValue() != 0L;
-        }
-        if (o instanceof Integer) {
-            return ((Integer) o).intValue() != 0;
-        }
-        if (o instanceof Double) {
-            return ((Double) o).doubleValue() != 0.0;
-        }
-        if (o instanceof Float) {
-            return ((Float) o).floatValue() != 0.0f;
-        }
-        if (o instanceof Short) {
-            return ((Short) o).shortValue() != 0;
-        }
-        if (o instanceof Byte) {
-            return ((Byte) o).byteValue() != 0;
+        if (numeric(o)) {
+            return integral(o) ? asLong(o) != 0L : asDouble(o) != 0.0;
         }
         if (o instanceof java.math.BigDecimal) {
             // decimal(0) must be falsy like python's Decimal('0').
@@ -430,8 +414,7 @@ public final class BytecodeEval {
     }
 
     static boolean numeric(Object o) {
-        return o instanceof Long || o instanceof Integer || o instanceof Short || o instanceof Byte
-                || o instanceof Double || o instanceof Float || o instanceof Boolean;
+        return integral(o) || o instanceof Double || o instanceof Float;
     }
 
     static boolean integral(Object o) {

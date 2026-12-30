@@ -9,48 +9,24 @@ from typing import Any, Optional
 
 from ai_udf_transpile import conf
 from ai_udf_transpile.backends.base import Backend, BackendDecline, BackendError
+from ai_udf_transpile.backends.cli import CLI_SPECS, CliBackend
 
 __all__ = ["Backend", "BackendDecline", "BackendError", "ai_backend", "get_backend", "pick_auto"]
 
 # The ones that ask a model. fake is a test fixture, bytecode is deterministic.
-AI_BACKENDS = ("coco", "pi", "claude", "codex", "cursor", "ensemble")
-
-
-def _binary(spark: Any, key: str, default: str) -> str:
-    return conf.get_value(key, spark, default)
-
-
-def _auto_priority(spark: Any = None) -> list[str]:
-    raw = conf.get_value(
-        conf.AUTO_BACKEND_PRIORITY,
-        spark,
-        conf.default_auto_backend_priority(),
-    )
-    out: list[str] = []
-    seen: set[str] = set()
-    for part in raw.split(","):
-        name = part.strip().lower()
-        if not name or name in seen:
-            continue
-        seen.add(name)
-        out.append(name)
-    return out
+AI_BACKENDS = (*CLI_SPECS, "ensemble")
 
 
 def pick_auto(spark: Any = None) -> str:
-    binaries = {
-        "coco": _binary(spark, conf.BINARY_COCO, conf.DEFAULTS[conf.BINARY_COCO]),
-        "pi": _binary(spark, conf.BINARY_PI, conf.DEFAULTS[conf.BINARY_PI]),
-        "claude": _binary(spark, conf.BINARY_CLAUDE, conf.DEFAULTS[conf.BINARY_CLAUDE]),
-        "codex": _binary(spark, conf.BINARY_CODEX, conf.DEFAULTS[conf.BINARY_CODEX]),
-        "cursor": _binary(spark, conf.BINARY_CURSOR, conf.DEFAULTS[conf.BINARY_CURSOR]),
-    }
-    order = _auto_priority(spark)
-    candidates = [(name, binaries[name]) for name in order if name in binaries]
+    names = [name.strip().lower() for name in conf.get_value(conf.AUTO_BACKEND_PRIORITY, spark).split(",")]
+    order = list(dict.fromkeys(name for name in names if name))
+    candidates = [
+        (name, conf.get_value(CLI_SPECS[name].binary_conf_key, spark)) for name in order if name in CLI_SPECS
+    ]
     for name, binary in candidates:
         if shutil.which(binary):
             return name
-    unknown = [name for name in order if name not in binaries]
+    unknown = [name for name in order if name not in CLI_SPECS]
     tried = ", ".join(f"{name} ({binary})" for name, binary in candidates) or "<empty>"
     msg = [f"auto backend: none of these are on PATH: {tried}"]
     if unknown:
@@ -80,31 +56,12 @@ def get_backend(name: Optional[str] = None, spark: Any = None) -> Backend:
         from ai_udf_transpile.backends.bytecode import BytecodeBackend
 
         return BytecodeBackend()
-    if chosen == "coco":
-        from ai_udf_transpile.backends.coco import CocoBackend
-
-        return CocoBackend(spark)
-    if chosen == "pi":
-        from ai_udf_transpile.backends.pi import PiBackend
-
-        return PiBackend(spark)
-    if chosen == "cursor":
-        from ai_udf_transpile.backends.cursor import CursorBackend
-
-        return CursorBackend(spark)
-    if chosen == "claude":
-        from ai_udf_transpile.backends.claude import ClaudeBackend
-
-        return ClaudeBackend(spark)
-    if chosen == "codex":
-        from ai_udf_transpile.backends.codex import CodexBackend
-
-        return CodexBackend(spark)
+    if chosen in CLI_SPECS:
+        return CliBackend(CLI_SPECS[chosen], spark)
     if chosen == "ensemble":
         from ai_udf_transpile.backends.ensemble import EnsembleBackend
 
         return EnsembleBackend(spark=spark)
     raise BackendError(
-        f"unknown backend {chosen!r}; expected "
-        "auto, fake, bytecode, coco, pi, claude, codex, cursor, or ensemble"
+        f"unknown backend {chosen!r}; expected one of auto, fake, bytecode, {', '.join(AI_BACKENDS)}"
     )

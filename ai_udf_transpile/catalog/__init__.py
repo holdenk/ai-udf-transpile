@@ -8,11 +8,11 @@ import json
 import logging
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterator, Optional, Protocol
+from typing import Any, Iterator, Mapping, Optional, Protocol, TypeVar, cast
 
-from ai_udf_transpile import conf
+from ai_udf_transpile import conf, review
 from ai_udf_transpile.review import DEFAULT_PROJECT, AnnotationRecord, Approval
 from ai_udf_transpile.targets import (
     KIND_CATALYST,
@@ -75,12 +75,11 @@ def utc_now() -> datetime:
 _ISO_FORMATS = ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S")
 
 
+iso_now = review.now
+
+
 def iso_format(value: datetime) -> str:
     return value.strftime(_ISO_FORMATS[0])
-
-
-def iso_now() -> str:
-    return iso_format(utc_now())
 
 
 def parse_iso(value: Optional[str]) -> Optional[datetime]:
@@ -150,7 +149,9 @@ class CacheRow:
     # to the configured write-back table. Not a shared-table column.
     written_back_at: Optional[str] = None
     # Stamped by a code-scope approve/reject (display, and the gate for rows
-    # without a test_digest). Cleared whenever a new payload is written.
+    # without a test_digest). Cleared whenever a new payload is written and
+    # when a success is re-queued or parked, so on a row that is not a success
+    # it means a rejection.
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
     # review.row_code_digest of the UDF (filled on read); test_digest/test_spec are the
@@ -210,6 +211,69 @@ class CacheRow:
             spark_version=self.spark_version,
             closure_fingerprint=self.closure_fingerprint,
         )
+
+    def upsert_kwargs(self) -> dict[str, Any]:
+        """``upsert_success`` arguments that copy this row as it is, its staging flags aside."""
+        return dict(
+            udf_key=self.udf_key,
+            source_text=self.source_text,
+            param_names=self.param_names,
+            input_types=self.input_types,
+            input_categories=self.input_categories,
+            return_type=self.return_type,
+            spark_version=self.spark_version,
+            closure_fingerprint=self.closure_fingerprint,
+            captures=self.captures,
+            result=self.as_result(),
+            origin=self.origin,
+            hypothesis_passed=self.hypothesis_passed,
+            tolerance=self.tolerance,
+            reviewed_by=self.reviewed_by,
+            reviewed_at=self.reviewed_at,
+            test_digest=self.test_digest,
+            test_spec=self.test_spec,
+        )
+
+
+_Record = TypeVar("_Record", CacheRow, Approval, AnnotationRecord)
+
+
+def _record(cls: type[_Record], d: Mapping[str, Any], **decoded: Any) -> _Record:
+    """A table record as ``cls``. A NULL or missing column takes the field's default."""
+    stored = {f.name: d[f.name] for f in fields(cls) if d.get(f.name) is not None}
+    return cls(**{**stored, **decoded})
+
+
+def row_from_mapping(d: Mapping[str, Any]) -> CacheRow:
+    row = _record(
+        CacheRow,
+        d,
+        param_names=loads_list(d.get("param_names")),
+        input_types=loads_list(d.get("input_types")),
+        input_categories=loads_list(d.get("input_categories")),
+        captures=loads_dict(d.get("captures_json")),
+        test_spec=loads_dict(d.get("test_spec_json")),
+        rejected_digests=loads_list(d.get("rejected_digests")),
+        publish_ready=bool(d.get("publish_ready")),
+    )
+    if row.hypothesis_passed is not None:
+        row.hypothesis_passed = bool(row.hypothesis_passed)
+    if row.impl_binary is not None:
+        row.impl_binary = bytes(row.impl_binary)  # Spark returns a bytearray
+    return row
+
+
+def approval_from_mapping(d: Mapping[str, Any]) -> Approval:
+    return _record(Approval, d, spec=loads_dict(d.get("spec_json")))
+
+
+def annotation_from_mapping(d: Mapping[str, Any]) -> AnnotationRecord:
+    return _record(
+        AnnotationRecord,
+        d,
+        annotations=loads_dict(d.get("annotations_json")),
+        author=d.get("author") or "",
+    )
 
 
 class Catalog(Protocol):
@@ -462,7 +526,10 @@ def open_catalog(spark: Any = None, *, sqlite_path: Optional[str] = None) -> Cat
 
                 fmt = conf.get_value(conf.WRITEBACK_FORMAT, spark)
                 threshold = conf.get_int(conf.WRITEBACK_THRESHOLD, spark)
-                catalog = WritebackCatalog(sqlite, spark, table, fmt.strip().lower(), threshold)
+                # A cast: mypy does not match a class that delegates with __getattr__ to a Protocol.
+                catalog = cast(
+                    Catalog, WritebackCatalog(sqlite, spark, table, fmt.strip().lower(), threshold)
+                )
         return catalog
     if kind == "delta":
         from ai_udf_transpile.catalog.delta import DeltaCatalog

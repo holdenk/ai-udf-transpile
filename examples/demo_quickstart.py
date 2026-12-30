@@ -16,20 +16,18 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any, Callable, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from pyspark.sql import SparkSession  # noqa: E402
-from pyspark.sql.types import DataType, LongType, StringType  # noqa: E402
+from _common import KIND_LABELS, PY_TRANSPILERS_CONF, session_builder, session_row, wait_transpiled  # noqa: E402
+from pyspark.sql.types import LongType, StringType  # noqa: E402
 from pyspark.sql.udf import UserDefinedFunction  # noqa: E402
 
 from ai_udf_transpile import conf, enable, shutdown  # noqa: E402
 from ai_udf_transpile.backends import ai_backend  # noqa: E402
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog  # noqa: E402
-from ai_udf_transpile.keys import canonical_source_from_func  # noqa: E402
 from ai_udf_transpile.transpiler import get_catalog, served_kind  # noqa: E402
 
 
@@ -43,55 +41,25 @@ def backwards(name: str) -> str:
     return name[::-1]
 
 
-# What served_kind() names, for the printed label.
-_KIND_LABELS = {
-    "catalyst": "Catalyst SQL",
-    "java_udf": "Java UDF",
-    "gpu_kernel": "Java UDF + CUDA",
-    "rust": "Rust UDF",
-}
-
-
 def failure(func: Callable[..., Any]) -> str | None:
     """Why the backend failed func, if it did; failed rows cool down instead of re-queueing."""
-    catalog = cast(SqliteCatalog, get_catalog())
-    with catalog._lock:
-        row = catalog._conn.execute(
-            "SELECT status, error FROM cache WHERE source_text = ?", (canonical_source_from_func(func),)
-        ).fetchone()
-    if row is None or row[0] != "failed":
+    row = session_row(func)
+    if row is None or row["status"] != "failed":
         return None
-    return row[1] or "failed (no error recorded)"
-
-
-def gave_up(func: Callable[..., Any]) -> bool:
-    return failure(func) is not None
-
-
-def wait_for_hit(func: Callable[..., Any], rtype: DataType, timeout: float = 900) -> UserDefinedFunction:
-    """Re-create the UDF until the catalog hit flips transpiled=True."""
-    deadline = time.time() + timeout
-    udf = UserDefinedFunction(func, rtype)
-    while time.time() < deadline and not udf.transpiled and not gave_up(func):
-        time.sleep(1.0)
-        udf = UserDefinedFunction(func, rtype)
-    return udf
+    return row["error"] or "failed (no error recorded)"
 
 
 def main() -> int:
     spark = (
-        SparkSession.builder.master("local[2]")
-        .appName("ai-udf-transpile-quickstart")
-        .config("spark.ui.enabled", "false")
+        session_builder("ai-udf-transpile-quickstart", "local[2]")
         .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.sql.ansi.enabled", "true")
         .getOrCreate()
     )
     sqlite = os.environ.get("AI_UDF_TRANSPILE_SQLITE") or os.path.join(
         tempfile.mkdtemp(prefix="ai-udf-quickstart-"), "cache.sqlite"
     )
     enable(spark, sqlite_path=sqlite, backend=ai_backend(spark), inline_worker=True)
-    spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")
     conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
 
     df = spark.createDataFrame([(1,), (41,), (None,)], ["x"])
@@ -102,7 +70,7 @@ def main() -> int:
     ok = True
     first = UserDefinedFunction(plus_one, LongType())
     print(f"plus_one: first call transpiled={bool(first.transpiled)} (miss -> Python path)")
-    hit = wait_for_hit(plus_one, LongType())
+    hit = wait_transpiled(plus_one, LongType())
     if not hit.transpiled and (why := failure(plus_one)):
         # Stop here: the Python path would only raise on the NULL row below,
         # burying the reason (no credits, not logged in, ...) under a traceback.
@@ -121,12 +89,12 @@ def main() -> int:
     conf.set_value(conf.TARGETS, "java_udf", spark)
     first = UserDefinedFunction(backwards, StringType())
     print(f"backwards: first call transpiled={bool(first.transpiled)} (miss -> Python path)")
-    hit = wait_for_hit(backwards, StringType())
+    hit = wait_transpiled(backwards, StringType())
     conf.set_value(conf.TARGETS, conf.DEFAULTS[conf.TARGETS], spark)
     ok = ok and hit.transpiled
     rows = [r[0] for r in names.select(hit("name")).collect()]
     label = (
-        f" ({_KIND_LABELS.get(served_kind(hit) or '', 'not served')})"
+        f" ({KIND_LABELS.get(served_kind(hit) or '', 'not served')})"
         if hit.transpiled
         else " (TIMED OUT, still Python)"
     )

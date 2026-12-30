@@ -70,6 +70,7 @@ evaluation costs about as much as that whole trip, so:
   Do not guess types; these fields are required.
 - `captures.json` — lexical captures. **Inline these values** in the rewrite;
   do not emit the capture names (for example, if `OFFSET` is `10`, write `10`).
+  `{"__tuple__": [...]}` is a tuple and `{"__hex__": "..."}` is bytes in hex.
 
 ## Output (exactly one)
 

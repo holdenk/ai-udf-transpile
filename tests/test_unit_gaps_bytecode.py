@@ -14,6 +14,7 @@ import types
 from types import SimpleNamespace
 
 import pytest
+from review_helpers import job_for
 
 import ai_udf_transpile.backends.bytecode as bytecode_mod
 import ai_udf_transpile.backends.bytecode_eval as bytecode_eval_mod
@@ -34,28 +35,9 @@ def _ins(opname, argval=None, argrepr="", arg=None, offset=0):
     return SimpleNamespace(opname=opname, argval=argval, argrepr=argrepr, arg=arg, offset=offset)
 
 
-def _job_for(func, **kwargs) -> TranspileJob:
-    src = kwargs.get("source_text")
-    if src is None:
-        import inspect
-        import textwrap
-
-        src = textwrap.dedent(inspect.getsource(func))
-    params = kwargs.get("param_names", list(func.__code__.co_varnames[: func.__code__.co_argcount]))
-    return TranspileJob(
-        udf_key="k",
-        source_text=src,
-        param_names=params,
-        input_types=kwargs.get("input_types", ["bigint"] * len(params)),
-        input_categories=kwargs.get("input_categories", ["numeric"] * len(params)),
-        return_type=kwargs.get("return_type", "bigint"),
-        captures={},
-    )
-
-
 def _run(func, **kwargs) -> str:
     backend = BytecodeBackend()
-    job = _job_for(func, **kwargs)
+    job = job_for(func, **kwargs)
     with make_sandbox(job) as sandbox:
         return backend.run(job, sandbox).sql
 
@@ -80,7 +62,7 @@ def test_varchar_type_is_string_truthiness():
 
 @requires_313
 def test_unparseable_source_declines():
-    job = _job_for(plus_one, source_text="x = 1\n", param_names=["x"])
+    job = job_for(plus_one, source_text="x = 1\n", param_names=["x"])
     with pytest.raises(BackendDecline, match="could not parse source text"):
         BytecodeBackend().run(job, make_sandbox(job).__enter__())
 
@@ -88,7 +70,7 @@ def test_unparseable_source_declines():
 @requires_313
 def test_no_function_code_object_declines(monkeypatch):
     monkeypatch.setattr(bytecode_mod, "canonical_source_text", lambda src: "x = 1")
-    job = _job_for(plus_one)
+    job = job_for(plus_one)
     with pytest.raises(BackendDecline, match="no function code object"):
         BytecodeBackend().run(job, make_sandbox(job).__enter__())
 
@@ -96,7 +78,7 @@ def test_no_function_code_object_declines(monkeypatch):
 @requires_313
 def test_no_return_path_declines(monkeypatch):
     monkeypatch.setattr(bytecode_mod._Evaluator, "evaluate", lambda self, instrs: None)
-    job = _job_for(plus_one)
+    job = job_for(plus_one)
     with pytest.raises(BackendDecline, match="no return path"):
         BytecodeBackend().run(job, make_sandbox(job).__enter__())
 
@@ -236,7 +218,7 @@ def test_eval_unparseable_source_declines():
 
 @requires_313
 def test_eval_no_function_code_object_declines(monkeypatch):
-    monkeypatch.setattr(bytecode_eval_mod, "canonical_source_text", lambda src: "x = 1")
+    monkeypatch.setattr(bytecode_mod, "canonical_source_text", lambda src: "x = 1")
     with pytest.raises(BackendDecline, match="no function code object"):
         emit_java_eval_source("def f(x: int) -> int:\n    return x\n")
 

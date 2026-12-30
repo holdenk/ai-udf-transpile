@@ -14,18 +14,18 @@ from __future__ import annotations
 
 import dis
 import hashlib
+import json
 import re
-import sys
 import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 from ai_udf_transpile.backends.base import BackendDecline
-from ai_udf_transpile.keys import canonical_source_from_func, canonical_source_text
+from ai_udf_transpile.backends.bytecode import _SKIP, function_code
+from ai_udf_transpile.keys import canonical_source_from_func
 
 _JAVA_PATH = Path(__file__).resolve().parents[1] / "java" / "BytecodeEval.java"
-_SKIP = {"RESUME", "NOP", "CACHE", "TO_BOOL", "EXTENDED_ARG"}
 _BIN = {"+": "OP_BIN_ADD", "-": "OP_BIN_SUB", "*": "OP_BIN_MUL", "/": "OP_BIN_TRUEDIV", "%": "OP_BIN_MOD"}
 _CMP = {
     "<": "OP_CMP_LT",
@@ -68,20 +68,7 @@ def emit_java_eval(func: Any) -> JavaEval:
 
 
 def emit_java_eval_source(source_text: str) -> JavaEval:
-    # 3.13 instruction shapes only (see backends/bytecode.py); anything
-    # else declines fail-closed instead of encoding mismatched bytecode.
-    if sys.version_info[:2] != (3, 13):
-        raise BackendDecline(f"CPython 3.13 bytecode required (running {sys.version.split()[0]})")
-    try:
-        key = canonical_source_text(source_text)
-    except Exception as exc:
-        raise BackendDecline("could not parse source text") from exc
-    module = compile(key, "<bytecode-eval>", "exec")
-    func_code = next((c for c in module.co_consts if isinstance(c, types.CodeType)), None)
-    if func_code is None:
-        raise BackendDecline("no function code object found")
-    if func_code.co_exceptiontable:
-        raise BackendDecline("try/except not supported")
+    key, func_code = function_code(source_text)
     ops = opcode_numbers()
     code, consts = _encode(func_code, ops)
     arity = func_code.co_argcount
@@ -222,32 +209,8 @@ def _java_const(val: Any) -> str:
             return "Double.NEGATIVE_INFINITY"
         return f"Double.valueOf({val!r}d)"
     if isinstance(val, str):
-        return _java_string(val)
+        return json.dumps(val)  # every JSON escape is a Java one
     raise BackendDecline(f"unsupported const type {type(val).__name__}")
-
-
-def _java_string(val: str) -> str:
-    out = ['"']
-    for ch in val:
-        if ch == "\\":
-            out.append("\\\\")
-        elif ch == '"':
-            out.append('\\"')
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        elif ord(ch) > 0xFFFF:
-            cp = ord(ch) - 0x10000
-            out.append(f"\\u{0xD800 + (cp >> 10):04x}\\u{0xDC00 + (cp & 0x3FF):04x}")
-        elif ord(ch) < 32 or ord(ch) > 126:
-            out.append(f"\\u{ord(ch):04x}")
-        else:
-            out.append(ch)
-    out.append('"')
-    return "".join(out)
 
 
 def _interpreter_body() -> str:

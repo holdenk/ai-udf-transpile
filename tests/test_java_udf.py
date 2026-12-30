@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import time
 
 import pytest
@@ -31,14 +33,24 @@ def test_compile_java_fixture(spark):
     assert compile_java(spark, BACKWARDS_JAVA).jar_bytes == compiled.jar_bytes
 
 
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_compile_java_closes_the_classpath_jars(spark):
+    fds = f"/proc/{spark._jvm.java.lang.ProcessHandle.current().pid()}/fd"
+    compile_java(spark, BACKWARDS_JAVA)
+    before = len(os.listdir(fds))
+    compile_java(spark, BACKWARDS_JAVA)
+    assert len(os.listdir(fds)) < before + 50  # the classpath is a few hundred jars
+
+
 def test_extract_java_class():
     assert extract_java_class(BACKWARDS_JAVA) == "ai_udf.Backwards"
     assert extract_java_class("class NoPkg {}") == "NoPkg"
     assert extract_java_class("interface Nothing {}") is None
 
 
-def test_register_and_call_java_udf(spark):
+def test_register_and_call_java_udf(spark, tmp_path, monkeypatch):
     compiled = compile_java(spark, BACKWARDS_JAVA)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     register_java_udf(
         spark,
         "backwards_probe",
@@ -50,6 +62,7 @@ def test_register_and_call_java_udf(spark):
     df = spark.createDataFrame([("hello",), (None,)], ["x"])
     rows = df.selectExpr("backwards_probe(x) AS r").collect()
     assert [r[0] for r in rows] == ["olleh", None]
+    assert not list(tmp_path.iterdir())  # no staged jar is left in the shared temp dir
 
 
 def test_java_udf_end_to_end(spark, sqlite_path):

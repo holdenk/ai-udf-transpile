@@ -7,13 +7,6 @@ from ai_udf_transpile import conf
 from ai_udf_transpile.backends import BackendError, ai_backend, pick_auto
 
 
-@pytest.fixture(autouse=True)
-def _reset_conf_runtime():
-    conf.reset_runtime()
-    yield
-    conf.reset_runtime()
-
-
 def test_pick_auto_default_priority_prefers_coco(monkeypatch):
     monkeypatch.setattr(
         "ai_udf_transpile.backends.shutil.which",

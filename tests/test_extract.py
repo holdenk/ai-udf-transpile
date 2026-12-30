@@ -449,9 +449,16 @@ both_udf = udf(both, BooleanType())
 floor_udf = F.udf(f=floor_count, returnType=DoubleType())
 
 
+PAIR = (0, b"x")
+
+
 def build():
     def nested(x: int) -> int:
-        return x + SCALE
+        """Add one.
+
+        Details here.
+        """
+        return x + SCALE + PAIR[0]
 
     return udf(nested, "bigint")
 
@@ -728,3 +735,26 @@ def test_a_pyspark_star_that_cannot_export_the_name_does_not_claim_it():
     )
     assert result.udfs == []
     assert "not a static atomic type" in _skips(result)["typed"]
+
+
+def test_module_attributes_and_rebound_names_are_not_constants():
+    result = _extract(
+        """
+        from pyspark.sql.functions import udf
+
+        SEED = 1
+
+        @udf("string")
+        def module_name(x: int) -> str:
+            return __name__
+
+        @udf("bigint")
+        def reseeds(x: int) -> int:
+            global SEED
+            SEED = x
+            return SEED
+        """
+    )
+    assert result.udfs == []
+    assert "'__name__' is not bound" in _skips(result)["module_name"]
+    assert "global" in _skips(result)["reseeds"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from ai_udf_transpile.catalog.writeback import WritebackCatalog
 from ai_udf_transpile.model_stats import ModelStat, collect_stats, format_stats_table
 
 
@@ -84,3 +85,10 @@ def test_format_stats_table_renders():
     lines = table.strip().split("\n")
     # header + separator + 2 data rows
     assert len(lines) == 4
+
+
+def test_collect_stats_reads_the_local_rows_of_a_writeback_catalog():
+    wrapper = WritebackCatalog.__new__(WritebackCatalog)
+    wrapper._staging = _make_catalog([("claude", "sonnet", "success")])
+    [stat] = collect_stats(wrapper)
+    assert (stat.model, stat.success) == ("sonnet", 1)

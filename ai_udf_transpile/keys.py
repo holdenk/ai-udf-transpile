@@ -9,13 +9,14 @@ import copy
 import hashlib
 import inspect
 import json
+import symtable
 import sys
-import textwrap
 from types import FrameType, FunctionType, ModuleType
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 ALLOWED_LITERAL_TYPES = (int, float, bool, str, bytes, type(None))
-BUILTIN_NAMES = set(dir(builtins))
+# Not the builtins module's own attributes: a function's ``__name__`` is its module's global.
+BUILTIN_NAMES = set(dir(builtins)) - {"__name__", "__doc__", "__package__", "__loader__", "__spec__"}
 
 
 def canonical_source(function_ast: ast.AST) -> str:
@@ -23,14 +24,33 @@ def canonical_source(function_ast: ast.AST) -> str:
 
 
 def canonical_source_text(src: str) -> str:
-    tree = ast.parse(textwrap.dedent(src).strip())
+    tree = ast.parse(src.strip())
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
     return ast.unparse(fn)
 
 
+def def_statement(func: Any) -> ast.FunctionDef:
+    """The ``def`` of a live function, as it reads in its file.
+
+    Never dedented: ``textwrap.dedent`` (and so Spark's own parse) also strips
+    the lines inside a multi-line string, which changes the constant.
+    """
+    try:
+        src = inspect.getsource(func)
+        nested = src[:1].isspace()
+        node = ast.parse("if 1:\n" + src if nested else src).body[0]
+        if nested:
+            node = cast(ast.If, node).body[0]
+        # Any other name is the def around a lambda, or the one behind a wrapper.
+        if isinstance(node, ast.FunctionDef) and node.name == func.__code__.co_name:
+            return node
+    except (AttributeError, OSError, SyntaxError, TypeError):
+        pass
+    raise ValueError("needs the source of a def statement (a lambda has no annotations to key)")
+
+
 def canonical_source_from_func(func: Any) -> str:
-    src = textwrap.dedent(inspect.getsource(func))
-    return canonical_source_text(src)
+    return canonical_source(def_statement(func))
 
 
 def dotted_parts(node: Optional[ast.AST]) -> Optional[list[str]]:
@@ -102,218 +122,88 @@ def runtime_udf_decorator_check(func: Any) -> Callable[[list[str]], bool]:
 
 
 def udf_function_ast(func: Any, function_ast: ast.FunctionDef) -> ast.FunctionDef:
-    """The def node the cache keys: Spark's parse, minus a PySpark ``@udf`` decorator."""
-    if func is None:
-        return function_ast
+    """The def node the cache keys: the function's own ``def`` (Spark's parse when its
+    source cannot be read), minus a PySpark ``@udf`` decorator."""
+    try:
+        function_ast = def_statement(func)
+    except ValueError:
+        pass
     return strip_udf_decorators(function_ast, runtime_udf_decorator_check(func))
 
 
 def _is_allowed_literal(value: Any) -> bool:
-    if isinstance(value, ALLOWED_LITERAL_TYPES):
-        return True
-    if isinstance(value, tuple):
+    # Exact types: a str Enum or np.float64 stored as its plain value behaves differently.
+    if type(value) is tuple:
         return all(_is_allowed_literal(v) for v in value)
-    return False
+    return type(value) in ALLOWED_LITERAL_TYPES
 
 
-def _is_stdlib_module(mod: ModuleType) -> bool:
-    name = (getattr(mod, "__name__", "") or "").split(".")[0]
-    stdlib: frozenset[str] = getattr(sys, "stdlib_module_names", frozenset())
-    return bool(name) and name in stdlib
+def is_stdlib(module_name: str) -> bool:
+    return module_name.split(".")[0] in sys.stdlib_module_names
 
 
 def _stable(value: Any) -> Any:
+    """A capture's JSON form, which ``verify._hydrate_captures`` decodes. Idempotent."""
     if isinstance(value, tuple):
-        return [_stable(v) for v in value]
+        return {"__tuple__": [_stable(v) for v in value]}
     if isinstance(value, bytes):
-        return {"__bytes__": value.hex()}
+        return {"__hex__": value.hex()}
     if isinstance(value, ModuleType):
         return {"__module__": value.__name__}
     return value
 
 
-def _collect_scope_stores(stmts: list[ast.stmt]) -> set[str]:
-    bound: set[str] = set()
-    stack: list[ast.AST] = list(stmts)
-    while stack:
-        curr = stack.pop()
-        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            bound.add(curr.name)
-            kw_defs = [k for k in curr.args.kw_defaults if k is not None]
-            for d in curr.decorator_list + curr.args.defaults + kw_defs:
-                stack.append(d)
-            continue
-        if isinstance(curr, ast.ClassDef):
-            bound.add(curr.name)
-            for d in curr.decorator_list + curr.bases + [k.value for k in curr.keywords]:
-                stack.append(d)
-            continue
-        if isinstance(curr, ast.Lambda):
-            kw_defs = [k for k in curr.args.kw_defaults if k is not None]
-            for d in curr.args.defaults + kw_defs:
-                stack.append(d)
-            continue
-        if isinstance(curr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            # PEP 572: walrus targets in comprehensions bind in the containing function scope
-            for n in ast.walk(curr):
-                if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
-                    bound.add(n.target.id)
-            continue
-        if isinstance(curr, ast.Name) and isinstance(curr.ctx, ast.Store):
-            bound.add(curr.id)
-        elif isinstance(curr, ast.Import):
-            for alias in curr.names:
-                bound.add(alias.asname or alias.name.split(".")[0])
-        elif isinstance(curr, ast.ImportFrom):
-            for alias in curr.names:
-                bound.add(alias.asname or alias.name)
-        elif isinstance(curr, ast.ExceptHandler) and curr.name:
-            bound.add(curr.name)
-        elif isinstance(curr, (ast.MatchAs, ast.MatchStar)) and curr.name:
-            bound.add(curr.name)
-        elif isinstance(curr, ast.MatchMapping) and curr.rest:
-            bound.add(curr.rest)
-        for child in ast.iter_child_nodes(curr):
-            stack.append(child)
-    return bound
+def capture_value(name: str, value: Any) -> dict[str, Any]:
+    """What the global ``name`` adds to a UDF's captures; ValueError when it cannot be keyed.
 
-
-def free_names(function_ast: ast.FunctionDef, public_params: list[str]) -> set[str]:
-    """Names the UDF body loads from its closure/globals.
-
-    Annotations are compile-time metadata (never evaluated at runtime under
-    ``from __future__ import annotations``, and only at def time otherwise),
-    so a ``t: datetime`` annotation must not turn ``datetime`` into a
-    capture. Default values are runtime-relevant and are still visited.
-    Scopes of nested functions, lambdas, and comprehensions are isolated so
-    their parameters and local variables do not shadow outer free names.
+    Allowed: literals (and tuples thereof), stdlib modules, and names that resolve
+    to the matching builtin (nothing to capture).
     """
+    if name in BUILTIN_NAMES and value is getattr(builtins, name):
+        return {}
+    if isinstance(value, ModuleType):
+        if not is_stdlib(value.__name__):
+            raise ValueError(f"captures non-stdlib module {value.__name__!r} as {name!r}")
+    elif not _is_allowed_literal(value):
+        raise ValueError(
+            f"captures {name!r}, a {type(value).__name__} (only literals and stdlib modules key)"
+        )
+    return {name: _stable(value)}
+
+
+def free_names(function_ast: ast.FunctionDef) -> set[str]:
+    """Names the UDF body, defaults and decorators load from its closure/globals.
+
+    Annotations are compile-time metadata, so a ``t: datetime`` annotation must
+    not turn ``datetime`` into a capture. ValueError for a function that
+    declares a ``global``, or a ``nonlocal`` of an enclosing function: a name
+    it rebinds is not a constant.
+    """
+    function_ast = copy.deepcopy(function_ast)
+    for node in ast.walk(function_ast):
+        if isinstance(node, ast.Global):
+            raise ValueError("uses global")
+        if isinstance(node, ast.arg):
+            node.annotation = None
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            node.returns = None
+        elif isinstance(node, ast.AnnAssign):
+            node.annotation = ast.Constant(None)
+    try:
+        module = symtable.symtable(ast.unparse(function_ast), "<udf>", "exec")
+    except SyntaxError as exc:  # no binding for nonlocal
+        raise ValueError(str(exc)) from exc
     names: set[str] = set()
-    scopes: list[set[str]] = []
-
-    def _arg_names(args_node: ast.arguments) -> set[str]:
-        res: set[str] = set()
-        for a in args_node.args + args_node.posonlyargs + args_node.kwonlyargs:
-            res.add(a.arg)
-        if args_node.vararg:
-            res.add(args_node.vararg.arg)
-        if args_node.kwarg:
-            res.add(args_node.kwarg.arg)
-        return res
-
-    class _Visitor(ast.NodeVisitor):
-        def visit_arg(self, node: ast.arg) -> None:
-            return  # skip arg annotations
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            is_root = node is function_ast
-            for dec in node.decorator_list:
-                self.visit(dec)
-            for d in node.args.defaults + [k for k in node.args.kw_defaults if k is not None]:
-                self.visit(d)
-
-            scope = _arg_names(node.args)
-            if is_root:
-                scope.update(public_params)
-                scope.add(node.name)
-            scope.update(_collect_scope_stores(node.body))
-            scopes.append(scope)
-
-            for stmt in node.body:
-                self.visit(stmt)
-            scopes.pop()
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            is_root = node is function_ast
-            for dec in node.decorator_list:
-                self.visit(dec)
-            for d in node.args.defaults + [k for k in node.args.kw_defaults if k is not None]:
-                self.visit(d)
-
-            scope = _arg_names(node.args)
-            if is_root:
-                scope.update(public_params)
-                scope.add(node.name)
-            scope.update(_collect_scope_stores(node.body))
-            scopes.append(scope)
-
-            for stmt in node.body:
-                self.visit(stmt)
-            scopes.pop()
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            for dec in node.decorator_list:
-                self.visit(dec)
-            for base in node.bases:
-                self.visit(base)
-            for kw in node.keywords:
-                self.visit(kw.value)
-            scope = _collect_scope_stores(node.body)
-            scopes.append(scope)
-            for stmt in node.body:
-                self.visit(stmt)
-            scopes.pop()
-
-        def visit_Lambda(self, node: ast.Lambda) -> None:
-            for d in node.args.defaults + [k for k in node.args.kw_defaults if k is not None]:
-                self.visit(d)
-            scope = _arg_names(node.args)
-            for n in ast.walk(node.body):
-                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    continue
-                if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
-                    scope.add(n.target.id)
-            scopes.append(scope)
-            self.visit(node.body)
-            scopes.pop()
-
-        def _visit_comp(self, generators: list[ast.comprehension], visit_elts: list) -> None:
-            if not generators:
-                for elt in visit_elts:
-                    self.visit(elt)
-                return
-            # First iterable is evaluated in the enclosing scope
-            self.visit(generators[0].iter)
-            # Register all generator targets in comprehension scope before visiting remaining expressions
-            comp_scope: set[str] = set()
-            for gen in generators:
-                for n in ast.walk(gen.target):
-                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
-                        comp_scope.add(n.id)
-            scopes.append(comp_scope)
-            for gen in generators[1:]:
-                self.visit(gen.iter)
-            for gen in generators:
-                for if_clause in gen.ifs:
-                    self.visit(if_clause)
-            for elt in visit_elts:
-                self.visit(elt)
-            scopes.pop()
-
-        def visit_ListComp(self, node: ast.ListComp) -> None:
-            self._visit_comp(node.generators, [node.elt])
-
-        def visit_SetComp(self, node: ast.SetComp) -> None:
-            self._visit_comp(node.generators, [node.elt])
-
-        def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
-            self._visit_comp(node.generators, [node.elt])
-
-        def visit_DictComp(self, node: ast.DictComp) -> None:
-            self._visit_comp(node.generators, [node.key, node.value])
-
-        def visit_Name(self, node: ast.Name) -> None:
-            if isinstance(node.ctx, ast.Load):
-                if not any(node.id in s for s in scopes):
-                    names.add(node.id)
-
-    _Visitor().visit(function_ast)
-    return names
+    tables: list[symtable.SymbolTable] = [module]
+    while tables:
+        table = tables.pop()
+        # is_local too: symtable takes a function named "top" for the module scope.
+        names.update(s.get_name() for s in table.get_symbols() if s.is_global() and not s.is_local())
+        tables.extend(table.get_children())
+    return names - {function_ast.name}
 
 
 def _resolve_name(func: Any, name: str) -> Any:
-    if func is None:
-        raise KeyError(name)
     if isinstance(func, FunctionType) and func.__closure__ and func.__code__.co_freevars:
         for var, cell in zip(func.__code__.co_freevars, func.__closure__):
             if var == name:
@@ -329,35 +219,20 @@ def extract_captures(
     function_ast: ast.FunctionDef,
     public_params: list[str],
 ) -> Optional[dict[str, Any]]:
-    """Return a JSON-serialisable capture dict, or None when the UDF cannot be keyed.
-
-    Allowed: literals (and tuples thereof), stdlib modules, and names that resolve
-    to the matching builtin. Anything else declines.
-    """
-    names = free_names(function_ast, public_params)
-    if not names:
-        return {}
-    if func is None:
-        # Free names with no live function: builtins-only is OK.
-        if names <= BUILTIN_NAMES:
-            return {}
-        return None
+    """The UDF's captures in their stored form (``capture_value``), or None when it cannot be keyed."""
+    if len(function_ast.args.args) != len(public_params):
+        return None  # a bound receiver, whose state is not in the key
     captures: dict[str, Any] = {}
-    for name in sorted(names):
-        try:
-            value = _resolve_name(func, name)
-        except (KeyError, ValueError):
-            if name in BUILTIN_NAMES:
-                continue
-            return None
-        if name in BUILTIN_NAMES and value is getattr(builtins, name, object()):
-            continue
-        if _is_allowed_literal(value):
-            captures[name] = value
-            continue
-        if isinstance(value, ModuleType) and _is_stdlib_module(value):
-            captures[name] = {"__module__": value.__name__}
-            continue
+    try:
+        for name in sorted(free_names(function_ast)):
+            try:
+                value = _resolve_name(func, name)
+            except (KeyError, ValueError):
+                if name in BUILTIN_NAMES:
+                    continue
+                return None
+            captures.update(capture_value(name, value))
+    except ValueError:
         return None
     return captures
 

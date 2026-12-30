@@ -4,37 +4,19 @@
 from __future__ import annotations
 
 import io
+from functools import partial
 
 import pytest
+from review_helpers import pending
 
-from ai_udf_transpile import annotate, conf
-from ai_udf_transpile.backends.fake import FakeBackend, greet
+from ai_udf_transpile import annotate
+from ai_udf_transpile.backends.fake import FakeBackend
 from ai_udf_transpile.catalog.delta import DeltaCatalog
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.catalog.writeback import WritebackCatalog
-from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.worker import process_row
 
-
-@pytest.fixture(autouse=True)
-def _reset_conf():
-    conf.reset_runtime()
-    yield
-    conf.reset_runtime()
-
-
-def _pending(cat, key, input_types=("string", "bigint")):
-    cat.insert_pending(
-        udf_key=key,
-        source_text=canonical_source_from_func(greet),
-        param_names=[f"p{i}" for i in range(len(input_types))],
-        input_types=list(input_types),
-        input_categories=["string" if t == "string" else "numeric" for t in input_types],
-        return_type="string",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+_pending = partial(pending, types=("string", "bigint"))
 
 
 @pytest.fixture
@@ -115,7 +97,7 @@ def test_delta_is_not_supported():
 
 # The worker hands the catalog's annotations to verification, with no samples recorded.
 def test_worker_passes_annotations_to_verification(catalog):
-    _pending(catalog, "w", ("string",))
+    pending(catalog, "w")
     catalog.set_string_format("w", 0, "json")
     seen = {}
 

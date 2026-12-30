@@ -1,112 +1,91 @@
 # SPDX-License-Identifier: Apache-2.0
-"""AI-only examples, no JVM: bytecode declines them, the fake backend
-produces their SQL. These used to live in the spark-marked module and
-never ran in the no-JVM CI leg."""
+"""AI-only examples and sample UDFs, no JVM: bytecode declines the AI-only
+ones, and the fake backend has a SQL fixture for each. The SQL itself is
+gate-verified in test_ai_only_examples.py."""
 
 from __future__ import annotations
 
 import pytest
+from review_helpers import job_for
 
+from ai_udf_transpile.backends import fake
 from ai_udf_transpile.backends.base import BackendDecline
 from ai_udf_transpile.backends.bytecode import BytecodeBackend
-from ai_udf_transpile.backends.fake import FakeBackend, canonical_source_from_func
+from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.sandbox import make_sandbox
-from ai_udf_transpile.targets import KIND_CATALYST, TranspileJob
+from ai_udf_transpile.targets import KIND_CATALYST
 
-# (name, input_types, return_type, expected_sql, needs_numpy)
-EXAMPLES = [
-    ("title_case", "string", "string", "initcap(_udf_param_0)", False),
-    ("trim_whitespace", "string", "string", "trim(BOTH ' \t\n\r\f\v' FROM _udf_param_0)", False),
-    ("snake_case", "string", "string", "replace(_udf_param_0, ' ', '_')", False),
-    ("lower_useragent", "string", "string", "lower(_udf_param_0)", False),
-    (
-        "pad_left5",
-        "string",
-        "string",
-        "CASE WHEN length(_udf_param_0) >= 5 THEN _udf_param_0 ELSE lpad(_udf_param_0, 5, '0') END",
-        False,
-    ),
-    ("clean_phone", "string", "string", "regexp_replace(_udf_param_0, '[^0-9]', '')", False),
-    ("extract_domain", "string", "string", "regexp_extract(_udf_param_0, '://([^/]+)', 1)", False),
-    ("is_email", "string", "boolean", "_udf_param_0 rlike '^[^@]+@[^@]+\\\\.[^@]+$'", False),
-    ("count_vowels", "string", "bigint", "length(regexp_replace(_udf_param_0, '[^aeiouAEIOU]', ''))", False),
-    ("np_sqrt", "double", "double", "sqrt(_udf_param_0)", True),
-    ("np_log", "double", "double", "ln(_udf_param_0)", True),
-    (
-        "np_clip",
-        ["double", "double", "double"],
-        "double",
-        "CASE WHEN isnan(_udf_param_0) OR isnan(_udf_param_1) OR isnan(_udf_param_2) "
-        "THEN CAST('NaN' AS DOUBLE) "
-        "ELSE least(greatest(_udf_param_0, _udf_param_1), _udf_param_2) END",
-        True,
-    ),
-    ("np_exp", "double", "double", "exp(_udf_param_0)", True),
-    ("math_floor", "double", "bigint", "floor(_udf_param_0)", False),
-    ("math_ceil", "double", "bigint", "ceil(_udf_param_0)", False),
-    ("math_log10", "double", "double", "log10(_udf_param_0)", False),
-    ("to_iso_date", "timestamp", "string", "date_format(_udf_param_0, 'yyyy-MM-dd')", False),
+# (name, input_types, return_type)
+AI_ONLY = [
+    ("title_case", ["string"], "string"),
+    ("trim_whitespace", ["string"], "string"),
+    ("snake_case", ["string"], "string"),
+    ("lower_useragent", ["string"], "string"),
+    ("pad_left5", ["string"], "string"),
+    ("clean_phone", ["string"], "string"),
+    ("extract_domain", ["string"], "string"),
+    ("is_email", ["string"], "boolean"),
+    ("count_vowels", ["string"], "bigint"),
+    ("np_sqrt", ["double"], "double"),
+    ("np_log", ["double"], "double"),
+    ("np_clip", ["double", "double", "double"], "double"),
+    ("np_exp", ["double"], "double"),
+    ("math_floor", ["double"], "bigint"),
+    ("math_ceil", ["double"], "bigint"),
+    ("math_log10", ["double"], "double"),
+    ("to_iso_date", ["timestamp"], "string"),
+]
+
+# Sample UDFs from Spark's tests, TPC-DS, UDFBench and common patterns.
+# udfb_extract{year,month,day} have no fixture on purpose: int() over a
+# free-form prefix has no faithful SQL, so the fake backend declines them.
+SAMPLES = [
+    ("spark_add_one", ["bigint"], "bigint"),
+    ("spark_to_upper", ["string"], "string"),
+    ("spark_to_lower", ["string"], "string"),
+    ("spark_trunc", ["double"], "bigint"),
+    ("spark_as_double", ["bigint"], "double"),
+    ("spark_add_two", ["bigint"], "double"),
+    ("spark_substr", ["string", "bigint", "bigint"], "string"),
+    ("spark_strlen", ["string"], "bigint"),
+    ("spark_len_plus", ["string", "bigint"], "bigint"),
+    ("spark_str", ["bigint"], "string"),
+    ("spark_eq", ["bigint", "bigint"], "boolean"),
+    ("tpcds_zip5_mismatch", ["string", "string"], "boolean"),
+    ("tpcds_safe_ratio", ["double", "double"], "double"),
+    ("tpcds_sales_deviation", ["double", "double"], "double"),
+    ("tpcds_in_quarter", ["bigint", "bigint", "bigint"], "boolean"),
+    ("tpcds_day_sales", ["string", "double"], "double"),
+    ("tpcds_below_threshold", ["double", "double"], "boolean"),
+    ("tpcds_trunc30", ["string"], "string"),
+    ("common_discount_price", ["double", "double"], "double"),
+    ("common_pct_change", ["double", "double"], "double"),
+    ("common_c2f", ["double"], "double"),
+    ("common_url_decode", ["string"], "string"),
+    ("common_full_name", ["string", "string"], "string"),
+    ("common_round2", ["double"], "double"),
+    ("common_is_adult", ["bigint"], "boolean"),
+    ("udfb_extractfunder", ["string"], "string"),
+    ("udfb_extractclass", ["string"], "string"),
+    ("udfb_extractid", ["string"], "string"),
+    ("udfb_converttoeuro", ["double", "string"], "double"),
 ]
 
 
 def _func(name):
-    from ai_udf_transpile.backends import fake as fake_mod
-
-    return getattr(fake_mod, name)
-
-
-def _job_for(func, input_types, return_type):
-    src = canonical_source_from_func(func)
-    params = list(func.__code__.co_varnames[: func.__code__.co_argcount])
-    return TranspileJob(
-        udf_key="k",
-        source_text=src,
-        param_names=params,
-        input_types=input_types if isinstance(input_types, list) else [input_types],
-        input_categories=["numeric"] * len(params),
-        return_type=return_type,
-        captures={},
-    )
-
-
-def _spark_type(rtype):
-    from pyspark.sql.types import (
-        BooleanType,
-        DoubleType,
-        LongType,
-        StringType,
-        TimestampType,
-    )
-
-    return {
-        "string": StringType(),
-        "bigint": LongType(),
-        "double": DoubleType(),
-        "boolean": BooleanType(),
-        "timestamp": TimestampType(),
-    }[rtype]
-
-
-@pytest.mark.parametrize("name,itype,rtype,sql,needs_np", EXAMPLES)
-def test_bytecode_declines(name, itype, rtype, sql, needs_np):
-    if needs_np:
+    if name.startswith("np_"):
         pytest.importorskip("numpy")
-    func = _func(name)
-    backend = BytecodeBackend()
-    job = _job_for(func, itype, rtype)
+    return getattr(fake, name)
+
+
+@pytest.mark.parametrize("name,itypes,rtype", AI_ONLY)
+def test_bytecode_declines(name, itypes, rtype):
+    job = job_for(_func(name), input_types=itypes, return_type=rtype)
     with pytest.raises(BackendDecline):
         with make_sandbox(job) as sandbox:
-            backend.run(job, sandbox)
+            BytecodeBackend().run(job, sandbox)
 
 
-@pytest.mark.parametrize("name,itype,rtype,sql,needs_np", EXAMPLES)
-def test_fake_backend_produces_sql(name, itype, rtype, sql, needs_np):
-    if needs_np:
-        pytest.importorskip("numpy")
-    func = _func(name)
-    backend = FakeBackend()
-    job = _job_for(func, itype, rtype)
-    with make_sandbox(job) as sandbox:
-        result = backend.run(job, sandbox)
-    assert result.kind == KIND_CATALYST
-    assert result.sql == sql
+@pytest.mark.parametrize("name", [e[0] for e in AI_ONLY + SAMPLES])
+def test_fixture_key_matches_its_function(name):
+    assert fake.FIXTURES[canonical_source_from_func(getattr(fake, name))].kind == KIND_CATALYST

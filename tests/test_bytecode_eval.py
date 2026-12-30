@@ -216,3 +216,23 @@ def test_java_eval_long_double_past_mantissa(spark):
         df = spark.createDataFrame(rows, "a long, b double")
         got = [r[0] for r in df.selectExpr(f"{name}(a, b) AS r").collect()]
         assert got == expect, func.__name__
+
+
+@pytest.mark.spark
+def test_java_eval_bytes_equality_is_by_content(spark):
+    from pyspark.sql.types import BooleanType
+
+    from ai_udf_transpile.javac import compile_java, register_java_udf
+
+    def eq(a: bytes, b: bytes) -> bool:
+        return a == b
+
+    emitted = emit_java_eval(eq)
+    compiled = compile_java(spark, emitted.java_source, emitted.class_name)
+    register_java_udf(
+        spark, "bce_bytes", compiled.class_name, compiled.jar_bytes, BooleanType(), janino=compiled.janino
+    )
+    # A second object: pickle would send one bytes object as one byte[].
+    rows = [(b"key", bytes(bytearray(b"key"))), (b"key", b"kez")]
+    df = spark.createDataFrame(rows, "a binary, b binary")
+    assert [r[0] for r in df.selectExpr("bce_bytes(a, b)").collect()] == [True, False]

@@ -23,7 +23,7 @@ Hypothesis gate, timed out) leaves that arm empty with the reason printed;
 the run carries on and still writes its CSVs. The exit code is 1 when a
 requested arm is missing, unless --allow-missing-arms.
 
-The wide CSV (--csv; CI uploads it for slides) is one row per function with
+The wide CSV (--csv) is one row per function with
 perf for each arm, speedup vs regular, and transpile_succeeded booleans for
 static and every AI kind. Static converts plus_one and declines the rest;
 always_decline (env-dependent, no faithful rewrite) is declined by every
@@ -62,8 +62,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _common import (  # noqa: E402
+    COMET_CONFS,
+    PY_TRANSPILERS_CONF,
+    TRANSPILE_CONF,
+    comet_confs,
+    comet_jar,
+    plans_python,
+    session_builder,
+    wait_settled,
+)
 from pyspark.sql import DataFrame, SparkSession  # noqa: E402
 from pyspark.sql import functions as F  # noqa: E402
 from pyspark.sql.types import DataType, LongType, StringType  # noqa: E402
@@ -71,34 +81,24 @@ from pyspark.sql.udf import UserDefinedFunction  # noqa: E402
 
 from ai_udf_transpile import conf, enable, rustc, shutdown  # noqa: E402
 from ai_udf_transpile.backends import ai_backend  # noqa: E402
-from ai_udf_transpile.backends.fake import always_decline  # noqa: E402
-from ai_udf_transpile.catalog import Catalog  # noqa: E402
-from ai_udf_transpile.keys import canonical_source_from_func  # noqa: E402
+from ai_udf_transpile.backends.fake import (  # noqa: E402
+    always_decline,
+    backwards,
+    edit_distance,
+    plus_one,
+    zfill3,
+)
+from ai_udf_transpile.benchmark import noop_seconds  # noqa: E402
 from ai_udf_transpile.targets import KIND_CATALYST, KIND_JAVA_UDF, KIND_RUST  # noqa: E402
-from ai_udf_transpile.transpiler import _spark_version  # noqa: E402
 
-TRANSPILE_CONF = "spark.sql.experimental.optimizer.transpilePyUDFs"
-PY_TRANSPLIERS_CONF = "spark.sql.experimental.optimizer.pyTranspilers"
 PARTITIONS = os.cpu_count() or 16
 RUST_COMET_CONFS = {
-    "spark.plugins": "org.apache.spark.CometPlugin",
-    "spark.comet.enabled": "true",
-    # No CometShuffleManager (the earlier tweak dropped it): without this
-    # flag Comet disables its extension entirely on session start, and
-    # --rust-accel silently measures plain Spark. These benches are
-    # projections with no shuffle, so the default manager costs nothing.
-    "spark.comet.shuffle.enabled": "false",
-    # spark.range(...) is every bench frame's leaf scan.
-    "spark.comet.exec.range.enabled": "true",
     # The frames are .cache()d: without a native cache scan Comet leaves the
     # projection above them to Spark, and the rust arm (which Spark cannot
     # evaluate) fails instead of falling back.
     "spark.comet.exec.inMemoryCache.enabled": "true",
     "spark.comet.explain.fallback.enabled": "true",
-    "spark.memory.offHeap.enabled": "true",
-    "spark.memory.offHeap.size": "2g",
 }
-COMET_JAR_ENV_KEYS = ("AI_UDF_TRANSPILE_COMET_JAR", "COMET_JAR")
 
 # Rewrite kinds in fill order, and what each is called in the CSV columns
 # (transpiled_<column>_rows_per_second) and on stdout.
@@ -107,41 +107,6 @@ KIND_COLUMNS = {KIND_CATALYST: "ai_catalyst", KIND_JAVA_UDF: "ai_java", KIND_RUS
 KIND_LABELS = {KIND_CATALYST: "ai", KIND_JAVA_UDF: "java", KIND_RUST: "rust"}
 KIND_CELLS = {KIND_CATALYST: "catalyst", KIND_JAVA_UDF: "java", KIND_RUST: "rust"}  # the `kinds` column
 DECLINER = "always_decline"
-
-
-def plus_one(x: int) -> int:
-    return x + 1
-
-
-def backwards(name: str) -> str:
-    if name is None:
-        return None
-    return name[::-1]
-
-
-def zfill3(s: str) -> str:
-    # The non-trivial arm: python zfill never truncates and pads after a +/-
-    # sign, so the rewrite is a 3-branch CASE -- bare lpad is wrong on both.
-    # The type layer recognizes array-of-atomic returns, but Spark's ANSI
-    # transpile path currently skips array-return UDFs before this hook. Keep
-    # this bench atomic; it does not expand coverage to structs, maps, or
-    # nested/non-atomic arrays.
-    return s.zfill(3)
-
-
-def edit_distance(a: str, b: str) -> int:
-    # The algorithmic arm: a quadratic DP per row in interpreted python, one
-    # native Catalyst builtin once transpiled. -1 on NULL, like a SQL citizen.
-    if a is None or b is None:
-        return -1
-    prev = list(range(len(b) + 1))
-    for i in range(1, len(a) + 1):
-        cur = [i] + [0] * len(b)
-        for j in range(1, len(b) + 1):
-            cost = 0 if a[i - 1] == b[j - 1] else 1
-            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
-        prev = cur
-    return prev[len(b)]
 
 
 @dataclass(frozen=True)
@@ -189,44 +154,6 @@ def _native(spark: SparkSession, sample: DataFrame) -> DataFrame:
     return spark.read.parquet(path)
 
 
-def noop_seconds(df: DataFrame) -> float:
-    start = time.perf_counter()
-    df.write.format("noop").mode("overwrite").save()
-    return time.perf_counter() - start
-
-
-def _plan(df: DataFrame) -> str:
-    return str(df._jdf.queryExecution().toString())
-
-
-def wait_for_catalog_result(
-    catalog: Catalog, source_text: str, spark_version: str, timeout: float = 10.0
-) -> Fill:
-    """The row's settled state (success or failed), or the last one seen at the deadline.
-
-    By source AND this session's Spark version, newest first: a per-kind
-    catalog persists across runs, and a row another Spark version left for
-    the same source must not end the wait (its key is not this session's).
-    """
-    deadline = time.monotonic() + timeout
-    fill = Fill()
-    conn = catalog._conn  # type: ignore[attr-defined]  # sqlite catalog only
-    lock = catalog._lock  # type: ignore[attr-defined]
-    while time.monotonic() < deadline:
-        with lock:
-            got = conn.execute(
-                "SELECT status, backend, model, target_kind, error FROM cache "
-                "WHERE source_text = ? AND spark_version = ? ORDER BY updated_at DESC",
-                (source_text, spark_version),
-            ).fetchone()
-        if got is not None:
-            fill = Fill(*got)
-            if fill.status in {"failed", "success"}:
-                break
-        time.sleep(0.1)
-    return fill
-
-
 def parse_conf_overrides(parser: argparse.ArgumentParser, values: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for raw in values:
@@ -259,15 +186,7 @@ def kind_catalog_path(shared: Optional[str], workdir: str, kind: str) -> str:
     return os.path.join(workdir, f"{kind}.sqlite")
 
 
-def _comet_jar_from_env() -> str:
-    for key in COMET_JAR_ENV_KEYS:
-        value = os.environ.get(key, "").strip()
-        if value:
-            return value
-    return ""
-
-
-def use_kind(spark: SparkSession, run: KindRun, backend: str, *, inline_worker: bool) -> Catalog:
+def use_kind(spark: SparkSession, run: KindRun, backend: str, *, inline_worker: bool) -> None:
     """Point the plugin at ``run``'s catalog with ``targets`` pinned to its one kind.
 
     The inline worker is bound to the catalog it started with, so switching
@@ -281,10 +200,9 @@ def use_kind(spark: SparkSession, run: KindRun, backend: str, *, inline_worker: 
     conf.set_value(conf.TARGETS, run.kind, spark)
     # zfill/backwards/edit_distance take text: string inputs are refused without it.
     conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
-    catalog = enable(spark, sqlite_path=run.sqlite, backend=backend, inline_worker=inline_worker)
-    spark.conf.set(PY_TRANSPLIERS_CONF, "ai")  # the built-in has its own arm
+    enable(spark, sqlite_path=run.sqlite, backend=backend, inline_worker=inline_worker)
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")  # the built-in has its own arm
     conf.set_value(conf.POLL_INTERVAL, "0.2", spark)
-    return catalog
 
 
 def fill_kind(
@@ -298,16 +216,17 @@ def fill_kind(
     timeout: float,
 ) -> None:
     """Ask for ``run.kind`` for every function, then vet each served rewrite against python."""
-    catalog = use_kind(spark, run, backend, inline_worker=True)
+    use_kind(spark, run, backend, inline_worker=True)
     for f in functions:
         if f.name == DECLINER and not with_decliner:
             continue
         start = time.perf_counter()
         UserDefinedFunction(f.fn, f.rtype)  # construction queues the pending row
-        fill = wait_for_catalog_result(
-            catalog, canonical_source_from_func(f.fn), _spark_version(spark), timeout=timeout
-        )
-        fill.seconds = time.perf_counter() - start
+        row = wait_settled(f.fn, timeout)
+        fill = Fill(seconds=time.perf_counter() - start)
+        if row is not None:
+            fill.status, fill.error, fill.target_kind = row["status"], row["error"], row["target_kind"]
+            fill.backend, fill.model = row["backend"], row["model"]
         run.fills[f.name] = fill
         if f.name == DECLINER:
             if fill.status != "failed":
@@ -333,7 +252,7 @@ def fill_kind(
         if got != py_expect[f.name]:
             run.problems[f.name] = f"wrong result on the sample: {got!r} != python {py_expect[f.name]!r}"
             continue
-        if "EvalPython" in _plan(f.df.select(udf(*f.cols))):
+        if plans_python(f.df.select(udf(*f.cols))):
             run.problems[f.name] = "served, but the plan still evaluates python"
             continue
         run.udfs[f.name] = udf
@@ -379,30 +298,23 @@ def build_session(
     if rust_extra and not args.rust_accel:
         parser.error("--rust-accel-conf requires --rust-accel")
     builder = (
-        SparkSession.builder.master("local[*]")
-        .appName("ai-udf-transpile-bench")
-        .config("spark.ui.enabled", "false")
+        session_builder("ai-udf-transpile-bench")
         .config("spark.sql.shuffle.partitions", str(PARTITIONS))
-        .config("spark.sql.ansi.enabled", "true")
         .config(TRANSPILE_CONF, "false")  # the regular phase must stay interpreted python
     )
     rust_confs: dict[str, str] = {}
     if args.rust_accel:
         if args.rust_accel_preset == "comet":
-            rust_confs.update(RUST_COMET_CONFS)
-            comet_jar = _comet_jar_from_env()
-            if comet_jar and not Path(comet_jar).is_file():
-                parser.error(f"Comet jar does not exist: {comet_jar}")
+            jar = comet_jar()
+            if jar and not Path(jar).is_file():
+                parser.error(f"Comet jar does not exist: {jar}")
             classpath_override = {"spark.jars", "spark.driver.extraClassPath"} & rust_extra.keys()
-            if not comet_jar and not classpath_override:
+            if not jar and not classpath_override:
                 parser.error(
                     "--rust-accel-preset comet requires an existing jar via "
                     "AI_UDF_TRANSPILE_COMET_JAR/COMET_JAR or spark.jars via --rust-accel-conf"
                 )
-            if comet_jar:
-                rust_confs.setdefault("spark.jars", comet_jar)
-                rust_confs.setdefault("spark.driver.extraClassPath", comet_jar)
-                rust_confs.setdefault("spark.executor.extraClassPath", comet_jar)
+            rust_confs = {**(comet_confs(jar) if jar else COMET_CONFS), **RUST_COMET_CONFS}
         rust_confs.update(rust_extra)
         for key, value in sorted(rust_confs.items()):
             builder = builder.config(key, value)
@@ -539,7 +451,7 @@ def main() -> int:
         assert not py_udfs[f.name].transpiled
         if f.sample is not None:
             py_expect[f.name] = [r[0] for r in f.sample.select(py_udfs[f.name](*f.cols)).collect()]
-    assert "BatchEvalPython" in _plan(ints.select(py_udfs["plus_one"]("x")))
+    assert plans_python(ints.select(py_udfs["plus_one"]("x")))
 
     # -- static phase: Spark's BUILT-IN catalyst transpiler. enable() has not
     # run, so the ai plugin is neither registered nor named in pyTranspilers.
@@ -547,7 +459,7 @@ def main() -> int:
     # (perf would just be the python fallback) -- the boolean is the whole
     # static story for it.
     spark.conf.set(TRANSPILE_CONF, "true")
-    spark.conf.set(PY_TRANSPLIERS_CONF, "catalyst")
+    spark.conf.set(PY_TRANSPILERS_CONF, "catalyst")
     st_udfs: dict[str, UserDefinedFunction] = {}
     static_ok: dict[str, bool] = {}
     for f in functions:
@@ -562,7 +474,7 @@ def main() -> int:
         if not static_ok[f.name] or f.sample is None:
             continue
         got = [r[0] for r in f.sample.select(st_udfs[f.name](*f.cols)).collect()]
-        if got != py_expect[f.name] or "EvalPython" in _plan(f.df.select(st_udfs[f.name](*f.cols))):
+        if got != py_expect[f.name] or plans_python(f.df.select(st_udfs[f.name](*f.cols))):
             print(
                 f"warning: built-in static rewrite of {f.name} is wrong or not native; no arm",
                 file=sys.stderr,

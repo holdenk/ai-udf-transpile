@@ -70,9 +70,9 @@ def _bootstrap_spark_home() -> None:
 _bootstrap_spark_home()
 
 
-def _clear_session_writeback_conf() -> None:
-    """The SparkSession is process-wide. A write-back conf set by one test
-    would otherwise make the next test's enable() open a WritebackCatalog.
+def _clear_session_conf() -> None:
+    """The SparkSession is process-wide. A catalog conf set by one test would
+    otherwise pick the catalog the next test's enable() opens.
     """
     try:
         from pyspark.sql import SparkSession
@@ -83,7 +83,13 @@ def _clear_session_writeback_conf() -> None:
         return
     from ai_udf_transpile import conf
 
-    for key in (conf.WRITEBACK_TABLE, conf.WRITEBACK_FORMAT, conf.WRITEBACK_THRESHOLD):
+    for key in (
+        conf.CATALOG,
+        conf.SQLITE_PATH,
+        conf.WRITEBACK_TABLE,
+        conf.WRITEBACK_FORMAT,
+        conf.WRITEBACK_THRESHOLD,
+    ):
         try:
             spark.conf.unset(key)
         except Exception:
@@ -93,10 +99,9 @@ def _clear_session_writeback_conf() -> None:
 @pytest.fixture(autouse=True)
 def _reset_transpile_state():
     shutdown()
-    _clear_session_writeback_conf()
+    _clear_session_conf()
     yield
     shutdown()
-    _clear_session_writeback_conf()
 
 
 @pytest.fixture
@@ -155,6 +160,9 @@ def spark():
             .config("spark.ui.enabled", "false")
             .config("spark.sql.shuffle.partitions", "1")
             .config("spark.sql.ansi.enabled", "true")
+            # Spark never offers an Arrow UDF to a transpiler, and 4.3 makes
+            # them by default when pandas and pyarrow are installed.
+            .config("spark.sql.execution.pythonUDF.arrow.enabled", "false")
             .config("spark.driver.host", "127.0.0.1")
             .config("spark.driver.bindAddress", "127.0.0.1")
             .config("spark.pyspark.python", sys.executable)

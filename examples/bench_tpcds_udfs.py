@@ -25,15 +25,19 @@ from __future__ import annotations
 import argparse
 import csv
 import os
-import sqlite3
 import sys
 import tempfile
-import time
 from pathlib import Path
-from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _common import (  # noqa: E402
+    PY_TRANSPILERS_CONF,
+    TRANSPILE_CONF,
+    plans_python,
+    session_builder,
+    wait_settled,
+)
 from pyspark.sql import DataFrame, SparkSession  # noqa: E402
 from pyspark.sql import functions as F  # noqa: E402
 from pyspark.sql.types import BooleanType, DoubleType, LongType, StringType  # noqa: E402
@@ -75,11 +79,8 @@ from ai_udf_transpile.backends.fake import (  # noqa: E402
     udfb_extractmonth,
     udfb_extractyear,
 )
-from ai_udf_transpile.catalog.sqlite import SqliteCatalog  # noqa: E402
-from ai_udf_transpile.keys import canonical_source_from_func  # noqa: E402
+from ai_udf_transpile.benchmark import noop_seconds  # noqa: E402
 
-TRANSPILE_CONF = "spark.sql.experimental.optimizer.transpilePyUDFs"
-PY_TRANSPLIERS_CONF = "spark.sql.experimental.optimizer.pyTranspilers"
 PARTITIONS = os.cpu_count() or 16
 
 # (name, func, return_type, input_cols, vanilla_sql)
@@ -294,28 +295,6 @@ def _substitute(sql: str, cols: list[str]) -> str:
     return sql
 
 
-def noop_seconds(df: DataFrame) -> float:
-    start = time.perf_counter()
-    df.write.format("noop").mode("overwrite").save()
-    return time.perf_counter() - start
-
-
-def wait_for_catalog(
-    catalog: SqliteCatalog, source_text: str, timeout: float = 900
-) -> sqlite3.Row | tuple[Any, ...]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with catalog._lock:
-            row = catalog._conn.execute(
-                "SELECT status, error, backend, model FROM cache WHERE source_text = ?",
-                (source_text,),
-            ).fetchone()
-        if row and row[0] in {"success", "failed"}:
-            return row
-        time.sleep(0.1)
-    return ("timeout", None, None, None)
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rows", nargs="?", type=int, default=5_000_000)
@@ -324,11 +303,8 @@ def main() -> int:
     args = parser.parse_args()
 
     spark = (
-        SparkSession.builder.master("local[*]")
-        .appName("ai-udf-transpile-tpcds-bench")
-        .config("spark.ui.enabled", "false")
+        session_builder("ai-udf-transpile-tpcds-bench")
         .config("spark.sql.shuffle.partitions", str(PARTITIONS))
-        .config("spark.sql.ansi.enabled", "true")
         .config(TRANSPILE_CONF, "false")
         .getOrCreate()
     )
@@ -365,8 +341,8 @@ def main() -> int:
     # These patterns' strings are the values under test, and string inputs are
     # refused without it. Before enable(): the inline worker may poll at once.
     conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
-    catalog = enable(spark, sqlite_path=sqlite, backend=ai_backend(spark), inline_worker=True)
-    spark.conf.set(PY_TRANSPLIERS_CONF, "ai")
+    enable(spark, sqlite_path=sqlite, backend=ai_backend(spark), inline_worker=True)
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")
     conf.set_value(conf.POLL_INTERVAL, "0.2", spark)
 
     # -- Seed samples: run each UDF once on domain-shaped rows so Hypothesis
@@ -385,23 +361,22 @@ def main() -> int:
         seed.select(seed_udf(*col_names)).collect()
     conf.set_value(conf.POLL_INTERVAL, "0.2", spark)
 
-    declined: dict[str, bool] = {}
+    ai_udfs: dict[str, UserDefinedFunction] = {}  # only the patterns whose rewrite really runs
     made_by: dict[str, tuple[str | None, str | None]] = {}
-    for name, func, rtype, _cols, _sql in PATTERNS:
+    for name, func, rtype, cols, _sql in PATTERNS:
         UserDefinedFunction(func, rtype)  # construction queues the pending row
-        status, error, backend, model = wait_for_catalog(catalog, canonical_source_from_func(func))
-        made_by[name] = (backend, model)
-        declined[name] = status != "success"
-        if declined[name]:
-            print(f"transpile declined/failed for {name}: {error!r}")
+        row = wait_settled(func)
+        assert row is not None, f"{name} was never queued"
+        made_by[name] = (row["backend"], row["model"])
+        if row["status"] != "success":
+            print(f"transpile declined/failed for {name} ({row['status']}): {row['error']!r}")
             continue
-
-    ai_udfs: dict[str, UserDefinedFunction] = {}
-    for name, func, rtype, _cols, _sql in PATTERNS:
-        if declined[name]:
+        udf = UserDefinedFunction(func, rtype)
+        assert udf.transpiled, f"{name} did not transpile"
+        if plans_python(get_frame(cols, name).select(udf(*[c[0] for c in cols]))):
+            print(f"{name}: rewrite verified, but Spark still plans the python UDF")
             continue
-        ai_udfs[name] = UserDefinedFunction(func, rtype)
-        assert ai_udfs[name].transpiled, f"{name} did not transpile"
+        ai_udfs[name] = udf
 
     # -- Benchmark: interleave arms so warmup is fair.
     arms: list[tuple[str, DataFrame]] = []
@@ -433,7 +408,7 @@ def main() -> int:
         tx_s = secs[f"transpiled {name}"]
         tx_speedup = py_s / tx_s if tx_s > 0 else 0
         va_speedup = py_s / va_s if va_s > 0 else 0
-        mark = " (python fallback)" if declined[name] else ""
+        mark = "" if name in ai_udfs else " (python fallback)"
         print(
             f"{name:<30} {py_s:>9.2f}s {va_s:>9.2f}s {tx_s:>9.2f}s "
             f"{tx_speedup:>9.1f}x {va_speedup:>9.1f}x{mark}"
@@ -441,7 +416,7 @@ def main() -> int:
         csv_rows.append(
             [
                 name,
-                declined[name],
+                name not in ai_udfs,
                 rows,
                 round(rows / py_s),
                 round(rows / va_s),

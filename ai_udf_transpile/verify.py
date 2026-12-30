@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import copy
+import ctypes
 import functools
 import importlib
 import inspect
@@ -13,10 +15,12 @@ import linecache
 import logging
 import math
 import re
-import textwrap
 import threading
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence
+
+from ai_udf_transpile.catalog import expose_provisional
+from ai_udf_transpile.javac import blank_text, java_code_only
 
 if TYPE_CHECKING:
     from decimal import Decimal
@@ -65,11 +69,12 @@ _SENTINEL_RAISED = object()
 # try_reflect is reflect with the exception swallowed: the same arbitrary
 # static call (`try_reflect('java.lang.System', 'getenv', 'X')` reads the
 # driver's environment into a column), and `\breflect` does not see it.
+# IDENTIFIER('reflect')(..) names a function through a string.
 # The Java list is still a denylist and still leaks at the edges; the
 # entries past io/net are the ones a rewrite reached without naming either
 # (files and sockets through java.nio, TLS through javax.net, the process
 # environment, and the getDeclared* spellings of reflection).
-_FORBIDDEN_SQL = re.compile(r"\b(?:try_)?(?:reflect|java_method)\s*\(", re.IGNORECASE)
+_FORBIDDEN_SQL = re.compile(r"\b(?:(?:try_)?(?:reflect|java_method)|identifier)\s*\(", re.IGNORECASE)
 _FORBIDDEN_JAVA = re.compile(
     r"\b(?:"
     r"Runtime\s*\.\s*getRuntime"
@@ -115,22 +120,42 @@ _FORBIDDEN_RUST = re.compile(
     r"|\b(?:include|include_str|include_bytes|env|option_env|asm|global_asm|concat_idents)\s*!(?!=)"
     r"|#\s*!?\s*\[\s*(?:path|link\w*|no_mangle|export_name|used|global_allocator|cfg_attr|proc_macro\w*)\b"
 )
-_PLACEHOLDER = re.compile(r"_udf_param_\d+")
+_PLACEHOLDER = re.compile(r"(?<!\w)_udf_param_(\d+)(?!\w)")
+
+# SQL literals, quoted identifiers and comments, the way Spark's lexer splits
+# them. Raw literals have no escapes, a line comment goes on past a
+# backslash-newline, block comments nest (``_blank_sql`` finds the end), and
+# ``/*+`` opens a hint, whose text is lexed as code.
+_SQL_SKIP = re.compile(
+    r"""(?<!\w)r(?:'[^']*'|"[^"]*")"""  # raw literal
+    r"""|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*\""""  # string literal ('' reads as two)
+    r"|`[^`]*`"  # quoted identifier
+    r"|--(?:\\\n|[^\n\r])*"  # line comment
+    r"|/\*(?!\+)",  # block comment start
+    re.DOTALL | re.IGNORECASE,
+)
+_SQL_COMMENT_EDGE = re.compile(r"/\*(?!\+)|\*/")
 
 
-def _quote_closes(text: str, i: int) -> bool:
-    """Quote at ``i`` closes its literal: an even run of backslashes before it.
-
-    ``'\\\\'`` (escaped backslash, the normal spelling of a backslash regex)
-    ends in a quote that DOES close; treating any backslash-preceded quote as
-    escaped leaves the literal open and hides whatever follows it.
-    """
-    run = 0
-    j = i - 1
-    while j >= 0 and text[j] == "\\":
-        run += 1
-        j -= 1
-    return run % 2 == 0
+def _blank_sql(sql: str, *, keep_identifiers: bool = False) -> str:
+    """``sql`` with comments, string literals and, unless ``keep_identifiers``,
+    backtick identifiers blanked. Every other character keeps its offset."""
+    out: list[str] = []
+    pos = 0
+    while token := _SQL_SKIP.search(sql, pos):
+        end = token.end()
+        depth = 1 if token.group() == "/*" else 0
+        while depth:
+            edge = _SQL_COMMENT_EDGE.search(sql, end)
+            if edge is None:  # Spark refuses to parse an unclosed comment
+                end = len(sql)
+                break
+            depth += 1 if edge.group() == "/*" else -1
+            end = edge.end()
+        text = sql[token.start() : end]
+        out += [sql[pos : token.start()], text if keep_identifiers and text[0] == "`" else blank_text(text)]
+        pos = end
+    return "".join(out) + sql[pos:]
 
 
 def lambda_captured_placeholder(sql: str) -> Optional[str]:
@@ -144,82 +169,20 @@ def lambda_captured_placeholder(sql: str) -> Optional[str]:
     scan is what still rejects the shape.
     """
     depth = 0
-    i = 0
-    quote: Optional[str] = None
-    while i < len(sql):
-        char = sql[i]
-        if quote is not None:
-            if char == quote and _quote_closes(sql, i):
-                quote = None
-            i += 1
-            continue
-        if char in {"'", '"'}:
-            quote = char
-            i += 1
-            continue
-        if char == "(":
+    body_depth: Optional[int] = None  # paren depth of the outermost open lambda body
+    for match in re.finditer(rf"->|[()]|{_PLACEHOLDER.pattern}", _blank_sql(sql, keep_identifiers=True)):
+        token = match.group()
+        if token == "(":
             depth += 1
-            i += 1
-            continue
-        if char == ")":
-            depth = max(0, depth - 1)
-            i += 1
-            continue
-        if sql.startswith("->", i):
-            body_depth = depth
-            j = i + 2
-            body_quote: Optional[str] = None
-            while j < len(sql):
-                nxt = sql[j]
-                if body_quote is not None:
-                    if nxt == body_quote and _quote_closes(sql, j):
-                        body_quote = None
-                    j += 1
-                    continue
-                if nxt in {"'", '"'}:
-                    body_quote = nxt
-                    j += 1
-                    continue
-                if nxt == "(":
-                    depth += 1
-                elif nxt == ")":
-                    depth -= 1
-                    if depth < body_depth:
-                        break
-                j += 1
-            token = _placeholder_outside_strings(sql[i + 2 : j])
-            if token:
-                return token
-            i = j
-            continue
-        i += 1
+        elif token == ")":
+            depth -= 1
+            if body_depth is not None and depth < body_depth:
+                body_depth = None
+        elif token == "->":
+            body_depth = depth if body_depth is None else body_depth
+        elif body_depth is not None:
+            return token
     return None
-
-
-def _placeholder_outside_strings(fragment: str) -> Optional[str]:
-    """First `_udf_param_N` that is not inside a SQL string, if any."""
-    quote: Optional[str] = None
-    kept: list[str] = []
-    i = 0
-    while i < len(fragment):
-        char = fragment[i]
-        if quote is not None:
-            if char == quote and _quote_closes(fragment, i):
-                quote = None
-            i += 1
-            continue
-        if char in {"'", '"'}:
-            quote = char
-            i += 1
-            continue
-        kept.append(char)
-        i += 1
-    match = _PLACEHOLDER.search("".join(kept))
-    return match.group(0) if match else None
-
-
-def lambda_captures_placeholder(sql: str) -> bool:
-    return lambda_captured_placeholder(sql) is not None
 
 
 # Declared param types a served rewrite pins its placeholders to. Python's
@@ -232,52 +195,39 @@ def lambda_captures_placeholder(sql: str) -> bool:
 # where it casts to Long. Widening is exact (every int is a bigint, every
 # float32 a double), a no-op SimplifyCasts drops when the types match, and it
 # makes the served rewrite compute in the types it was verified in.
-_PINNED_PARAM_TYPES = {"bigint": "BIGINT", "long": "BIGINT", "double": "DOUBLE"}
-_PLACEHOLDER_AT = re.compile(r"_udf_param_(\d+)(?![\w])")
+# Spark also binds a double or decimal column to an `int` param, and a bare
+# CAST would drop the fraction python sees, so a non-integral value raises.
+# `typeof` folds, which leaves an integer column with the plain cast. Compared
+# as DOUBLE because a boolean column casts to BIGINT but cannot equal one.
+# DECIMAL compares again, exactly: past 2^53 the DOUBLE drops the fraction too.
+# The error is a failing cast because Comet has no native raise_error, and a
+# Rust UDF only runs in a native projection.
+_PIN_BIGINT = (
+    "if(typeof({0}) LIKE '%int', CAST({0} AS BIGINT), CAST(if("
+    "{0} IS NULL OR (CAST({0} AS DOUBLE) = CAST({0} AS BIGINT) AND "
+    "(typeof({0}) NOT LIKE 'decimal%' OR CAST({0} AS DECIMAL(38,19)) = CAST({0} AS BIGINT))), "
+    "CAST(CAST({0} AS BIGINT) AS STRING), "
+    "concat('ai_udf_transpile: non-integral value for an int parameter: ', CAST({0} AS STRING))) AS BIGINT))"
+)
+_PINNED_PARAM_TYPES = {"bigint": _PIN_BIGINT, "long": _PIN_BIGINT, "double": "CAST({0} AS DOUBLE)"}
 
 
 def pinned_param(index: int, input_types: list[str]) -> str:
-    """Placeholder ``index`` as a served call passes it: cast to its declared
-    bigint / double type, bare otherwise."""
-    name = f"_udf_param_{index}"
-    if index < len(input_types):
-        target = _PINNED_PARAM_TYPES.get(input_types[index].strip().lower())
-        if target:
-            return f"CAST({name} AS {target})"
-    return name
+    """Placeholder ``index`` as a served call passes it: converted to its
+    declared bigint / double type, bare otherwise. See ``_PINNED_PARAM_TYPES``."""
+    stype = input_types[index].strip().lower() if index < len(input_types) else ""
+    return _PINNED_PARAM_TYPES.get(stype, "{0}").format(f"_udf_param_{index}")
 
 
 def pin_param_types(sql: str, input_types: list[str]) -> str:
-    """``sql`` with each bigint / double placeholder outside a string literal
-    or quoted identifier replaced by ``pinned_param``. See ``_PINNED_PARAM_TYPES``."""
-    if not any(t.strip().lower() in _PINNED_PARAM_TYPES for t in input_types):
-        return sql
+    """``sql`` with each placeholder outside a comment, string literal or
+    quoted identifier replaced by ``pinned_param``."""
     out: list[str] = []
-    quote: Optional[str] = None
-    i = 0
-    while i < len(sql):
-        char = sql[i]
-        if quote is not None:
-            out.append(char)
-            # Backtick identifiers escape by doubling, which closing and
-            # reopening at once already reads right.
-            if char == quote and (quote == "`" or _quote_closes(sql, i)):
-                quote = None
-            i += 1
-            continue
-        if char in {"'", '"', "`"}:
-            quote = char
-            out.append(char)
-            i += 1
-            continue
-        match = _PLACEHOLDER_AT.match(sql, i)
-        if match and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
-            out.append(pinned_param(int(match.group(1)), input_types))
-            i = match.end()
-            continue
-        out.append(char)
-        i += 1
-    return "".join(out)
+    pos = 0
+    for match in _PLACEHOLDER.finditer(_blank_sql(sql)):
+        out += [sql[pos : match.start()], pinned_param(int(match.group(1)), input_types)]
+        pos = match.end()
+    return "".join(out) + sql[pos:]
 
 
 def sql_reconstruction_error(result: Any) -> Optional[str]:
@@ -290,40 +240,6 @@ def sql_reconstruction_error(result: Any) -> Optional[str]:
         )
     return None
 
-
-def _sql_for_forbidden_scan(sql: str) -> str:
-    """Blank literals and comments so `reflect` and reflect/* */( still match.
-
-    Leftmost-wins alternation (mirrors ``_JAVA_SKIP``): a literal starting
-    before a ``--`` inside it consumes it, so comment syntax inside a string
-    never deletes a real call from the scan, and a mention inside a literal
-    is blanked with it.
-    """
-    return _SQL_SKIP.sub(_blank_skippable, sql).replace("`", "")
-
-
-_SQL_SKIP = re.compile(
-    r"'(?:[^']|'')*'"  # string literal ('' doubling)
-    r"|/\*.*?\*/"  # block comment
-    r"|--[^\n\r]*",  # line comment
-    re.DOTALL,
-)
-
-
-# Comments and string/char/text-block contents, blanked before the forbidden
-# scan. Leftmost match wins, so a string starting before a `//` or `/*` inside
-# it consumes it -- comment syntax inside a literal is never treated as a
-# comment (a real call cannot hide behind `"http://..."` on the same line),
-# and a mention inside a literal is blanked with it (no false positive).
-# Line comments end at CR too: javac treats \r as a line terminator.
-_JAVA_SKIP = re.compile(
-    r"//[^\n\r]*"  # line comment
-    r"|/\*.*?\*/"  # block comment
-    r'|"""(?:[^"\\]|\\.|"(?!""))*"""'  # text block
-    r'|"(?:[^"\\\n]|\\.)*"'  # string literal
-    r"|'(?:[^'\\\n]|\\.)*'",  # char literal
-    re.DOTALL,
-)
 
 _JAVA_UNICODE_ESCAPE = re.compile(r"\\u+[0-9a-fA-F]{4}")
 
@@ -353,11 +269,6 @@ def _translate_java_unicode_escapes(java: str) -> str:
     return "".join(out)
 
 
-def _blank_skippable(match: re.Match) -> str:
-    """Blank a comment or literal, keeping newlines (line structure survives)."""
-    return re.sub(r"[^\n]", " ", match.group(0))
-
-
 def _java_for_forbidden_scan(java: str) -> str:
     """Scan what javac would lex: unicode escapes translated, comments and
     literals blanked (the SQL side mirrors the comment half of this).
@@ -367,7 +278,7 @@ def _java_for_forbidden_scan(java: str) -> str:
     escapes for the tokens themselves; a comment cannot split an identifier
     (`Run/* */time` does not compile).
     """
-    return _JAVA_SKIP.sub(_blank_skippable, _translate_java_unicode_escapes(java))
+    return java_code_only(_translate_java_unicode_escapes(java))
 
 
 # Comments and literals, blanked before the Rust scan. A lexer, not a regex:
@@ -932,6 +843,21 @@ def _rust_impl_target(header: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def _node_on_cycle(edges: dict[str, set[str]]) -> Optional[str]:
+    """The first node, by name, that can reach itself."""
+    for node in sorted(edges):
+        seen: set[str] = set()
+        stack = list(edges[node])
+        while stack:
+            cur = stack.pop()
+            if cur == node:
+                return node
+            if cur not in seen:
+                seen.add(cur)
+                stack.extend(edges[cur])
+    return None
+
+
 def _rust_recursion(scanned: str) -> Optional[str]:
     """Why the blanked source may recurse, if it may.
 
@@ -999,20 +925,13 @@ def _rust_recursion(scanned: str) -> Optional[str]:
         | ({name} if re.search(r"\bSelf\b", text) else set())
         for name, text in types.items()
     }
-    for node in sorted(types):
-        seen: set[str] = set()
-        stack = list(type_edges[node])
-        while stack:
-            cur = stack.pop()
-            if cur == node:
-                return (
-                    f"rust rewrite defines a recursive type ({node}): dropping, cloning or "
-                    "comparing a deep value recurses and can overflow the stack; use a Vec "
-                    "with indices instead"
-                )
-            if cur not in seen:
-                seen.add(cur)
-                stack.extend(type_edges.get(cur, ()))
+    recursive_type = _node_on_cycle(type_edges)
+    if recursive_type:
+        return (
+            f"rust rewrite defines a recursive type ({recursive_type}): dropping, cloning or "
+            "comparing a deep value recurses and can overflow the stack; use a Vec "
+            "with indices instead"
+        )
     # No recursion is needed to overflow: one big array on the stack does it
     # (`let mut counts = [0u32; 1 << 20];` is 4 MB, the stack 1-8 MB).
     big = _rust_stack_estimate(scanned, types, resolve)
@@ -1099,21 +1018,14 @@ def _rust_recursion(scanned: str) -> Optional[str]:
         for other in names:
             if mentions(text, other, fields):
                 edges[name].add(other)
-    for node in sorted(names):
-        seen = set()
-        stack = list(edges[node])
-        while stack:
-            cur = stack.pop()
-            if cur == node:
-                return (
-                    f"rust rewrite is recursive ({node}): a stack overflow aborts the "
-                    "process instead of failing the query (the check is by name: a local, "
-                    "a parameter, or a method named like a std method it calls on anything "
-                    "but a std-typed field of self counts too: rename it)"
-                )
-            if cur not in seen:
-                seen.add(cur)
-                stack.extend(edges.get(cur, ()))
+    recursive_fn = _node_on_cycle(edges)
+    if recursive_fn:
+        return (
+            f"rust rewrite is recursive ({recursive_fn}): a stack overflow aborts the "
+            "process instead of failing the query (the check is by name: a local, "
+            "a parameter, or a method named like a std method it calls on anything "
+            "but a std-typed field of self counts too: rename it)"
+        )
     return None
 
 
@@ -1148,8 +1060,9 @@ def rejected_rewrite(result: Any) -> Optional[str]:
     sql = getattr(result, "sql", None) or ""
     java = getattr(result, "java_source", None) or ""
     rust = getattr(result, "rust_source", None) or ""
-    if _FORBIDDEN_SQL.search(_sql_for_forbidden_scan(sql)):
-        return "rewrite invokes reflect or java_method"
+    # `reflect`(..) in backticks is a real call: keep identifiers, drop their quotes.
+    if _FORBIDDEN_SQL.search(_blank_sql(sql, keep_identifiers=True).replace("`", "")):
+        return "rewrite invokes reflect or java_method (or IDENTIFIER, which can name them)"
     if _FORBIDDEN_JAVA.search(_java_for_forbidden_scan(java)):
         return "java rewrite uses a forbidden API (Runtime/ProcessBuilder/reflection/exec/io/net/script)"
     if rust:
@@ -1163,7 +1076,7 @@ class VerifyFailed(Exception):
 
 def collect_imported_module_names(source_text: str) -> set[str]:
     try:
-        tree = ast.parse(textwrap.dedent(source_text))
+        tree = ast.parse(source_text)
     except SyntaxError:
         return set()
     names: set[str] = set()
@@ -1206,16 +1119,20 @@ def _copy_defining_module_imports(func: Any, ns: dict[str, Any]) -> None:
                     ns.setdefault(bound, globals_dict[bound])
 
 
+def _hydrate(value: Any) -> Any:
+    """Decode a stored capture (``keys._stable``)."""
+    if isinstance(value, dict):
+        if "__tuple__" in value:
+            return tuple(_hydrate(v) for v in value["__tuple__"])
+        if "__hex__" in value:
+            return bytes.fromhex(value["__hex__"])
+        if "__module__" in value:
+            return importlib.import_module(value["__module__"])
+    return value
+
+
 def _hydrate_captures(captures: Optional[dict[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for name, value in (captures or {}).items():
-        if isinstance(value, dict) and "__module__" in value:
-            out[name] = importlib.import_module(value["__module__"])
-        elif isinstance(value, dict) and "__bytes__" in value:
-            out[name] = bytes.fromhex(value["__bytes__"])
-        else:
-            out[name] = value
-    return out
+    return {name: _hydrate(value) for name, value in (captures or {}).items()}
 
 
 class _OnDemandModules(dict):
@@ -1240,16 +1157,15 @@ def exec_udf_source(
     for name in collect_imported_module_names(source_text):
         if name in STDLIB_ALLOWLIST and name not in ns:
             ns[name] = importlib.import_module(name)
-    dedented = textwrap.dedent(source_text)
     # Compile under a pseudo-filename registered with linecache so
     # inspect.getsource works on the exec'd function -- Spark's transpiler
     # hook reads source that way, and the reconstruction smoke test rebuilds
     # the UDF from exactly this text.
-    filename = f"<ai_udf_verify_{abs(hash(dedented))}>"
-    linecache.cache[filename] = (len(dedented), None, dedented.splitlines(True), filename)
+    filename = f"<ai_udf_verify_{abs(hash(source_text))}>"
+    linecache.cache[filename] = (len(source_text), None, source_text.splitlines(True), filename)
     # Not a hard import boundary: allowlisted stdlib loads on demand and the
     # defining module's imports come along (the UDF's own module is trusted).
-    exec(compile(dedented, filename, "exec"), ns, ns)  # noqa: S102
+    exec(compile(source_text, filename, "exec"), ns, ns)  # noqa: S102
     return ns
 
 
@@ -1259,18 +1175,18 @@ def load_python_udf(
     func: Any = None,
 ) -> Callable[..., Any]:
     ns = exec_udf_source(source_text, captures, func)
-    callables = [
-        v for v in ns.values() if inspect.isfunction(v) and getattr(v, "__name__", None) != "<lambda>"
-    ]
-    if not callables:
+    # By name: the namespace also holds the defining module's imports.
+    names = [n.name for n in ast.parse(source_text).body if isinstance(n, ast.FunctionDef)]
+    if not names:
         raise VerifyFailed("no function defined in source_text")
-    return callables[-1]
+    return ns[names[-1]]
 
 
 # Value range of each integral input type. Draws and built-in examples stay
 # inside it: a value the column cannot hold is not an input the UDF can ever
 # see, and createDataFrame rejects it -- which used to surface as "sql
 # raised" and reject every rewrite of an int / smallint / tinyint UDF.
+# Draws use the whole range: int / float math diverges only past 2^53.
 _INT_INPUT_RANGES = {
     "tinyint": (-(2**7), 2**7 - 1),
     "byte": (-(2**7), 2**7 - 1),
@@ -1341,6 +1257,31 @@ def _decimal_examples_for(stype: str) -> list:
     return list(dict.fromkeys(out))
 
 
+def _builtin_examples_for(stype: str, strings: Sequence[str]) -> Sequence[Any]:
+    """Deterministic values for one parameter; ``strings`` are those of a string one."""
+    from ai_udf_transpile import sampling
+
+    if stype == "string":
+        return strings
+    if stype in _INT_INPUT_RANGES:
+        return _int_examples_for(stype)
+    if stype.startswith("decimal"):
+        return _decimal_examples_for(stype)
+    if stype in {"double", "float"}:
+        return _double_examples_for(stype)
+    if stype.startswith("map<"):
+        return sampling.BUILTIN_MAP_EXAMPLES
+    if stype.startswith("array<array<"):
+        return sampling.BUILTIN_NESTED_ARRAY_EXAMPLES
+    if stype.startswith("array<"):
+        return sampling.BUILTIN_ARRAY_EXAMPLES
+    if stype in {"boolean", "bool"}:
+        return sampling.BUILTIN_BOOL_EXAMPLES
+    if stype in {"timestamp", "timestamp_ntz"}:
+        return sampling.BUILTIN_TIMESTAMP_EXAMPLES
+    return ()
+
+
 def _to_float32(value: float) -> float:
     """``value`` as a float column stores it (round to nearest float32)."""
     import struct
@@ -1377,29 +1318,12 @@ def _double_examples_for(stype: str) -> list[float]:
     return out
 
 
-def _random_text() -> SearchStrategy[str]:
-    """Plain random text for a string parameter, drawn whatever the samples hold.
-
-    Excludes surrogates (invalid in Spark strings) and codepoints
-    unassigned in this Python's Unicode: the JVM may run a newer Unicode
-    and case-map them (e.g. U+A7D5 -> U+A7D4 on JDKs with Unicode 16 vs
-    Python 3.13's 15.1), a version skew no rewrite can control.
-    Assigned-char mappings are stable per Unicode policy.
-    """
-    from hypothesis import strategies as st
-
-    return st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cn")), max_size=16)
-
-
 def _strategy_for(spark_type: str) -> SearchStrategy[Any]:
     from hypothesis import strategies as st
 
+    from ai_udf_transpile.structured import random_text
+
     t = spark_type.strip().lower()
-    if t in {"bigint", "long"}:
-        # int64 range: the (2^40, 2^53] region is where int/float math
-        # diverges (the prompt's own floor(x / y) trick); int32-only draws
-        # never differentially test it.
-        return st.one_of(st.none(), st.integers(min_value=-(2**63), max_value=2**63 - 1))
     if t in _INT_INPUT_RANGES:
         lo, hi = _INT_INPUT_RANGES[t]
         return st.one_of(st.none(), st.integers(min_value=lo, max_value=hi))
@@ -1433,7 +1357,7 @@ def _strategy_for(spark_type: str) -> SearchStrategy[Any]:
         )
     if t == "string":
         # Real sampled rows run as explicit examples on top of these draws.
-        return st.one_of(st.none(), _random_text())
+        return st.one_of(st.none(), random_text())
     if t in {"boolean", "bool"}:
         return st.one_of(st.none(), st.booleans())
     if t == "binary":
@@ -1450,17 +1374,7 @@ def _strategy_for(spark_type: str) -> SearchStrategy[Any]:
     if t.startswith("map<") and t.endswith(">"):
         key_t, _, val_t = t[4:-1].partition(",")
         if key_t.strip() == "string" and val_t.strip() == "string":
-
-            def _text(max_size: int) -> SearchStrategy[str]:
-                return st.text(
-                    alphabet=st.characters(blacklist_categories=("Cs", "Cn")),
-                    max_size=max_size,
-                )
-
-            return st.one_of(
-                st.none(),
-                st.dictionaries(_text(8), _text(16), max_size=4),
-            )
+            return st.one_of(st.none(), st.dictionaries(random_text(8), random_text(), max_size=4))
     if t.startswith("array<") and t.endswith(">"):
         inner = t[6:-1].strip()
         if inner == "string":
@@ -1470,13 +1384,7 @@ def _strategy_for(spark_type: str) -> SearchStrategy[Any]:
             # elements in the constant membership lists these UDFs close over
             # / receive do not occur -- a real sample containing one fails
             # verification closed, which is the honest outcome.
-            return st.one_of(
-                st.none(),
-                st.lists(
-                    st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cn")), max_size=8),
-                    max_size=5,
-                ),
-            )
+            return st.one_of(st.none(), st.lists(random_text(8), max_size=5))
         if inner == "array<string>":
             # Flatten-style UDFs iterate the inner lists, so inner lists are
             # never None (python raises TypeError on `for x in None`, and a
@@ -1485,22 +1393,8 @@ def _strategy_for(spark_type: str) -> SearchStrategy[Any]:
             # Spark's flatten preserves them, while explode/collect_list and
             # filter-style rewrites drop them -- null elements are where
             # those rewrites die.
-            return st.one_of(
-                st.none(),
-                st.lists(
-                    st.lists(
-                        st.one_of(
-                            st.none(),
-                            st.text(
-                                alphabet=st.characters(blacklist_categories=("Cs", "Cn")),
-                                max_size=8,
-                            ),
-                        ),
-                        max_size=4,
-                    ),
-                    max_size=4,
-                ),
-            )
+            inner_list = st.lists(st.one_of(st.none(), random_text(8)), max_size=4)
+            return st.one_of(st.none(), st.lists(inner_list, max_size=4))
     raise VerifyFailed(f"unsupported input type for verify: {spark_type}")
 
 
@@ -1510,9 +1404,11 @@ _TIME_DIRECTIVES = re.compile(r"%[HMSfIp]")
 def _json_strategy(spec: dict) -> SearchStrategy[Any]:
     from hypothesis import strategies as st
 
+    from ai_udf_transpile.structured import random_text
+
     t = spec["type"]
     if t == "string":
-        return st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cn")), max_size=16)
+        return random_text()
     if t == "int":
         return st.integers(min_value=-(2**53), max_value=2**53)
     if t == "float":
@@ -1664,8 +1560,13 @@ def _param_fields(input_types: list[str]) -> list[StructField]:
     ]
 
 
-def _row_values(args: tuple) -> dict[str, Any]:
-    return {f"_udf_param_{i}": args[i] for i in range(len(args))}
+def _row_values(args: tuple, input_types: list[str]) -> dict[str, Any]:
+    """``args`` by column name. A sampled int for a double / float param is
+    widened, as serving casts it; ``createDataFrame`` would refuse it."""
+    return {
+        f"_udf_param_{i}": float(v) if type(v) is int and t.strip().lower() in {"double", "float"} else v
+        for i, (v, t) in enumerate(zip(args, input_types))
+    }
 
 
 _COMET_RDD_CONVERT = "spark.comet.convert.rdd.enabled"
@@ -1727,7 +1628,6 @@ def _query_deadline(spark: Any) -> Iterator[None]:
     returns, native code never sees it -- so in local mode it keeps one core
     busy until the process exits. That costs a core; a hang costs the worker.
     """
-    import threading
     import uuid
 
     from ai_udf_transpile import conf
@@ -1765,21 +1665,52 @@ def _query_deadline(spark: Any) -> Iterator[None]:
             sc.setLocalProperty(key, value)
 
 
-def _eval_sql(
-    spark: Any, sql: str, args: tuple, input_types: list[str], return_type: str, native: bool = False
-) -> Any:
+class _PythonTimeout(BaseException):
+    """Raised inside a Python UDF that runs past the deadline. Not an
+    ``Exception``: the UDF's own ``except Exception`` must not swallow it."""
+
+
+@contextlib.contextmanager
+def _python_deadline(seconds: float) -> Iterator[None]:
+    """Raise ``_PythonTimeout`` in this thread after ``seconds`` (0 = never).
+
+    Delivered between bytecodes: a UDF stuck in one long C call
+    (``sum(range(n))``) is interrupted only when that call returns.
+    """
+    if seconds <= 0:
+        yield
+        return
+    thread_id = threading.get_ident()
+    lock = threading.Lock()
+    finished = False
+
+    def interrupt() -> None:
+        with lock:
+            if not finished:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(thread_id), ctypes.py_object(_PythonTimeout)
+                )
+
+    timer = threading.Timer(seconds, interrupt)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        with lock:
+            finished = True
+        timer.cancel()
+
+
+def _eval_sql(spark: Any, sql: str, args: tuple, input_types: list[str], native: bool = False) -> Any:
     from pyspark.sql import Row
     from pyspark.sql.types import StructType
 
-    df = spark.createDataFrame([Row(**_row_values(args))], StructType(_param_fields(input_types)))
+    df = spark.createDataFrame(
+        [Row(**_row_values(args, input_types))], StructType(_param_fields(input_types))
+    )
     with _comet_native_rows(spark, native), _query_deadline(spark):
-        value = df.selectExpr(f"({sql}) AS result").collect()[0][0]
-    if not _representable(value, return_type):
-        # Production always casts the result; verify did not. A value that
-        # fits the tolerance but not the return type passed verification and
-        # then died on the first real query's ANSI overflow.
-        raise ArithmeticError(f"sql result {value!r} does not fit {return_type}")
-    return value
+        return df.selectExpr(f"({sql}) AS result").collect()[0][0]
 
 
 def _eval_sql_batch(
@@ -1798,7 +1729,7 @@ def _eval_sql_batch(
     data = []
     for idx, args in enumerate(rows):
         values = {"_batch_id": idx}
-        values.update(_row_values(args))
+        values.update(_row_values(args, input_types))
         data.append(Row(**values))
     if native:
         # One partition: a candidate that never terminates spins one task
@@ -1813,6 +1744,7 @@ def _eval_sql_batch(
     return [by_id[i] for i in range(len(rows))]
 
 
+@expose_provisional()
 def smoke_test_reconstruction(
     spark: Any,
     *,
@@ -1841,28 +1773,6 @@ def smoke_test_reconstruction(
     an error: the row must not be promoted reconstruction-unchecked, or the
     first real query pays for it.
     """
-    from ai_udf_transpile.catalog import expose_provisional
-
-    with expose_provisional():
-        return _smoke_test_reconstruction(
-            spark,
-            source_text=source_text,
-            captures=captures,
-            input_types=input_types,
-            return_type=return_type,
-            func=func,
-        )
-
-
-def _smoke_test_reconstruction(
-    spark: Any,
-    *,
-    source_text: str,
-    captures: Optional[dict[str, Any]],
-    input_types: list[str],
-    return_type: str,
-    func: Any = None,
-) -> Optional[str]:
     if spark is None:
         return None
     try:
@@ -1954,9 +1864,6 @@ def _rust_udf_expr(
     return rustc.call_expr(compiled.name, input_types)
 
 
-_INT_RETURN_RANGES = _INT_INPUT_RANGES
-
-
 # A python UDF sends its results back in pickle frames, and PySpark refuses
 # any frame over 2 GiB ("can not serialize object larger than 2G"); a Spark
 # string or binary value stops near 2 GiB too. So `s * n` past that size is
@@ -1977,6 +1884,15 @@ def _too_large_for_a_row(value: Any) -> bool:
     return False
 
 
+def _round_to_scale(value: Decimal, scale: int) -> Decimal:
+    """``value`` at ``scale`` digits, HALF_UP, as Spark stores a decimal."""
+    from decimal import ROUND_HALF_UP, Decimal, localcontext
+
+    with localcontext() as ctx:
+        ctx.prec = max(value.adjusted() + scale + 2, 40)
+        return value.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP)
+
+
 def _representable(value: Any, return_type: str) -> bool:
     """Whether a python result fits the declared Spark return type.
 
@@ -1990,26 +1906,21 @@ def _representable(value: Any, return_type: str) -> bool:
     if _too_large_for_a_row(value):
         return False
     t = return_type.strip().lower()
-    rng = _INT_RETURN_RANGES.get(t)
+    rng = _INT_INPUT_RANGES.get(t)
     if rng is not None and isinstance(value, int) and not isinstance(value, bool):
         return rng[0] <= value <= rng[1]
     shape = _decimal_shape(t)
     if shape is not None:
-        from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
+        from decimal import Decimal, InvalidOperation
 
         if isinstance(value, (int, Decimal)) and not isinstance(value, bool):
             precision, scale = shape
             try:
                 d = Decimal(value)
-                if not d.is_finite():
-                    return False
-                # Spark rounds to the scale (HALF_UP) first, then fails or
-                # nulls on integer digits past precision - scale: 99999999.995
-                # does not fit decimal(10,2), it rounds to 100000000.00.
-                with localcontext() as ctx:
-                    ctx.prec = max(d.adjusted() + scale + 2, precision + 2, 40)
-                    rounded = d.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP)
-                return rounded.copy_abs() < Decimal(10 ** (precision - scale))
+                # Spark rounds to the scale first, then fails or nulls on
+                # integer digits past precision - scale: 99999999.995 does not
+                # fit decimal(10,2), it rounds to 100000000.00.
+                return d.is_finite() and _round_to_scale(d, scale).copy_abs() < 10 ** (precision - scale)
             except (InvalidOperation, ValueError):
                 return False
     return True
@@ -2065,15 +1976,21 @@ def _same_value(py_value: Any, sql_value: Any) -> bool:
 
 
 def _as_returned(value: Any, return_type: str) -> Any:
-    """``value`` after the declared return type stores it, where that is lossy.
+    """A python result after the declared return type stores it, where that is lossy.
 
-    Only ``float``: the interpreted UDF's double is narrowed to float32
-    (``EvaluatePython.makeFromJava``) and so is the rewrite (the served
-    column is cast to the return type), so python's ``0.1`` and the rewrite's
-    ``0.1f`` are the same answer once each reaches the column.
+    The interpreted UDF's double is narrowed to float32 for ``float``
+    (``EvaluatePython.makeFromJava``) and its Decimal is rounded to the
+    column's scale. The rewrite's side needs neither: it is evaluated with
+    the cast to the return type that serving applies.
     """
-    if return_type.strip().lower() == "float" and isinstance(value, float):
+    from decimal import Decimal
+
+    t = return_type.strip().lower()
+    if t == "float" and isinstance(value, float):
         return _to_float32(value)
+    shape = _decimal_shape(t)
+    if shape is not None and isinstance(value, Decimal):
+        return _round_to_scale(value, shape[1])
     return value
 
 
@@ -2152,13 +2069,13 @@ def _structured_string_strategy(
     """
     from hypothesis import strategies as st
 
-    from ai_udf_transpile.structured import infer_shape, strategy_for_format
+    from ai_udf_transpile.structured import infer_shape, random_text, strategy_for_format
 
     shape = infer_shape(_sampled_values(samples, index, arity), format_name)
     branches = {
         "null": st.none(),
         "document": strategy_for_format(format_name, shape),
-        "text": _random_text(),
+        "text": random_text(),
     }
     weighted = ["null", "document", "document", "document", "document", "text"]
     return st.sampled_from(weighted).flatmap(branches.__getitem__)
@@ -2250,6 +2167,8 @@ def hypothesis_check(
 
     if spark is None:
         return False, "hypothesis_check requires a SparkSession"
+    # Serving casts the result to the declared return type: judge that value.
+    eval_expr = f"CAST(({eval_expr}) AS {return_type})"
     # A Rust UDF is evaluated by Comet or not at all.
     native = kind == "rust"
 
@@ -2302,13 +2221,10 @@ def hypothesis_check(
         if py_exc is not None:
             # Spark's own hypothesis policy: python raise + sql value is allowed.
             return
-        if not _representable(sql_value, return_type):
-            mismatch.append(f"sql result {sql_value!r} does not fit {return_type} on {args!r}")
-            return
         for i in string_indexes:
             if args[i] is not None:
                 string_evidence[i] += 1
-        py_value, sql_value = _as_returned(py_value, return_type), _as_returned(sql_value, return_type)
+        py_value = _as_returned(py_value, return_type)
         if not _within_tolerance(py_value, sql_value, tolerance):
             mismatch.append(f"mismatch on {args!r}: python={py_value!r} sql={sql_value!r}")
 
@@ -2329,7 +2245,7 @@ def hypothesis_check(
             logger.debug("sql batch of %d failed; retrying per row", len(batch), exc_info=True)
             for args, py_value, py_exc in batch:
                 try:
-                    sql_value = _eval_sql(spark, eval_expr, args, input_types, return_type, native)
+                    sql_value = _eval_sql(spark, eval_expr, args, input_types, native)
                     _judge(args, py_value, py_exc, sql_value, None)
                 except VerifyQueryTimeout as exc:
                     mismatch.append(f"{exc} on {args!r}")
@@ -2345,12 +2261,13 @@ def hypothesis_check(
         example_count += 1
         py_exc: Optional[BaseException] = None
         try:
-            py_value = python_fn(*args)
+            # A copy: the UDF may sort or clear a list the rewrite reads later.
+            py_value = python_fn(*copy.deepcopy(args))
         except (NameError, ImportError) as exc:
             # Sandbox couldn't resolve a name/import — not a per-row Python error.
             mismatch.append(f"{type(exc).__name__}: {exc} on {args!r}")
             return
-        except Exception as exc:  # Python UDF raised
+        except (Exception, SystemExit) as exc:  # Python UDF raised
             py_exc = exc
             py_value = _SENTINEL_RAISED
         else:
@@ -2370,15 +2287,12 @@ def hypothesis_check(
         values always run as @example. Structured string examples run only
         when party_on_strings is set.
         """
-        from ai_udf_transpile.sampling import (
-            BUILTIN_ARRAY_EXAMPLES,
-            BUILTIN_BOOL_EXAMPLES,
-            BUILTIN_MAP_EXAMPLES,
-            BUILTIN_NESTED_ARRAY_EXAMPLES,
-            BUILTIN_STRING_EXAMPLES,
-            BUILTIN_TIMESTAMP_EXAMPLES,
-            CROSS_STRING_EXAMPLES,
-        )
+        from ai_udf_transpile.sampling import BUILTIN_STRING_EXAMPLES, CROSS_STRING_EXAMPLES
+
+        def values_for(i: int, strings: Sequence[str]) -> Sequence[Any]:
+            if i in annotated:
+                return annotation_examples(annotated[i])
+            return _builtin_examples_for(input_types[i].strip().lower(), strings if party_on_strings else ())
 
         examples: list[tuple] = []
         arity = len(input_types)
@@ -2396,39 +2310,9 @@ def hypothesis_check(
             # where `a == b` (python: None == None is True; SQL a = b is NULL)
             # and `x is None` rewrites go wrong.
             examples.append((None,) * arity)
-        for i, spark_type in enumerate(input_types):
-            stype = spark_type.strip().lower()
-            if i in annotated:
-                for text in annotation_examples(annotated[i]):
-                    examples.append(tuple(text if j == i else None for j in range(arity)))
-            elif stype == "string" and party_on_strings:
-                for text in BUILTIN_STRING_EXAMPLES:
-                    examples.append(tuple(text if j == i else None for j in range(arity)))
-            elif stype in _INT_INPUT_RANGES:
-                for n in _int_examples_for(stype):
-                    examples.append(tuple(n if j == i else None for j in range(arity)))
-            elif stype.startswith("decimal"):
-                for d in _decimal_examples_for(stype):
-                    examples.append(tuple(d if j == i else None for j in range(arity)))
-            elif stype in {"double", "float"}:
-                for x in _double_examples_for(stype):
-                    examples.append(tuple(x if j == i else None for j in range(arity)))
-            elif stype.startswith("map<"):
-                for m in BUILTIN_MAP_EXAMPLES:
-                    examples.append(tuple(dict(m) if j == i else None for j in range(arity)))
-            elif stype.startswith("array<array<"):
-                for a in BUILTIN_NESTED_ARRAY_EXAMPLES:
-                    examples.append(tuple([list(x) for x in a] if j == i else None for j in range(arity)))
-            elif stype.startswith("array<"):
-                for a in BUILTIN_ARRAY_EXAMPLES:
-                    examples.append(tuple(list(a) if j == i else None for j in range(arity)))
-            elif stype in {"boolean", "bool"}:
-                for b in BUILTIN_BOOL_EXAMPLES:
-                    examples.append(tuple(b if j == i else None for j in range(arity)))
-            elif stype in {"timestamp", "timestamp_ntz"}:
-                for ts in BUILTIN_TIMESTAMP_EXAMPLES:
-                    if ts is not None:  # the all-NULL row above
-                        examples.append(tuple(ts if j == i else None for j in range(arity)))
+        for i in range(arity):
+            for value in values_for(i, BUILTIN_STRING_EXAMPLES):
+                examples.append(tuple(value if j == i else None for j in range(arity)))
         if arity >= 2:
             # One-param-at-a-time built-ins never combine interesting values
             # across params (e.g. a valid timestamp start AND a 'nan'
@@ -2440,31 +2324,7 @@ def hypothesis_check(
             # the first few combos instead of being truncated lexicographically.
             # Generated lazily and cut at the cap: eight decimal params alone
             # are 11**8 combos, far too many to build and sort first.
-            per_param: list[list] = []
-            for i, spark_type in enumerate(input_types):
-                stype = spark_type.strip().lower()
-                if i in annotated:
-                    per_param.append(annotation_examples(annotated[i]))
-                elif stype == "string":
-                    per_param.append(list(CROSS_STRING_EXAMPLES) if party_on_strings else [None])
-                elif stype in _INT_INPUT_RANGES:
-                    per_param.append(_int_examples_for(stype))
-                elif stype.startswith("decimal"):
-                    per_param.append(_decimal_examples_for(stype) or [None])
-                elif stype in {"double", "float"}:
-                    per_param.append(_double_examples_for(stype))
-                elif stype.startswith("map<"):
-                    per_param.append([dict(m) for m in BUILTIN_MAP_EXAMPLES])
-                elif stype.startswith("array<array<"):
-                    per_param.append([[list(x) for x in a] for a in BUILTIN_NESTED_ARRAY_EXAMPLES])
-                elif stype.startswith("array<"):
-                    per_param.append([list(a) for a in BUILTIN_ARRAY_EXAMPLES])
-                elif stype in {"boolean", "bool"}:
-                    per_param.append(list(BUILTIN_BOOL_EXAMPLES))
-                elif stype in {"timestamp", "timestamp_ntz"}:
-                    per_param.append(list(BUILTIN_TIMESTAMP_EXAMPLES))
-                else:
-                    per_param.append([None])
+            per_param = [values_for(i, CROSS_STRING_EXAMPLES) or [None] for i in range(arity)]
             # NULL beside real values in other params: a rewrite whose 3VL
             # differs from python's guards (false AND NULL is false; python
             # returns None) only shows when some, not all, params are NULL.
@@ -2501,6 +2361,7 @@ def hypothesis_check(
         deadline=None,
         suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture],
         database=None,
+        report_multiple_bugs=False,  # else a timed-out example goes on to the next one
     )(check)
 
     def _log_timing() -> None:
@@ -2513,8 +2374,16 @@ def hypothesis_check(
             elapsed,
         )
 
+    timeout = conf.get_float(conf.VERIFY_QUERY_TIMEOUT, spark)
     try:
-        check()
+        with _python_deadline(timeout):
+            check()
+    except _PythonTimeout:
+        _log_timing()
+        return False, (
+            f"the python function ran longer than {timeout:g}s over the examples "
+            "(a loop that is too long on some input?)"
+        )
     except Exception as exc:
         _log_timing()
         return False, f"hypothesis failed: {exc}"

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import ast
 
+import pytest
+
 from ai_udf_transpile.keys import canonical_source_text
 from ai_udf_transpile.types import input_spark_types, return_spark_type, types_known
 
@@ -62,3 +64,18 @@ def test_canonical_source_is_stable():
     a = canonical_source_text("def plus_one(x: int) -> int: return x + 1")
     b = canonical_source_text("def plus_one(x: int) -> int:\n    return x + 1\n")
     assert a == b
+
+
+@pytest.mark.parametrize(
+    "ddl, simple",
+    [
+        ("long", "bigint"),
+        ("DOUBLE", "double"),
+        ("integer", "int"),
+        ("decimal", "decimal(10,0)"),
+        ("decimal(10, 2)", "decimal(10,2)"),
+        ("array<long>", "array<bigint>"),
+    ],
+)
+def test_return_type_strings_key_as_sparks_simple_string(ddl, simple):
+    assert return_spark_type(ddl) == simple

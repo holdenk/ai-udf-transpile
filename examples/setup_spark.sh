@@ -216,15 +216,13 @@ fi
 
 [ -f "$HOME_DIR/python/pyspark/sql/transpile.py" ] \
   || error "$LABEL ($HOME_DIR) has no pyspark/sql/transpile.py; the transpiler hook needs 4.3+"
-PY4J_ZIP="$(ls "$HOME_DIR"/python/lib/py4j-*-src.zip 2>/dev/null | head -n1)"
+PY4J_ZIP="$(ls "$HOME_DIR"/python/lib/py4j-*-src.zip 2>/dev/null | head -n1 || true)"
 [ -n "$PY4J_ZIP" ] || error "no py4j-*-src.zip under $HOME_DIR/python/lib"
 
 if [ -n "$WRITE_ENV_FILE" ]; then
   cat >"$WRITE_ENV_FILE" <<EOF
 export SPARK_HOME="$HOME_DIR"
 export PYTHONPATH="$HOME_DIR/python:$PY4J_ZIP\${PYTHONPATH:+:\$PYTHONPATH}"
-export AI_UDF_TRANSPILE_SPARK_LABEL="$LABEL"
-export AI_UDF_TRANSPILE_SPARK_REV="$REV"
 EOF
   log "wrote env file: $WRITE_ENV_FILE"
 fi

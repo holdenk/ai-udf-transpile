@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from review_helpers import pending
 
 pytest.importorskip("pyspark")
 
@@ -121,17 +122,7 @@ def test_failed_rows_stay_local(spark, sqlite_path, table):
     catalog = _enable_wb(spark, sqlite_path, table, threshold="1")
     src = canonical_source_text("def wb_bad(x: int) -> int:\n    return x + 1")
     key = udf_key(src, ["x"], ["bigint"], "bigint", "4.1.0", "fp")
-    catalog.insert_pending(
-        udf_key=key,
-        source_text=src,
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="4.1.0",
-        closure_fingerprint="fp",
-        captures={},
-    )
+    pending(catalog, key, func=src, types=["bigint"], ret="bigint")
     catalog.mark_failed(key, "hypothesis failed", origin="fake")
     _success(catalog, "wb_good")  # triggers the flush
     assert _remote_count(spark, table) == 1
@@ -145,17 +136,7 @@ def test_local_pending_not_clobbered_by_remote(spark, sqlite_path, table, tmp_pa
 
     reader = _enable_wb(spark, str(tmp_path / "reader.sqlite"), table, threshold="100")
     src = canonical_source_text("def wb_race(x: int) -> int:\n    return x + 1")
-    reader.insert_pending(
-        udf_key=key,
-        source_text=src,
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="4.1.0",
-        closure_fingerprint="fp",
-        captures={},
-    )
+    pending(reader, key, func=src, types=["bigint"], ret="bigint")
     kind, row = reader.lookup(key, spark=spark)
     assert kind == HIT, "remote success should beat local pending"
     assert row.catalyst_sql == "_udf_param_0 + 2"
@@ -212,7 +193,6 @@ def test_unverified_success_is_not_published(spark, sqlite_path, table):
 
 def test_reconstruction_failure_is_not_published(spark, sqlite_path, table, monkeypatch):
     from ai_udf_transpile.backends.fake import FakeBackend, plus_one
-    from ai_udf_transpile.keys import canonical_source_from_func
     from ai_udf_transpile.worker import process_row
 
     monkeypatch.setattr(
@@ -221,17 +201,7 @@ def test_reconstruction_failure_is_not_published(spark, sqlite_path, table, monk
     )
     catalog = _enable_wb(spark, sqlite_path, table, threshold="1")
     key = "k-smoke"
-    catalog.insert_pending(
-        udf_key=key,
-        source_text=canonical_source_from_func(plus_one),
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(catalog, key, func=plus_one)
     assert catalog.claim(key, "fake")
     process_row(
         catalog,
@@ -250,7 +220,6 @@ def test_reconstruction_failure_is_not_published(spark, sqlite_path, table, monk
 
 def test_verified_worker_row_is_published(spark, sqlite_path, table, monkeypatch):
     from ai_udf_transpile.backends.fake import FakeBackend, plus_one
-    from ai_udf_transpile.keys import canonical_source_from_func
     from ai_udf_transpile.worker import process_row
 
     monkeypatch.setattr(
@@ -259,17 +228,7 @@ def test_verified_worker_row_is_published(spark, sqlite_path, table, monkeypatch
     )
     catalog = _enable_wb(spark, sqlite_path, table, threshold="1")
     key = "k-ok"
-    catalog.insert_pending(
-        udf_key=key,
-        source_text=canonical_source_from_func(plus_one),
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(catalog, key, func=plus_one)
     assert catalog.claim(key, "fake")
     process_row(
         catalog,

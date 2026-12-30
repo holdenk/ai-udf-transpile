@@ -28,49 +28,28 @@ from __future__ import annotations
 
 import argparse
 import os
-import sqlite3
 import sys
 import tempfile
-import time
 from pathlib import Path
-from typing import Any, Callable, Optional, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from pyspark.sql import DataFrame, SparkSession  # noqa: E402
-from pyspark.sql.types import BooleanType, DataType, LongType  # noqa: E402
+from _common import (  # noqa: E402
+    PY_TRANSPILERS_CONF,
+    TRANSPILE_CONF,
+    comet_confs,
+    comet_jar,
+    session_builder,
+    session_row,
+    wait_transpiled,
+)
+from pyspark.sql.types import BooleanType, LongType  # noqa: E402
 from pyspark.sql.udf import UserDefinedFunction  # noqa: E402
 
 from ai_udf_transpile import conf, enable, rustc, shutdown  # noqa: E402
 from ai_udf_transpile.backends import ai_backend  # noqa: E402
-from ai_udf_transpile.catalog.sqlite import SqliteCatalog  # noqa: E402
-from ai_udf_transpile.keys import canonical_source_from_func  # noqa: E402
-from ai_udf_transpile.transpiler import get_catalog  # noqa: E402
-
-COMET_JAR_ENV_KEYS = ("AI_UDF_TRANSPILE_COMET_JAR", "COMET_JAR")
-COMET_CONFS = {
-    "spark.plugins": "org.apache.spark.CometPlugin",
-    "spark.comet.enabled": "true",
-    # Without Comet's shuffle manager the extension disables itself unless
-    # Comet shuffle is explicitly off.
-    "spark.comet.shuffle.enabled": "false",
-    # spark.range is the demo's scan: generate it natively so the projection
-    # holding the UDF is Comet's. A Rust UDF above a Spark operator is a
-    # query error, not a fallback.
-    "spark.comet.exec.range.enabled": "true",
-    "spark.memory.offHeap.enabled": "true",
-    "spark.memory.offHeap.size": "2g",
-}
-
-
-def collatz_steps(n: int) -> int:
-    if n is None or n < 1:
-        return None
-    steps = 0
-    while n != 1:
-        n = n // 2 if n % 2 == 0 else 3 * n + 1
-        steps += 1
-    return steps
+from ai_udf_transpile.backends.fake import collatz_steps  # noqa: E402
+from ai_udf_transpile.benchmark import noop_seconds  # noqa: E402
 
 
 def is_prime(n: int) -> bool:
@@ -114,44 +93,6 @@ UDFS = [
 ]
 
 
-def _row(func: Callable[..., Any]) -> Optional[sqlite3.Row]:
-    """This session's row for ``func``: same source AND same Spark version.
-
-    A shared cache can hold the same source under another Spark version, or
-    the "+no-rust" twin a session without Comet queued; neither is ours.
-    """
-    catalog = cast(SqliteCatalog, get_catalog())
-    spark = SparkSession.getActiveSession()
-    with catalog._lock:
-        return catalog._conn.execute(
-            "SELECT status, target_kind, impl_source, catalyst_sql, model, error FROM cache "
-            "WHERE source_text = ? AND spark_version = ?",
-            (canonical_source_from_func(func), str(spark.version)),
-        ).fetchone()
-
-
-def wait_for_row(func: Callable[..., Any], rtype: DataType, timeout: float) -> UserDefinedFunction:
-    """Re-create the UDF until the worker has answered (success or failed)."""
-    deadline = time.time() + timeout
-    udf = UserDefinedFunction(func, rtype)
-    while time.time() < deadline and not udf.transpiled:
-        row = _row(func)
-        if row is not None and row[0] == "failed":
-            break
-        time.sleep(1.0)
-        udf = UserDefinedFunction(func, rtype)
-    return udf
-
-
-def rows_per_second(df: DataFrame, rows: int, rounds: int = 3) -> float:
-    best = float("inf")
-    for _ in range(rounds):
-        started = time.perf_counter()
-        df.write.format("noop").mode("overwrite").save()
-        best = min(best, time.perf_counter() - started)
-    return rows / best
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--rows", type=int, default=2_000_000)
@@ -164,21 +105,13 @@ def main() -> int:
     args = parser.parse_args()
     unavailable = 0 if args.skip_if_unavailable else 2
 
-    jar = next((os.environ[k] for k in COMET_JAR_ENV_KEYS if os.environ.get(k)), "")
+    jar = comet_jar()
     if not jar or not Path(jar).exists():
         print("set COMET_JAR to a Comet 1.2+ jar (examples/setup_comet.sh builds one)", file=sys.stderr)
         return unavailable
 
-    builder = (
-        SparkSession.builder.master("local[*]")
-        .appName("ai-udf-transpile-rust")
-        .config("spark.ui.enabled", "false")
-        .config("spark.sql.ansi.enabled", "true")
-        .config("spark.jars", jar)
-        .config("spark.driver.extraClassPath", jar)
-        .config("spark.executor.extraClassPath", jar)
-    )
-    for key, value in COMET_CONFS.items():
+    builder = session_builder("ai-udf-transpile-rust")
+    for key, value in comet_confs(jar).items():
         builder = builder.config(key, value)
     spark = builder.getOrCreate()
     spark.sparkContext.setLogLevel("ERROR")
@@ -187,7 +120,7 @@ def main() -> int:
         tempfile.mkdtemp(prefix="ai-udf-rust-"), "cache.sqlite"
     )
     enable(spark, sqlite_path=sqlite, backend=ai_backend(spark), inline_worker=True)
-    spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")
     # The opt-in. Without it no backend is asked for Rust and no Rust is served.
     conf.set_value(conf.TARGETS, "catalyst,java_udf,rust", spark)
 
@@ -211,14 +144,16 @@ def main() -> int:
         plain = UserDefinedFunction(func, rtype)
         state = "cache hit" if plain.transpiled else "miss -> Python UDF while the worker fills the cache"
         print(f"first definition: transpiled={bool(plain.transpiled)} ({state})")
-        served = wait_for_row(func, rtype, args.timeout)
-        status, kind, source, sql, model, error = _row(func) or ("missing", None, None, None, None, None)
+        served = wait_transpiled(func, rtype, args.timeout)
+        row = session_row(func)
+        assert row is not None  # queued, or served from this very row
         if not served.transpiled:
-            print(f"no rewrite served: status={status} error={error}")
+            print(f"no rewrite served: status={row['status']} error={row['error']}")
             ok = False
             continue
-        print(f"served as kind={kind} by {model}")
-        print((source or sql or "").rstrip())
+        kind = row["target_kind"]
+        print(f"served as kind={kind} by {row['model']}")
+        print((row["impl_source"] or row["catalyst_sql"] or "").rstrip())
         out = frame.select(served("id").alias("r"))
         plan = out._jdf.queryExecution().executedPlan().toString()
         native = "CometProject" in plan and "PythonUDF" not in plan
@@ -234,11 +169,12 @@ def main() -> int:
         ok = ok and got == want
 
         # The interpreted arm: same function object, transpilation switched off.
-        spark.conf.set("spark.sql.experimental.optimizer.transpilePyUDFs", "false")
+        spark.conf.set(TRANSPILE_CONF, "false")
         python_udf = UserDefinedFunction(func, rtype)
-        python_rate = rows_per_second(frame.select(python_udf("id").alias("r")), args.rows)
-        spark.conf.set("spark.sql.experimental.optimizer.transpilePyUDFs", "true")
-        rust_rate = rows_per_second(out, args.rows)
+        interpreted = frame.select(python_udf("id").alias("r"))
+        python_rate = args.rows / min(noop_seconds(interpreted) for _ in range(3))
+        spark.conf.set(TRANSPILE_CONF, "true")
+        rust_rate = args.rows / min(noop_seconds(out) for _ in range(3))
         print(
             f"python {python_rate:,.0f} rows/s | {kind} {rust_rate:,.0f} rows/s | "
             f"{rust_rate / python_rate:.1f}x"

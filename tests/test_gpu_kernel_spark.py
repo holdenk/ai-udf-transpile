@@ -27,7 +27,6 @@ from ai_udf_transpile.javac import (
     JavaCompileError,
     _add_artifact,
     _compile_jdk,
-    _stage_jar,
     compile_java,
     merge_jars,
     unique_class_name,
@@ -78,19 +77,23 @@ public interface RapidsUDF {
 
 
 @pytest.fixture(scope="module")
-def stub_api(spark):
+def stub_api(spark, tmp_path_factory):
     """Path of a jar with the stub RAPIDS API, built with the code under test."""
     jars: list[bytes] = []
+    root = tmp_path_factory.mktemp("rapids_stub")
     paths: list[str] = []
     try:
         for name, source in _STUBS:
             jar = _compile_jdk(spark, source, name, extra_classpath=paths)
             jars.append(jar)
-            paths.append(_stage_jar(verify_function_name("rapids_stub_part", jar), jar))
+            path = root / f"{name}.jar"
+            path.write_bytes(jar)
+            paths.append(str(path))
     except JavaCompileError as exc:
         pytest.skip(f"no JDK compiler on the driver: {exc}")
-    merged = merge_jars(*jars)
-    return _stage_jar(verify_function_name("rapids_stub", merged), merged)
+    merged = root / "rapids_stub.jar"
+    merged.write_bytes(merge_jars(*jars))
+    return str(merged)
 
 
 @pytest.fixture

@@ -40,14 +40,13 @@ def _substitute_params(sql: str, cols: list[str]) -> str:
     return _PARAM_RE.sub(repl, sql)
 
 
-def _noop_seconds(spark: SparkSession, df: Any) -> float:
+def noop_seconds(df: Any) -> float:
     start = time.perf_counter()
     df.write.format("noop").mode("overwrite").save()
     return time.perf_counter() - start
 
 
 def _benchmark_one(
-    spark: SparkSession,
     backend: str,
     model: str,
     sql: str,
@@ -61,12 +60,12 @@ def _benchmark_one(
     try:
         expr = F.expr(real_sql)
         df = input_df.select(expr.alias("out"))
-        _noop_seconds(spark, df)  # warmup (also triggers analysis/parse)
+        noop_seconds(df)  # warmup (also triggers analysis/parse)
     except Exception:
         return None
     best = float("inf")
     for _ in range(rounds):
-        best = min(best, _noop_seconds(spark, df))
+        best = min(best, noop_seconds(df))
     rps = rows / best if best > 0 else 0.0
     return CandidateResult(backend, model, sql, rps)
 
@@ -82,7 +81,7 @@ def benchmark_all(
     rows = input_df.count()
     results: list[CandidateResult] = []
     for backend, model, sql in candidates:
-        r = _benchmark_one(spark, backend, model, sql, input_df, cols, rows, rounds)
+        r = _benchmark_one(backend, model, sql, input_df, cols, rows, rounds)
         if r is None:
             results.append(CandidateResult(backend, model, sql, 0.0))
         else:

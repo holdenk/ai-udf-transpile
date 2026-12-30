@@ -7,6 +7,82 @@ evidence for a direction, not a promise about your cluster.
 
 ## Unreleased
 
+### Whole-repo review: correctness fixes and less code (2026-12-30)
+
+A review of everything so far; about a thousand fewer lines. Cache keys change
+for UDFs that capture a tuple or `bytes`, and for nested UDFs with multi-line
+strings; their old rows are no longer used.
+
+**Spark 4.3 and Arrow.** Spark 4.3 turns
+`spark.sql.execution.pythonUDF.arrow.enabled` on by default. With pandas and
+pyarrow installed, plain `udf()` then makes Arrow UDFs, which Spark never
+offers to transpilers, so the plugin silently did nothing. `enable()` now
+warns; the tests, examples and docs turn the setting off.
+
+**Verification gate**
+- The gate judges the value that is served: after the cast to the declared
+  return type, with a Python `Decimal` rounded to the declared scale. Correct
+  rewrites are no longer rejected for that difference.
+- An `int` parameter called on a `double` or `decimal` column fails the query
+  on a value that is not a whole number, for SQL, Java and Rust rewrites. It
+  used to compute on the truncated value. Annotate the parameter `float` if
+  the column has fractions.
+- A UDF that changes its list or dict argument in place no longer changes what
+  the rewrite is tested on, which could verify a wrong rewrite.
+- A Python UDF that loops for too long fails verification after
+  `verifyQueryTimeoutSeconds` instead of hanging the worker (one long C call is
+  interrupted only when it returns), and `sys.exit()` no longer ends the worker.
+- The scan for `reflect` / `java_method` splits SQL the way Spark does. Escaped
+  quotes, raw literals, backticks, nested comments and hints could hide a call.
+  `IDENTIFIER(..)` is refused.
+- With `sampling` on, UDFs can be called with keyword arguments.
+
+**Keys and `enable()`**
+- Captured tuples and `bytes` are stored as such. They came back as lists and
+  strings, so a rewrite could be verified against the wrong function.
+- Captured enum members, NumPy scalars and named tuples are not plain literals:
+  those UDFs stay in Python, as do bound methods and functions that
+  rebind a name outside themselves (`global`, `nonlocal`).
+- A type name in a local annotation no longer stops a UDF from being transpiled.
+- `enable()` uses the `catalog` and `sqlitePath` set on the session unless you
+  pass them. A second `enable()` closes the previous catalog and moves the
+  inline worker to the new one.
+- `register_impl` accepts an `@udf`-decorated function and return types such as
+  `"long"` or `"decimal(10, 2)"`. When it fails, a rewrite awaiting approval or
+  a row a worker is processing is left as it was.
+- Prefill revisits files when `targets` changes and reports a parked rewrite as
+  in-flight, not failed. Files scanned by an earlier version are scanned again.
+
+**Catalog and review**
+- An approved rewrite that is checked again is no longer taken for a rejected
+  one. Approving a payload that was rejected before lifts that rejection.
+- A failed retry replaces the whole previous candidate, not parts of it.
+- Rejecting a rewrite that came from a review file retires it.
+- A rewrite replaced while its predecessor was being written back is still
+  published.
+- Several processes can open the same SQLite catalog at once.
+- `approve` shows the Java and CUDA of a GPU kernel row, and `model_stats` works
+  with a write-back table.
+
+**Backends and targets**
+- An error message from a CLI is no longer taken for a rewrite: it goes into the
+  row's error and the row is retried. With `backend=ensemble` the next backend
+  gets its turn, and the GPU kernel offer reaches all of them.
+- The bytecode backend declines comparing an integer with a non-constant double
+  (`2**53 + 1 == 2.0**53` was true) and `str + int`.
+- Java rewrites may declare a helper class first, and jars are no longer staged
+  in a `/tmp` directory shared between users.
+- The per-CLI backend classes are gone; `get_backend(name)` is unchanged.
+
+**Examples and benchmarks**
+- Scripts read only rows of the running Spark version, and report a Python
+  fallback when Spark drops a rewrite at plan time.
+- `bench_catalog.py` times Python on the same Parquet frame as Comet, and
+  aibench medians count repeats at or below the baseline. Earlier Comet
+  speedups and aibench medians are not comparable.
+- Removed `bench/tools/compare_standalone.py` (use `aibench summarize`) and five
+  aibench config keys that nothing read.
+
 ### Review: fixes from code review (2026-12-16)
 
 A parked row whose tests are stale for the current project (another project's

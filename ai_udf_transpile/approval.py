@@ -197,15 +197,18 @@ def approval_reasons(
     return reasons
 
 
-def row_approval_reasons(row: Any, spark: Any = None, *, origin: Optional[str] = None) -> list[str]:
-    """``approval_reasons`` for a CacheRow. ``origin`` overrides the row's (worker path)."""
+def row_approval_reasons(
+    row: Any, spark: Any = None, *, triggers: Optional[frozenset[str]] = None
+) -> list[str]:
+    """``approval_reasons`` for a CacheRow."""
     return approval_reasons(
         input_types=row.input_types,
         return_type=row.return_type,
         source_text=row.source_text,
         captures=row.captures,
-        origin=origin if origin is not None else row.origin,
+        origin=row.origin,
         spark=spark,
+        triggers=triggers,
     )
 
 

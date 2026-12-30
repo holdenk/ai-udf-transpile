@@ -32,8 +32,10 @@ UDF with an array return type.
 from __future__ import annotations
 
 import time
+from functools import partial
 
 import pytest
+from review_helpers import check_sql
 
 pytest.importorskip("pyspark")
 
@@ -46,7 +48,6 @@ from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
 from ai_udf_transpile.transpiler import get_catalog
 from ai_udf_transpile.types import return_spark_type
-from ai_udf_transpile.verify import hypothesis_check
 
 pytestmark = pytest.mark.spark
 
@@ -118,18 +119,7 @@ SCATTER_SAMPLES = [
 ]
 
 
-def _check(sql, spark, samples=None, party_on_strings=False):
-    return hypothesis_check(
-        source_text=canonical_source_from_func(scatter_to_seconds),
-        captures={},
-        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
-        input_types=["string", "string"],
-        return_type="array<string>",
-        spark=spark,
-        max_examples=20,
-        samples=samples,
-        party_on_strings=party_on_strings,
-    )
+_check = partial(check_sql, scatter_to_seconds, input_types=["string", "string"], return_type="array<string>")
 
 
 def test_array_return_type_accepted():
@@ -264,7 +254,6 @@ def _queue_scatter(catalog, spark):
     import ast
 
     from ai_udf_transpile.keys import (
-        canonical_source_from_func,
         closure_fingerprint,
         extract_captures,
         udf_key,

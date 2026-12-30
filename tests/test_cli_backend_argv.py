@@ -9,12 +9,17 @@ import pytest
 
 from ai_udf_transpile import conf
 from ai_udf_transpile.backends.base import BackendDecline, BackendError
-from ai_udf_transpile.backends.claude import ClaudeBackend
-from ai_udf_transpile.backends.cli import _parse_claude_json, _parse_coco_json, parse_sandbox
-from ai_udf_transpile.backends.coco import CocoBackend
-from ai_udf_transpile.backends.codex import CodexBackend
-from ai_udf_transpile.backends.cursor import CursorBackend
-from ai_udf_transpile.backends.pi import PiBackend
+from ai_udf_transpile.backends.cli import (
+    CLAUDE_SPEC,
+    COCO_SPEC,
+    CODEX_SPEC,
+    CURSOR_SPEC,
+    PI_SPEC,
+    CliBackend,
+    _parse_claude_json,
+    _parse_coco_json,
+    parse_sandbox,
+)
 from ai_udf_transpile.targets import KIND_CATALYST, KIND_JAVA_UDF
 
 
@@ -34,7 +39,7 @@ def test_coco_argv(tmp_path):
         (Path(kwargs["cwd"]) / "OUT.sql").write_text("_udf_param_0 + 1\n")
         return _Completed()
 
-    backend = CocoBackend(runner=runner)
+    backend = CliBackend(COCO_SPEC, runner=runner)
     prompt = tmp_path / "PROMPT.md"
     prompt.write_text("hello")
     argv = backend.build_argv(tmp_path, "hello")
@@ -50,7 +55,7 @@ def test_coco_argv(tmp_path):
 
 
 def test_cursor_argv(tmp_path):
-    backend = CursorBackend()
+    backend = CliBackend(CURSOR_SPEC)
     argv = backend.build_argv(tmp_path, "PROMPT TEXT")
     assert argv[0] == "agent"
     assert "-p" in argv
@@ -61,7 +66,7 @@ def test_cursor_argv(tmp_path):
 
 
 def test_pi_argv(tmp_path):
-    backend = PiBackend()
+    backend = CliBackend(PI_SPEC)
     argv = backend.build_argv(tmp_path, "PROMPT TEXT")
     assert argv == [
         "pi",
@@ -92,12 +97,12 @@ def test_cli_backend_closes_stdin(tmp_path):
         return _Completed()
 
     (tmp_path / "PROMPT.md").write_text("hello")
-    PiBackend(runner=runner).run(None, tmp_path)
+    CliBackend(PI_SPEC, runner=runner).run(None, tmp_path)
     assert seen["stdin"] == subprocess.DEVNULL
 
 
 def test_codex_argv(tmp_path):
-    backend = CodexBackend()
+    backend = CliBackend(CODEX_SPEC)
     argv = backend.build_argv(tmp_path, "PROMPT TEXT")
     assert argv[0] == "codex"
     assert "exec" in argv
@@ -109,7 +114,7 @@ def test_codex_argv(tmp_path):
 
 
 def test_claude_argv(tmp_path):
-    backend = ClaudeBackend()
+    backend = CliBackend(CLAUDE_SPEC)
     argv = backend.build_argv(tmp_path, "PROMPT TEXT")
     assert argv[0] == "claude"
     assert "-p" in argv
@@ -126,33 +131,33 @@ def test_claude_argv(tmp_path):
 
 def test_model_flag_appended_when_conf_set(tmp_path):
     conf.set_value(conf.MODEL_CURSOR, "gpt-x-1")
-    argv = CursorBackend().build_argv(tmp_path, "PROMPT TEXT")
+    argv = CliBackend(CURSOR_SPEC).build_argv(tmp_path, "PROMPT TEXT")
     assert argv[argv.index("--model") + 1] == "gpt-x-1"
     assert "PROMPT TEXT" in argv
 
 
 def test_model_flag_absent_by_default(tmp_path):
-    argv = CursorBackend().build_argv(tmp_path, "PROMPT TEXT")
+    argv = CliBackend(CURSOR_SPEC).build_argv(tmp_path, "PROMPT TEXT")
     assert "--model" not in argv
 
 
 def test_coco_model_flag(tmp_path):
     conf.set_value(conf.MODEL_COCO, "snow-intelligence-x")
-    argv = CocoBackend().build_argv(tmp_path, "PROMPT TEXT")
+    argv = CliBackend(COCO_SPEC).build_argv(tmp_path, "PROMPT TEXT")
     assert "-m" in argv
     assert argv[argv.index("-m") + 1] == "snow-intelligence-x"
 
 
 def test_pi_model_flag(tmp_path):
     conf.set_value(conf.MODEL_PI, "pi-foo")
-    argv = PiBackend().build_argv(tmp_path, "PROMPT TEXT")
+    argv = CliBackend(PI_SPEC).build_argv(tmp_path, "PROMPT TEXT")
     assert "--model" in argv
     assert argv[argv.index("--model") + 1] == "pi-foo"
 
 
 def test_codex_model_flag(tmp_path):
     conf.set_value(conf.MODEL_CODEX, "codex-foo")
-    argv = CodexBackend().build_argv(tmp_path, "PROMPT TEXT")
+    argv = CliBackend(CODEX_SPEC).build_argv(tmp_path, "PROMPT TEXT")
     assert "--model" in argv
     assert argv[argv.index("--model") + 1] == "codex-foo"
 
@@ -183,7 +188,7 @@ def test_claude_run_records_detected_model(tmp_path):
         (Path(kwargs["cwd"]) / "OUT.sql").write_text("_udf_param_0 + 1\n")
         return _Completed(stdout=payload)
 
-    backend = ClaudeBackend(runner=runner)
+    backend = CliBackend(CLAUDE_SPEC, runner=runner)
     result = backend.run(None, tmp_path)
     assert result.sql == "_udf_param_0 + 1"
     assert result.model == "claude-x"
@@ -195,13 +200,13 @@ def _sql_runner(argv, **kwargs):
 
 
 def test_cursor_run_records_unknown_model(tmp_path):
-    result = CursorBackend(runner=_sql_runner).run(None, tmp_path)
+    result = CliBackend(CURSOR_SPEC, runner=_sql_runner).run(None, tmp_path)
     assert result.sql == "_udf_param_0 + 1"
     assert result.model == "cursor-unknown"
 
 
 def test_coco_run_records_unknown_model(tmp_path):
-    result = CocoBackend(runner=_sql_runner).run(None, tmp_path)
+    result = CliBackend(COCO_SPEC, runner=_sql_runner).run(None, tmp_path)
     assert result.sql == "_udf_param_0 + 1"
     assert result.model == "coco-unknown"
 
@@ -240,7 +245,7 @@ def test_coco_run_records_detected_model(tmp_path):
         (Path(kwargs["cwd"]) / "OUT.sql").write_text("_udf_param_0 + 1\n")
         return _Completed(stdout=stdout)
 
-    result = CocoBackend(runner=runner).run(None, tmp_path)
+    result = CliBackend(COCO_SPEC, runner=runner).run(None, tmp_path)
     assert result.sql == "_udf_param_0 + 1"  # OUT.sql beats the JSON result text
     assert result.model == "glm-5.3"
 
@@ -260,7 +265,7 @@ def test_coco_run_records_auto_when_routing(tmp_path):
         (Path(kwargs["cwd"]) / "OUT.sql").write_text("_udf_param_0 + 1\n")
         return _Completed(stdout=stdout)
 
-    result = CocoBackend(runner=runner).run(None, tmp_path)
+    result = CliBackend(COCO_SPEC, runner=runner).run(None, tmp_path)
     assert result.model == "auto"
 
 
@@ -277,7 +282,7 @@ def test_coco_decline_carries_detected_model(tmp_path):
         return _Completed(stdout=stdout)
 
     with pytest.raises(BackendDecline) as excinfo:
-        CocoBackend(runner=runner).run(None, tmp_path)
+        CliBackend(COCO_SPEC, runner=runner).run(None, tmp_path)
     assert excinfo.value.model == "glm-5.3"
 
 
@@ -288,7 +293,7 @@ def test_claude_decline_carries_detected_model(tmp_path):
         return _Completed(stdout=payload)
 
     with pytest.raises(BackendDecline) as excinfo:
-        ClaudeBackend(runner=runner).run(None, tmp_path)
+        CliBackend(CLAUDE_SPEC, runner=runner).run(None, tmp_path)
     assert excinfo.value.model == "claude-x"
 
 
@@ -305,7 +310,7 @@ def test_coco_configured_model_beats_detected(tmp_path):
         (Path(kwargs["cwd"]) / "OUT.sql").write_text("_udf_param_0 + 1\n")
         return _Completed(stdout=stdout)
 
-    result = CocoBackend(runner=runner).run(None, tmp_path)
+    result = CliBackend(COCO_SPEC, runner=runner).run(None, tmp_path)
     assert result.model == "snow-intelligence-x"
 
 
@@ -318,17 +323,17 @@ def test_coco_no_result_record_is_an_error_not_a_decline(tmp_path):
         return _Completed(stdout=stdout)
 
     with pytest.raises(BackendError):
-        CocoBackend(runner=runner).run(None, tmp_path)
+        CliBackend(COCO_SPEC, runner=runner).run(None, tmp_path)
 
 
 def test_claude_run_records_unknown_model_without_json(tmp_path):
-    result = ClaudeBackend(runner=_sql_runner).run(None, tmp_path)
+    result = CliBackend(CLAUDE_SPEC, runner=_sql_runner).run(None, tmp_path)
     assert result.model == "claude-unknown"
 
 
 def test_run_records_configured_model(tmp_path):
     conf.set_value(conf.MODEL_CURSOR, "gpt-x-1")
-    result = CursorBackend(runner=_sql_runner).run(None, tmp_path)
+    result = CliBackend(CURSOR_SPEC, runner=_sql_runner).run(None, tmp_path)
     assert result.model == "gpt-x-1"
 
 

@@ -36,8 +36,9 @@ def _suffix(utype):
 
 
 def _load_rates(results, min_rows):
-    """(catalog dir, function, arm) -> net rows/s samples. Failed arms and coverage-only runs excluded."""
-    rate = defaultdict(list)
+    """(catalog dir, function, arm) -> net rows/s. Failed arms, coverage-only runs and arms whose
+    median is not above the baseline are excluded."""
+    net = defaultdict(list)  # net seconds per row
     for p in results:
         rs = [json.loads(line) for line in open(p)]
         failed = {
@@ -46,7 +47,7 @@ def _load_rates(results, min_rows):
             if r.get("status") in ("runtime_error", "timeout")
         }
         for r in rs:
-            if r.get("kind") != "timed" or not r.get("rows_per_s") or r.get("status") != "ok":
+            if r.get("kind") != "timed" or r.get("net_seconds") is None or r.get("status") != "ok":
                 continue
             if r["rows"] < min_rows or (r["bench"], r["function"], r["arm"]) in failed:
                 continue
@@ -54,8 +55,8 @@ def _load_rates(results, min_rows):
             cdir = (
                 os.path.realpath(os.path.join(BENCH, cdir)) if cdir else ""
             )  # relative to bench/, as in a run
-            rate[(cdir, r["function"], r["arm"])].append(r["rows_per_s"])
-    return rate
+            net[(cdir, r["function"], r["arm"])].append(r["net_seconds"] / r["rows"])
+    return {k: 1 / m for k, xs in net.items() if (m := st.median(xs)) > 0}
 
 
 def main(out_dir, catalogs, *results, min_rows=MIN_ROWS) -> int:
@@ -73,9 +74,8 @@ def main(out_dir, catalogs, *results, min_rows=MIN_ROWS) -> int:
         arm = next((a for a, k in ARM_KIND.items() if k == kind), None)
         have = {a.partition("@")[2] or "plain" for (d, n, a) in rate if (d, n) == (cdir, fn)}
         for ut in sorted(u for u in have if (cdir, fn, arm + _suffix(u)) in rate) or ["plain"]:
-            ps, ai_s = f"python{_suffix(ut)}", f"{arm}{_suffix(ut)}"
-            py = st.median(rate[(cdir, fn, ps)]) if rate.get((cdir, fn, ps)) else None
-            ai = st.median(rate[(cdir, fn, ai_s)]) if rate.get((cdir, fn, ai_s)) else None
+            py = rate.get((cdir, fn, f"python{_suffix(ut)}"))
+            ai = rate.get((cdir, fn, f"{arm}{_suffix(ut)}"))
             saved = (1 / py - 1 / ai) if (py and ai) else None
             be = (f["wall_s"] / saved) if (saved and saved > 0) else None
             rows.append(

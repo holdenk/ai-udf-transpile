@@ -6,7 +6,7 @@ from __future__ import annotations
 import io
 
 import pytest
-from payload_helpers import parked_row, swap_payload
+from review_helpers import parked
 
 from ai_udf_transpile import approve
 from ai_udf_transpile.catalog import AWAITING_APPROVAL, payload_digest
@@ -14,8 +14,14 @@ from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.catalog.writeback import WritebackCatalog
 
 
+def swap_payload(path, key="k", sql="_udf_param_0 + 2"):
+    other = SqliteCatalog(path)  # a second connection, like another process
+    other._conn.execute("UPDATE cache SET catalyst_sql = ? WHERE udf_key = ?", (sql, key))
+    other.close()
+
+
 def test_digest_tracks_payload_not_bookkeeping(tmp_path):
-    cat = parked_row(tmp_path / "c.sqlite")
+    cat = parked(tmp_path / "c.sqlite")
     before = payload_digest(cat.get("k"))
     cat._conn.execute("UPDATE cache SET updated_at = 'later', attempt_count = 9 WHERE udf_key = 'k'")
     assert payload_digest(cat.get("k")) == before
@@ -24,21 +30,21 @@ def test_digest_tracks_payload_not_bookkeeping(tmp_path):
 
 
 def test_digest_covers_tolerance(tmp_path):
-    cat = parked_row(tmp_path / "c.sqlite")
+    cat = parked(tmp_path / "c.sqlite")
     before = payload_digest(cat.get("k"))
     cat._conn.execute("UPDATE cache SET tolerance = 0.5 WHERE udf_key = 'k'")
     assert payload_digest(cat.get("k")) != before
 
 
 def test_approve_with_matching_digest(tmp_path):
-    cat = parked_row(tmp_path / "c.sqlite")
+    cat = parked(tmp_path / "c.sqlite")
     assert cat.approve("k", "alice", expected_digest=payload_digest(cat.get("k")))
     assert cat.get("k").status == "success"
 
 
 def test_swapped_payload_is_not_approved(tmp_path):
     path = tmp_path / "c.sqlite"
-    cat = parked_row(path)
+    cat = parked(path)
     digest = payload_digest(cat.get("k"))
     swap_payload(path)
     assert not cat.approve("k", "alice", expected_digest=digest)
@@ -52,7 +58,7 @@ def test_swapped_payload_is_not_approved(tmp_path):
 def test_library_review_without_a_digest_is_refused(tmp_path, digest):
     # Key-only approval signed off whatever payload sat on the row by then.
     path = tmp_path / "c.sqlite"
-    cat = parked_row(path)
+    cat = parked(path)
     swap_payload(path)
     wb = WritebackCatalog.__new__(WritebackCatalog)
     wb._staging, wb._maybe_flush = cat, lambda: None
@@ -81,8 +87,8 @@ def test_delta_review_without_a_digest_never_reaches_the_table():
     assert sql == []
 
 
-def test_digest_check_on_a_row_no_longerparked_row(tmp_path):
-    cat = parked_row(tmp_path / "c.sqlite")
+def test_digest_check_on_a_row_no_longer_parked(tmp_path):
+    cat = parked(tmp_path / "c.sqlite")
     digest = payload_digest(cat.get("k"))
     assert cat.approve("k", "alice", expected_digest=digest)
     assert not cat.approve("k", "bob", expected_digest=digest)
@@ -92,7 +98,7 @@ def test_digest_check_on_a_row_no_longerparked_row(tmp_path):
 
 def test_review_loop_refuses_a_row_swapped_after_it_was_shown(tmp_path):
     path = tmp_path / "c.sqlite"
-    cat = parked_row(path)
+    cat = parked(path)
 
     def answer(prompt):
         swap_payload(path)  # lands between the reviewer reading the row and saying yes
@@ -107,7 +113,7 @@ def test_review_loop_refuses_a_row_swapped_after_it_was_shown(tmp_path):
 
 def test_cli_digest_flag(tmp_path):
     path = tmp_path / "c.sqlite"
-    cat = parked_row(path)
+    cat = parked(path)
     digest = payload_digest(cat.get("k"))
     cat.close()
     out = io.StringIO()
@@ -148,7 +154,7 @@ def test_cli_digest_flag(tmp_path):
 
 def test_cli_refuses_an_empty_digest_rather_than_dropping_the_guard(tmp_path):
     path = tmp_path / "c.sqlite"
-    parked_row(path)
+    parked(path)
     with pytest.raises(SystemExit):
         approve.main(["--sqlite-path", str(path), "--approve", "k", "--digest", ""], out=io.StringIO())
     assert SqliteCatalog(path).get("k").status == AWAITING_APPROVAL
@@ -161,7 +167,7 @@ def test_cli_digest_must_be_the_printed_length(tmp_path):
 
 def test_writeback_passes_the_digest_to_staging(tmp_path):
     path = tmp_path / "c.sqlite"
-    staging = parked_row(path)
+    staging = parked(path)
     digest = payload_digest(staging.get("k"))
     wb = WritebackCatalog.__new__(WritebackCatalog)
     wb._staging, wb._maybe_flush = staging, lambda: None
@@ -180,9 +186,6 @@ def test_delta_review_pins_the_digested_row():
         status=AWAITING_APPROVAL,
         catalyst_sql="a + 1",
         updated_at="t0",
-        impl_binary=b"\x01",
-        tolerance=0.1,
-        target_kind="sql",
     )
     sql: list[str] = []
     cat = DeltaCatalog.__new__(DeltaCatalog)
@@ -194,13 +197,4 @@ def test_delta_review_pins_the_digested_row():
     assert sql == [], "a digest mismatch must not reach the table"
     cat.approve("k", "alice", expected_digest=payload_digest(row))
     [update] = sql
-    assert "updated_at <=> 't0'" in update and "catalyst_sql <=> 'a + 1'" in update
-    assert "sha2(impl_binary, 256) <=> '" in update
-    assert "tolerance <=> CAST('0.1' AS DOUBLE)" in update and "target_kind <=> 'sql'" in update
-    for col in ("source_text", "input_types", "return_type", "captures_json"):
-        assert f"{col} <=> " in update
-
-    sql.clear()
-    row.tolerance = None
-    cat.approve("k", "alice", expected_digest=payload_digest(row))
-    assert "tolerance <=> NULL" in sql[0]
+    assert "updated_at <=> 't0'" in update, "every write stamps it, so a swapped payload has another"

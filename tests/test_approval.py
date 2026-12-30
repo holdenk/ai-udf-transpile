@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 
 import pytest
+from review_helpers import pending, run
 
 from ai_udf_transpile import approve, conf
 from ai_udf_transpile.approval import (
@@ -13,41 +14,13 @@ from ai_udf_transpile.approval import (
     network_modules_used,
     parse_triggers,
 )
-from ai_udf_transpile.backends.fake import FakeBackend, greet, kms_encrypt, plus_one
-from ai_udf_transpile.catalog import AWAITING_APPROVAL, HIT, WAIT, payload_digest
+from ai_udf_transpile.backends.fake import kms_encrypt, plus_one
+from ai_udf_transpile.catalog import AWAITING_APPROVAL, HIT, WAIT, CacheRow, payload_digest
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.catalog.writeback import WritebackCatalog
 from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.targets import TranspileResult
 from ai_udf_transpile.worker import process_row
-
-
-@pytest.fixture(autouse=True)
-def _reset_conf():
-    conf.reset_runtime()
-    yield
-    conf.reset_runtime()
-
-
-def _pending(cat, key, func, input_types, return_type):
-    cat.insert_pending(
-        udf_key=key,
-        source_text=canonical_source_from_func(func),
-        param_names=[f"p{i}" for i in range(len(input_types))],
-        input_types=input_types,
-        input_categories=["string" if t == "string" else "numeric" for t in input_types],
-        return_type=return_type,
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
-
-
-def _run(cat, key, backend=None):
-    assert cat.claim(key, "fake")
-    process_row(cat, cat.get(key), backend or FakeBackend(), spark=None, verify_fn=lambda **k: (True, None))
-    return cat.get(key)
-
 
 # -- policy ----------------------------------------------------------------
 
@@ -116,8 +89,8 @@ def test_conf_default_is_off():
 def test_worker_parks_string_udf_and_approve_serves_it(tmp_path):
     conf.set_value(conf.REQUIRE_APPROVAL, "string")
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat, "k", greet, ["string"], "string")
-    row = _run(cat, "k")
+    pending(cat)
+    row = run(cat)
     assert row.status == AWAITING_APPROVAL
     assert row.catalyst_sql  # the rewrite is kept for the reviewer
     assert cat.lookup("k")[0] == WAIT
@@ -141,15 +114,15 @@ def test_worker_parks_string_udf_and_approve_serves_it(tmp_path):
 def test_worker_does_not_park_ungated_types(tmp_path):
     conf.set_value(conf.REQUIRE_APPROVAL, "string,network")
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat, "k", plus_one, ["bigint"], "bigint")
-    assert _run(cat, "k").status == "success"
+    pending(cat, func=plus_one)
+    assert run(cat).status == "success"
 
 
 def test_reject_fails_with_reason_and_keeps_candidate(tmp_path):
     conf.set_value(conf.REQUIRE_APPROVAL, "all")
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat, "k", plus_one, ["bigint"], "bigint")
-    _run(cat, "k")
+    pending(cat, func=plus_one)
+    run(cat)
     assert cat.reject("k", "bob", "off by one on negatives", expected_digest=payload_digest(cat.get("k")))
     row = cat.get("k")
     assert row.status == "failed"
@@ -162,8 +135,8 @@ def test_reject_fails_with_reason_and_keeps_candidate(tmp_path):
 def test_new_payload_clears_review(tmp_path):
     conf.set_value(conf.REQUIRE_APPROVAL, "all")
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat, "k", plus_one, ["bigint"], "bigint")
-    _run(cat, "k")
+    pending(cat, func=plus_one)
+    run(cat)
     cat.approve("k", "alice", expected_digest=payload_digest(cat.get("k")))
     cat.mark_success("k", TranspileResult(kind="catalyst", sql="1 + _udf_param_0"), "fake")
     row = cat.get("k")
@@ -174,8 +147,8 @@ def test_new_payload_clears_review(tmp_path):
 
 def test_turning_approval_on_parks_existing_unreviewed_success(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat, "k", greet, ["string"], "string")
-    assert _run(cat, "k").status == "success"
+    pending(cat)
+    assert run(cat).status == "success"
     assert cat.lookup("k")[0] == HIT
     conf.set_value(conf.REQUIRE_APPROVAL, "string")
     assert cat.lookup("k")[0] == WAIT
@@ -187,7 +160,7 @@ def test_turning_approval_on_parks_existing_unreviewed_success(tmp_path):
 def test_human_rows_are_never_parked(tmp_path):
     conf.set_value(conf.REQUIRE_APPROVAL, "all")
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat, "k", greet, ["string"], "string")
+    pending(cat)
     cat.mark_success("k", TranspileResult(kind="catalyst", sql="concat('hi ', _udf_param_0)"), "human")
     assert cat.lookup("k")[0] == HIT
 
@@ -222,8 +195,8 @@ def _bare_writeback(staging, remote):
 
 def test_writeback_unreviewed_remote_is_parked_locally(tmp_path):
     writer = SqliteCatalog(tmp_path / "w.sqlite")
-    _pending(writer, "k", greet, ["string"], "string")
-    remote = _run(writer, "k")  # writer runs without requireApproval
+    pending(writer)
+    remote = run(writer)  # writer runs without requireApproval
     assert remote.status == "success" and remote.reviewed_at is None
 
     conf.set_value(conf.REQUIRE_APPROVAL, "string")
@@ -240,8 +213,8 @@ def test_writeback_unreviewed_remote_is_parked_locally(tmp_path):
 def test_writeback_reviewed_remote_is_served(tmp_path):
     writer = SqliteCatalog(tmp_path / "w.sqlite")
     conf.set_value(conf.REQUIRE_APPROVAL, "string")
-    _pending(writer, "k", greet, ["string"], "string")
-    _run(writer, "k")
+    pending(writer)
+    run(writer)
     writer.approve("k", "alice", expected_digest=payload_digest(writer.get("k")))
     remote = writer.get("k")
     blind = _bare_writeback(SqliteCatalog(tmp_path / "b.sqlite"), remote)
@@ -259,7 +232,7 @@ def test_writeback_remote_exempt_origin_is_not_trusted(tmp_path, origin):
     # Anyone who can append to the shared table can write origin='human':
     # only a row registered here earns the exemption.
     writer = SqliteCatalog(tmp_path / "w.sqlite")
-    _pending(writer, "k", greet, ["string"], "string")
+    pending(writer)
     writer.mark_success("k", TranspileResult(kind="catalyst", sql="concat('hi ', _udf_param_0)"), origin)
     remote = writer.get("k")
     conf.set_value(conf.REQUIRE_APPROVAL, "all")
@@ -278,8 +251,8 @@ def test_writeback_remote_exempt_origin_is_not_trusted(tmp_path, origin):
 def test_writeback_local_rejection_beats_remote_approval(tmp_path):
     # Reader parks an unreviewed shared rewrite and rejects it.
     writer = SqliteCatalog(tmp_path / "w.sqlite")
-    _pending(writer, "k", greet, ["string"], "string")
-    unreviewed = _run(writer, "k")
+    pending(writer)
+    unreviewed = run(writer)
     conf.set_value(conf.REQUIRE_APPROVAL, "string")
     reader = _bare_writeback(SqliteCatalog(tmp_path / "r.sqlite"), unreviewed)
     assert reader.lookup("k")[0] == WAIT
@@ -316,8 +289,8 @@ class _SqlBackend:
 @pytest.mark.parametrize("retry_verifies", [False, True])
 def test_writeback_local_rejection_outlives_a_retry(tmp_path, retry_verifies):
     writer = SqliteCatalog(tmp_path / "w.sqlite")
-    _pending(writer, "k", greet, ["string"], "string")
-    unreviewed = _run(writer, "k")
+    pending(writer)
+    unreviewed = run(writer)
     conf.set_value(conf.REQUIRE_APPROVAL, "string")
     reader = _bare_writeback(SqliteCatalog(tmp_path / "r.sqlite"), unreviewed)
     assert reader.lookup("k")[0] == WAIT
@@ -346,6 +319,25 @@ def test_writeback_local_rejection_outlives_a_retry(tmp_path, retry_verifies):
     assert row.catalyst_sql == "'hi ' || _udf_param_0"
 
 
+@pytest.mark.parametrize("rejected_first", [False, True])
+def test_an_approved_row_that_is_checked_again_is_not_a_rejected_one(tmp_path, rejected_first):
+    conf.set_value(conf.REQUIRE_APPROVAL, "string")
+    conf.set_value(conf.TOLERANCE, "0.1")
+    local = SqliteCatalog(tmp_path / "c.sqlite")
+    pending(local)
+    run(local)
+    if rejected_first:
+        assert local.reject("k", "alice", expected_digest=payload_digest(local.get("k")))
+        local._conn.execute("UPDATE cache SET status = 'pending' WHERE udf_key = 'k'")
+        run(local)
+    assert local.approve("k", "alice", expected_digest=payload_digest(local.get("k")))
+    wb = _bare_writeback(local, local.get("k"))
+    conf.set_value(conf.TOLERANCE, "0")
+    assert wb.lookup("k")[0] == WAIT, "checked at a looser tolerance than this session's"
+    conf.set_value(conf.TOLERANCE, "0.1")
+    assert wb.lookup("k")[0] == HIT, "the shared copy is the payload alice approved"
+
+
 # -- the review script -------------------------------------------------------
 
 
@@ -356,8 +348,8 @@ def _parked(tmp_path, n=2):
     keys = []
     for i in range(n):
         key = f"{i}abc{i}"
-        _pending(cat, key, greet, ["string"], "string")
-        _run(cat, key)
+        pending(cat, key)
+        run(cat, key)
         keys.append(key)
     cat.close()
     return str(path), keys
@@ -497,8 +489,6 @@ def test_browse_empty(tmp_path):
 
 def test_describe_shows_a_rust_rewrite():
     """A parked Rust row is native code: the reviewer must see its source, not an empty SQL rewrite."""
-    from ai_udf_transpile.catalog import CacheRow
-
     rs = "pub fn udf(x: Option<i64>) -> Result<Option<i64>, String> { Ok(x.map(|v| v + 1)) }"
     row = CacheRow(
         udf_key="k",
@@ -513,3 +503,11 @@ def test_describe_shows_a_rust_rewrite():
     text = approve.describe(row)
     assert "rust row function" in text and "Ok(x.map(|v| v + 1))" in text
     assert "catalyst sql" not in text
+
+
+def test_describe_shows_the_java_and_the_kernel_of_a_gpu_rewrite():
+    row = CacheRow(
+        udf_key="k", target_kind="gpu_kernel", impl_class="J", impl_source="class J {}", impl_entry="CUDA {}"
+    )
+    text = approve.describe(row)
+    assert "gpu_kernel, class J" in text and "class J {}" in text and "CUDA {}" in text

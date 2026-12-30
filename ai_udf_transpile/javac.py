@@ -28,6 +28,7 @@ from typing import Any, Optional, Sequence
 logger = logging.getLogger(__name__)
 
 _CLASS_RE = re.compile(r"\bclass\s+([A-Za-z_][\w.]*)")
+_PUBLIC_CLASS_RE = re.compile(r"\bpublic\s+(?:final\s+)?class\s+([A-Za-z_]\w*)")
 _PACKAGE_RE = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.MULTILINE)
 _UDF_IFACE_PREFIX = "org.apache.spark.sql.api.java.UDF"
 
@@ -38,33 +39,41 @@ class JavaCompileError(Exception):
     """Java source could not be compiled into a UDF class."""
 
 
-# Comments and literals, where a class name is text rather than a reference.
-# (verify._JAVA_SKIP is the same lexer; it is duplicated here so javac does
-# not import the verifier.)
-_JAVA_TEXT = re.compile(
-    r"//[^\n\r]*"
-    r"|/\*.*?\*/"
-    r'|"""(?:[^"\\]|\\.|"(?!""))*"""'
-    r'|"(?:[^"\\\n]|\\.)*"'
-    r"|'(?:[^'\\\n]|\\.)*'",
+# Comments and literals, where a class or API name is text, not a reference.
+# Leftmost match wins, so a string starting before a `//` or `/*` inside it
+# consumes it: comment syntax inside a literal is never treated as a comment,
+# and a real call cannot hide behind `"http://..."` on the same line.
+# Line comments end at CR too: javac treats \r as a line terminator.
+_JAVA_SKIP = re.compile(
+    r"//[^\n\r]*"  # line comment
+    r"|/\*.*?\*/"  # block comment
+    r'|"""(?:[^"\\]|\\.|"(?!""))*"""'  # text block
+    r'|"(?:[^"\\\n]|\\.)*"'  # string literal
+    r"|'(?:[^'\\\n]|\\.)*'",  # char literal
     re.DOTALL,
 )
 
 
-def _code_only(source: str) -> str:
-    """The source with comments and literals blanked (newlines kept), so a
+def blank_text(text: str) -> str:
+    """``text`` as spaces, keeping newlines (offsets and line structure survive)."""
+    return re.sub(r"[^\n]", " ", text)
+
+
+def java_code_only(source: str) -> str:
+    """The source with comments and literals blanked, so a
     `// This class implements ...` comment is not read as a declaration."""
-    return _JAVA_TEXT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), source)
+    return _JAVA_SKIP.sub(lambda m: blank_text(m.group()), source)
 
 
 def _declares(source: str, simple: str) -> bool:
-    return re.search(rf"\bclass\s+{re.escape(simple)}(?![\w$])", _code_only(source)) is not None
+    return re.search(rf"\bclass\s+{re.escape(simple)}(?![\w$])", java_code_only(source)) is not None
 
 
 def extract_java_class(source: str) -> Optional[str]:
-    code = _code_only(source)
+    """The public class, or the first one declared when none is public."""
+    code = java_code_only(source)
     pkg_match = _PACKAGE_RE.search(code)
-    class_match = _CLASS_RE.search(code)
+    class_match = _PUBLIC_CLASS_RE.search(code) or _CLASS_RE.search(code)
     if not class_match:
         return None
     simple = class_match.group(1)
@@ -109,6 +118,7 @@ def _compile_jdk(spark: Any, java_source: str, class_name: str, extra_classpath:
         raise JavaCompileError("no system Java compiler (driver is not a JDK)")
     pkg, _, simple = class_name.rpartition(".")
     tmpdir = tempfile.mkdtemp(prefix="ai_udf_javac_")
+    file_manager = compiler.getStandardFileManager(None, None, None)
     try:
         src_dir = os.path.join(tmpdir, "src", *pkg.split(".")) if pkg else os.path.join(tmpdir, "src")
         out_dir = os.path.join(tmpdir, "classes")
@@ -117,7 +127,6 @@ def _compile_jdk(spark: Any, java_source: str, class_name: str, extra_classpath:
         src_file = os.path.join(src_dir, f"{simple}.java")
         with open(src_file, "w", encoding="utf-8") as handle:
             handle.write(java_source)
-        file_manager = compiler.getStandardFileManager(None, None, None)
         units = file_manager.getJavaFileObjectsFromStrings(jvm.java.util.Collections.singletonList(src_file))
         base = str(jvm.java.lang.System.getProperty("java.class.path"))
         classpath = os.pathsep.join([base, *extra_classpath])
@@ -140,6 +149,7 @@ def _compile_jdk(spark: Any, java_source: str, class_name: str, extra_classpath:
             raise JavaCompileError(f"javac produced no classes for {class_name}")
         return _jar_entries(entries)
     finally:
+        file_manager.close()  # or every classpath jar stays open until a GC
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -168,8 +178,8 @@ def _resolve_class(java_source: str, class_name: Optional[str]) -> Optional[tupl
     """(package, declared simple name, content-addressed simple name).
 
     An explicitly supplied name wins when the source declares it (bare, or
-    already carrying this source's suffix); otherwise the first declaration
-    in the code (comments and literals excluded) is the class.
+    already carrying this source's suffix); otherwise it is
+    the class `extract_java_class` finds.
     """
     suffix = "_" + hashlib.sha256(java_source.encode("utf-8")).hexdigest()[:16]
     declared = extract_java_class(java_source)
@@ -208,7 +218,7 @@ def _rename_class(java_source: str, old_simple: str, new_simple: str) -> str:
     word = re.compile(rf"(?<![\w$]){re.escape(old_simple)}(?![\w$])")
     out: list[str] = []
     last = 0
-    for text in _JAVA_TEXT.finditer(java_source):
+    for text in _JAVA_SKIP.finditer(java_source):
         out.append(word.sub(new_simple, java_source[last : text.start()]))
         out.append(text.group(0))
         last = text.end()
@@ -237,20 +247,6 @@ def compile_java(spark: Any, java_source: str, class_name: Optional[str] = None)
     except JavaCompileError as exc:
         logger.info("JDK compile unavailable (%s); falling back to janino", exc)
     return CompiledJava(_compile_janino(spark, source), unique, janino=True)
-
-
-def _stage_jar(name: str, jar_bytes: bytes) -> str:
-    root = os.path.join(tempfile.gettempdir(), "ai_udf_transpile_jars")
-    os.makedirs(root, exist_ok=True)
-    path = os.path.join(root, f"{name}.jar")
-    existing = None
-    if os.path.exists(path):
-        with open(path, "rb") as handle:
-            existing = handle.read()
-    if existing != jar_bytes:
-        with open(path, "wb") as handle:
-            handle.write(jar_bytes)
-    return path
 
 
 def _add_artifact(spark: Any, name: str, jar_path: str) -> None:
@@ -321,8 +317,11 @@ def register_java_udf(
     ``janino=None`` auto-detects: standard ``registerJavaFunction`` first, raw
     UDFN bypass when the class carries no generic signature (Janino output).
     """
-    jar_path = _stage_jar(name, jar_bytes)
-    _add_artifact(spark, name, jar_path)
+    with tempfile.TemporaryDirectory(prefix="ai_udf_jar_") as tmp:
+        jar_path = os.path.join(tmp, f"{name}.jar")
+        with open(jar_path, "wb") as handle:
+            handle.write(jar_bytes)
+        _add_artifact(spark, name, jar_path)  # Spark keeps its own copy
     if janino is not True:
         try:
             spark.udf.registerJavaFunction(name, class_name, return_type)

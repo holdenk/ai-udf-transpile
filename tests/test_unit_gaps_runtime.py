@@ -2,16 +2,16 @@
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
 import types
 
 import pytest
+from review_helpers import pending
 
 import ai_udf_transpile.worker as worker_mod
 from ai_udf_transpile import (
-    _ansi_on,
     _default_sqlite_path,
-    _function_ast,
     _public_params,
     conf,
     enable,
@@ -29,46 +29,30 @@ from ai_udf_transpile.catalog import (
 )
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.catalog.writeback import WritebackCatalog
-from ai_udf_transpile.javac import JavaCompileError, _stage_jar, compile_java, unique_class_name
-from ai_udf_transpile.keys import canonical_source_from_func
+from ai_udf_transpile.javac import JavaCompileError, compile_java, unique_class_name
+from ai_udf_transpile.keys import def_statement
 from ai_udf_transpile.targets import TranspileResult
 from ai_udf_transpile.transpiler import get_session, set_catalog
 from ai_udf_transpile.verify import (
     VerifyFailed,
     _copy_defining_module_imports,
     _hydrate_captures,
-    _quote_closes,
-    _smoke_test_reconstruction,
     _spark_type,
     _strategy_for,
     _within_tolerance,
     collect_imported_module_names,
     hypothesis_check,
+    smoke_test_reconstruction,
 )
 from ai_udf_transpile.worker import (
     _reported_model,
     inline_thread_alive,
     main,
-    maybe_start_inline,
     poll_once,
     process_row,
+    start_inline,
     stop_inline,
 )
-
-
-def _pending(cat: SqliteCatalog, key: str = "k", func=plus_one) -> None:
-    cat.insert_pending(
-        udf_key=key,
-        source_text=canonical_source_from_func(func),
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
-
 
 # -- worker.py -----------------------------------------------------------
 
@@ -83,7 +67,7 @@ def test_reported_model_swallows_exception():
 
 def test_process_row_human_origin_reuses_existing_candidate(tmp_path, monkeypatch):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat)
+    pending(cat, func=plus_one)
     assert cat.claim("k", "human")
     cat.mark_success(
         "k", TranspileResult(kind="catalyst", sql="_udf_param_0 + 1"), origin="human", hypothesis_passed=True
@@ -106,7 +90,7 @@ def test_process_row_human_origin_reuses_existing_candidate(tmp_path, monkeypatc
 
 def test_process_row_rejects_forbidden_rewrite(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat)
+    pending(cat, func=plus_one)
     assert cat.claim("k", "coco")
 
     class _ForbiddenBackend:
@@ -123,7 +107,7 @@ def test_process_row_rejects_forbidden_rewrite(tmp_path):
 
 def test_process_row_swallows_samples_for_failure(tmp_path, monkeypatch):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat)
+    pending(cat, func=plus_one)
     assert cat.claim("k", "fake")
     monkeypatch.setattr(cat, "samples_for", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     process_row(cat, cat.get("k"), FakeBackend(), spark=None, verify_fn=lambda **k: (True, None))
@@ -136,7 +120,7 @@ class _WeakrefableDummySpark:
 
 def test_process_row_pins_session_when_given_one(tmp_path, monkeypatch):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat)
+    pending(cat, func=plus_one)
     assert cat.claim("k", "fake")
     dummy_spark = _WeakrefableDummySpark()
     monkeypatch.setattr(worker_mod, "smoke_test_reconstruction", lambda *a, **k: None)
@@ -146,7 +130,7 @@ def test_process_row_pins_session_when_given_one(tmp_path, monkeypatch):
 
 def test_process_row_decline_mark_failed_failure_is_logged(tmp_path, monkeypatch, caplog):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat, func=always_decline)
+    pending(cat, func=always_decline)
     assert cat.claim("k", "coco")
     monkeypatch.setattr(cat, "mark_failed", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db gone")))
     with caplog.at_level(logging.ERROR):
@@ -156,7 +140,7 @@ def test_process_row_decline_mark_failed_failure_is_logged(tmp_path, monkeypatch
 
 def test_process_row_generic_exception_mark_failed_failure_is_logged(tmp_path, monkeypatch, caplog):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat)
+    pending(cat, func=plus_one)
     assert cat.claim("k", "coco")
 
     class _ExplodingBackend:
@@ -175,19 +159,19 @@ def test_process_row_generic_exception_mark_failed_failure_is_logged(tmp_path, m
 
 def test_poll_once_claim_race_returns_false(tmp_path, monkeypatch):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat)
+    pending(cat, func=plus_one)
     monkeypatch.setattr(cat, "claim", lambda *a, **k: False)
     assert poll_once(cat, FakeBackend(), spark=None, verify_fn=lambda **k: (True, None)) is False
 
 
-def test_maybe_start_inline_noop_when_already_running(tmp_path):
+def test_start_inline_replaces_a_running_worker(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
     try:
-        maybe_start_inline(None, cat)
+        start_inline(None, cat)
         assert inline_thread_alive()
         first = worker_mod._thread
-        maybe_start_inline(None, cat)
-        assert worker_mod._thread is first
+        start_inline(None, cat)
+        assert worker_mod._thread is not first and inline_thread_alive()
     finally:
         stop_inline()
 
@@ -230,14 +214,6 @@ def test_compile_java_falls_back_to_janino_when_jdk_unavailable(monkeypatch):
     assert compiled.class_name.startswith("Foo_")
 
 
-def test_stage_jar_rewrites_when_content_changes():
-    path1 = _stage_jar("ai_udf_transpile_test_stage_jar", b"one")
-    assert open(path1, "rb").read() == b"one"
-    path2 = _stage_jar("ai_udf_transpile_test_stage_jar", b"two")
-    assert path1 == path2
-    assert open(path2, "rb").read() == b"two"
-
-
 @pytest.mark.spark
 def test_compile_and_register_java_udf_real_jdk(spark):
     from ai_udf_transpile.javac import register_java_udf, verify_function_name
@@ -270,9 +246,9 @@ def test_compile_and_register_java_udf_real_jdk(spark):
 # -- ai_udf_transpile/__init__.py ------------------------------------------
 
 
-def test_function_ast_rejects_lambda():
+def test_def_statement_rejects_lambda():
     with pytest.raises(ValueError, match="def statement"):
-        _function_ast(lambda x: x)
+        def_statement(lambda x: x)
 
 
 def test_public_params_strips_self_for_bound_method():
@@ -281,7 +257,7 @@ def test_public_params_strips_self_for_bound_method():
             return x + y
 
     c = _C()
-    fa = _function_ast(c.f)
+    fa = def_statement(c.f)
     assert _public_params(c.f, fa) == ["x", "y"]
 
 
@@ -301,11 +277,11 @@ def test_default_sqlite_path_swallows_conf_exception():
     assert _default_sqlite_path(spark) == "/tmp/ai_udf_transpile.sqlite"
 
 
-def test_ansi_on_swallows_exception():
+def test_ansi_enabled_swallows_exception():
     spark = types.SimpleNamespace(
         conf=types.SimpleNamespace(get=lambda *a: (_ for _ in ()).throw(RuntimeError()))
     )
-    assert _ansi_on(spark) is False
+    assert conf.ansi_enabled(spark) is False
 
 
 def test_shutdown_tolerates_catalog_close_failure():
@@ -426,6 +402,49 @@ def test_enable_tolerates_conf_set_and_get_failures(spark, sqlite_path, monkeypa
     enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
 
 
+@pytest.mark.spark
+def test_enable_keeps_the_sessions_catalog_and_worker_conf(spark, sqlite_path):
+    spark.conf.set(conf.SQLITE_PATH, sqlite_path)
+    assert enable(spark, inline_worker=False).path == sqlite_path
+    shutdown()
+    assert conf.get_bool(conf.INLINE_WORKER, spark), "inline_worker=False is for that enable() only"
+    spark.conf.set(conf.CATALOG, "delta")
+    with pytest.raises(RuntimeError, match="Delta"):
+        enable(spark, inline_worker=False)
+
+
+@pytest.mark.spark
+def test_second_enable_leaves_a_busy_workers_catalog_open(spark, tmp_path, monkeypatch):
+    first = enable(spark, sqlite_path=str(tmp_path / "a.sqlite"), backend="fake", inline_worker=False)
+    monkeypatch.setattr("ai_udf_transpile.worker.inline_thread_alive", lambda: True)
+    enable(spark, sqlite_path=str(tmp_path / "b.sqlite"), backend="fake", inline_worker=False)
+    assert first.list_rows() == []
+    first.close()
+
+
+@pytest.mark.spark
+def test_second_enable_moves_the_worker_to_the_new_catalog(spark, tmp_path):
+    first = enable(spark, sqlite_path=str(tmp_path / "a.sqlite"), backend="fake", inline_worker=True)
+    old_worker = worker_mod._thread
+    enable(spark, sqlite_path=str(tmp_path / "b.sqlite"), backend="fake", inline_worker=True)
+    assert inline_thread_alive() and not old_worker.is_alive()
+    with pytest.raises(sqlite3.ProgrammingError):
+        first.count()
+
+
+@pytest.mark.spark
+@pytest.mark.parametrize("arrow, installed", [("true", True), ("true", False), ("false", True)])
+def test_enable_warns_when_udf_makes_arrow_udfs(spark, sqlite_path, monkeypatch, caplog, arrow, installed):
+    monkeypatch.setattr("ai_udf_transpile.find_spec", lambda name: installed or None)
+    spark.conf.set(conf.ARROW_UDFS, arrow)
+    try:
+        enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
+        assert spark.conf.get(conf.ARROW_UDFS) == arrow
+    finally:
+        spark.conf.set(conf.ARROW_UDFS, "false")
+    assert (conf.ARROW_UDFS in caplog.text) == (arrow == "true" and installed)
+
+
 # -- catalog/__init__.py ---------------------------------------------------
 
 
@@ -470,32 +489,13 @@ def test_open_catalog_delta_requires_spark():
 
 def test_lookup_falls_through_on_unknown_status(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat)
+    pending(cat, func=plus_one)
     cat._conn.execute("UPDATE cache SET status = 'weird' WHERE udf_key = 'k'")
     from ai_udf_transpile.catalog import WAIT
 
     kind, row = cat.lookup("k")
     assert kind == WAIT
     assert row is not None and row.status == "weird"
-
-
-class _FailingOnClaimConnection(sqlite3.Connection):
-    def execute(self, sql, *args, **kwargs):
-        if "SET status = 'running'" in sql:
-            raise sqlite3.OperationalError("boom")
-        return super().execute(sql, *args, **kwargs)
-
-
-def test_claim_rolls_back_on_sql_error(tmp_path):
-    cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat)
-    cat._conn.close()
-    cat._conn = sqlite3.connect(
-        cat.path, factory=_FailingOnClaimConnection, check_same_thread=False, isolation_level=None
-    )
-    cat._conn.row_factory = sqlite3.Row
-    with pytest.raises(sqlite3.OperationalError):
-        cat.claim("k", "fake")
 
 
 def test_upsert_success_requires_known_types(tmp_path):
@@ -519,14 +519,14 @@ def test_upsert_success_requires_known_types(tmp_path):
 
 def test_mark_written_back_empty_list_is_noop(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat)
+    pending(cat, func=plus_one)
     cat.mark_written_back([])
     assert cat.get("k").written_back_at is None
 
 
 def test_record_samples_round_trips_through_samples_for(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(cat)
+    pending(cat, func=plus_one)
     cat.record_samples("k", [[1], [2]])
     assert sorted(cat.samples_for("k")) == [[1], [2]]
 
@@ -542,7 +542,7 @@ def test_writeback_catalog_rejects_bad_format(tmp_path):
 
 def test_writeback_catalog_delegates_when_table_unavailable(tmp_path):
     staging = SqliteCatalog(tmp_path / "c.sqlite")
-    _pending(staging)
+    pending(staging, func=plus_one)
     bad_spark = types.SimpleNamespace(sql=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no table")))
     wb = WritebackCatalog(staging, bad_spark, "tbl", "parquet", 1)
     assert wb.get("missing") is None  # local miss + _remote_success short-circuits on _available=False
@@ -570,11 +570,6 @@ def test_writeback_catalog_remote_lookup_failure_is_swallowed(tmp_path):
 # -- verify.py ---------------------------------------------------------------
 
 
-def test_quote_closes_counts_backslash_parity():
-    assert _quote_closes("a\\\\'", 3) is True
-    assert _quote_closes("a\\'", 2) is False
-
-
 def test_collect_imported_module_names():
     assert collect_imported_module_names("def f(:\n  bad") == set()
     names = collect_imported_module_names("import sys\nfrom os.path import join\ndef f(x):\n    return x")
@@ -587,9 +582,12 @@ def test_copy_defining_module_imports_handles_source_free_callable():
     assert ns == {}
 
 
-def test_hydrate_captures_decodes_bytes_and_passes_through_plain_values():
-    out = _hydrate_captures({"b": {"__bytes__": "68656c6c6f"}, "x": 5})
-    assert out == {"b": b"hello", "x": 5}
+def test_hydrate_captures_decodes_nested_markers_and_passes_through_plain_values():
+    hello = {"__hex__": "68656c6c6f"}
+    out = _hydrate_captures(
+        {"b": hello, "t": {"__tuple__": [1, {"__tuple__": [hello]}]}, "m": {"__module__": "math"}, "x": 5}
+    )
+    assert out == {"b": b"hello", "t": (1, (b"hello",)), "m": math, "x": 5}
 
 
 def test_strategy_for_decimal_and_binary_and_rejects_unknown():
@@ -659,7 +657,7 @@ def test_smoke_test_reconstruction_confs_failure_reported():
             set=lambda *a: (_ for _ in ()).throw(RuntimeError("no")), get=lambda *a, **k: ""
         )
     )
-    err = _smoke_test_reconstruction(
+    err = smoke_test_reconstruction(
         spark,
         source_text="def f(x):\n    return x",
         captures={},

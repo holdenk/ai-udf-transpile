@@ -7,6 +7,7 @@ import csv
 import importlib.util
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -115,6 +116,10 @@ def catalog(spark, sqlite_path) -> str:
 
 
 def test_bench_catalog_writes_rates_and_speedups(catalog, tmp_path):
+    with sqlite3.connect(catalog) as conn:  # another Spark version's rows in a shared catalog
+        conn.execute("CREATE TEMP TABLE other AS SELECT * FROM cache")
+        conn.execute("UPDATE other SET udf_key = 'other-' || udf_key, spark_version = '4.2.0'")
+        conn.execute("INSERT INTO cache SELECT * FROM other")
     out = tmp_path / "bench_catalog.csv"
     proc = subprocess.run(
         [
@@ -135,7 +140,9 @@ def test_bench_catalog_writes_rates_and_speedups(catalog, tmp_path):
         env={k: v for k, v in os.environ.items() if k not in ("AI_UDF_TRANSPILE_COMET_JAR", "COMET_JAR")},
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
-    rows = {r["function"]: r for r in csv.DictReader(out.open())}
+    lines = list(csv.DictReader(out.open()))
+    assert not any(r["udf_key"].startswith("other-") for r in lines)
+    rows = {r["function"]: r for r in lines}
     assert rows["plus_one"]["python_rows_per_second"]
     for arm in ("static", "bytecode_static", "java_eval", "transpiled"):
         assert rows["plus_one"][f"{arm}_rows_per_second"], arm
@@ -224,7 +231,7 @@ def test_strict_comet_propagates_rust_compile_failures(tmp_path, monkeypatch):
     out = {"k": {"function": "plus_one", "status": "success", "transpiled_rows_per_second": ""}}
     args = SimpleNamespace(sqlite=str(tmp_path / "cache.sqlite"), strict_comet=True)
     with pytest.raises(RuntimeError, match="Rust benchmarks failed for: plus_one"):
-        module._comet_phase(args, [row], out, {}, "comet.jar")
+        module._comet_phase(args, [row], out, "comet.jar")
 
 
 def test_bench_catalog_comet_arm(catalog, tmp_path):
@@ -261,9 +268,6 @@ def test_bench_catalog_comet_arm(catalog, tmp_path):
 
 def test_bench_catalog_benches_a_rust_row_under_comet_only(catalog, tmp_path):
     """A rust rewrite is never served by the plain session; the comet one times it."""
-    import shutil
-    import sqlite3
-
     from ai_udf_transpile.catalog import loads_list
     from ai_udf_transpile.keys import udf_key
     from ai_udf_transpile.targets import NO_RUST_SUFFIX

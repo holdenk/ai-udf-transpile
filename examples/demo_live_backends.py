@@ -20,12 +20,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _common import PY_TRANSPILERS_CONF, session_builder, wait_transpiled  # noqa: E402
 from pyspark.sql import SparkSession  # noqa: E402
-from pyspark.sql.types import DataType, LongType, StringType  # noqa: E402
+from pyspark.sql.types import LongType, StringType  # noqa: E402
 from pyspark.sql.udf import UserDefinedFunction  # noqa: E402
 
 from ai_udf_transpile import conf, enable, shutdown  # noqa: E402
@@ -49,24 +50,10 @@ def greet(name: str) -> str:
     return "hi " + name
 
 
-def wait_for_transpile(
-    func: Callable[..., Any], rtype: DataType, timeout: float = 900
-) -> tuple[UserDefinedFunction, bool]:
-    """Re-create the UDF until the catalog hit flips transpiled=True."""
-    deadline = time.time() + timeout
-    udf = UserDefinedFunction(func, rtype)
-    while time.time() < deadline:
-        udf = UserDefinedFunction(func, rtype)
-        if udf.transpiled:
-            return udf, True
-        time.sleep(2)
-    return udf, False
-
-
 def run_backend(spark: SparkSession, backend: str) -> dict[str, Any]:
     sqlite = os.path.join(tempfile.mkdtemp(prefix=f"ai-udf-live-{backend}-"), "cache.sqlite")
     enable(spark, sqlite_path=sqlite, backend=backend, inline_worker=True)
-    spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")
     conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
     catalog = cast(SqliteCatalog, get_catalog())
     out: dict[str, Any] = {"backend": backend}
@@ -77,18 +64,18 @@ def run_backend(spark: SparkSession, backend: str) -> dict[str, Any]:
     start = time.time()
     first = UserDefinedFunction(plus_one, LongType())
     assert not first.transpiled
-    udf, ok = wait_for_transpile(plus_one, LongType())
+    udf = wait_transpiled(plus_one, LongType())
     out["plus_one_seconds"] = round(time.time() - start, 1)
-    out["plus_one"] = ok
-    if ok:
+    out["plus_one"] = bool(udf.transpiled)
+    if udf.transpiled:
         rows = [r[0] for r in df.select(udf("x")).collect()]
         out["plus_one_results"] = rows
 
     start = time.time()
-    udf, ok = wait_for_transpile(greet, StringType())
+    udf = wait_transpiled(greet, StringType())
     out["greet_seconds"] = round(time.time() - start, 1)
-    out["greet"] = ok
-    if ok:
+    out["greet"] = bool(udf.transpiled)
+    if udf.transpiled:
         out["greet_results"] = [r[0] for r in names.select(udf("name")).collect()]
 
     rows = catalog._conn.execute(
@@ -108,11 +95,8 @@ def main() -> int:
     conf.set_value(conf.CLI_TIMEOUT, "600")  # coco can take minutes
 
     spark = (
-        SparkSession.builder.master("local[2]")
-        .appName("ai-udf-transpile-live-demo")
-        .config("spark.ui.enabled", "false")
+        session_builder("ai-udf-transpile-live-demo", "local[2]")
         .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.sql.ansi.enabled", "true")
         .getOrCreate()
     )
 

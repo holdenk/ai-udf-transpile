@@ -33,6 +33,7 @@ from __future__ import annotations
 import time
 
 import pytest
+from review_helpers import check_sql
 
 pytest.importorskip("pyspark")
 
@@ -41,10 +42,7 @@ from pyspark.sql.udf import UserDefinedFunction
 
 from ai_udf_transpile import enable, register_impl
 from ai_udf_transpile.backends.fake import mod_bucket, round_half, split_dot, weekday_of, zfill3
-from ai_udf_transpile.keys import canonical_source_from_func
-from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
 from ai_udf_transpile.transpiler import get_catalog
-from ai_udf_transpile.verify import hypothesis_check
 
 pytestmark = pytest.mark.spark
 
@@ -76,17 +74,8 @@ def parse_int(s: str) -> int:
 
 
 def _check(func, sql, spark, input_types, return_type):
-    return hypothesis_check(
-        source_text=canonical_source_from_func(func),
-        captures={},
-        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
-        input_types=input_types,
-        return_type=return_type,
-        spark=spark,
-        max_examples=20,
-        # These tests assert on string contents (split, zfill, int('1_000')).
-        party_on_strings=any(t.strip().lower() == "string" for t in input_types),
-    )
+    # These tests assert on string contents (split, zfill, int('1_000')).
+    return check_sql(func, sql, spark, input_types, return_type, party_on_strings="string" in input_types)
 
 
 # --- faithful rewrites pass -------------------------------------------------

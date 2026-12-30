@@ -138,7 +138,7 @@ def _spec(simple: str) -> Optional[_RustType]:
 
 
 def _require_spec(simple: str) -> _RustType:
-    """``_spec`` for a type already checked (``supports_types``); unsupported is a compile error."""
+    """``_spec``, with an unsupported type a compile error."""
     spec = _spec(simple)
     if spec is None:
         raise RustCompileError(f"rust target does not support type {simple!r}")
@@ -152,8 +152,6 @@ def supports_types(input_types: list[str], return_type: str) -> bool:
 
 def rust_signature(input_types: list[str], return_type: str) -> str:
     """The exact ``pub fn udf`` signature a rewrite must define."""
-    if not supports_types(input_types, return_type):
-        raise RustCompileError(f"rust target does not support ({', '.join(input_types)}) -> {return_type}")
     args = ", ".join(f"arg{i}: Option<{_require_spec(t).arg}>" for i, t in enumerate(input_types))
     return f"pub fn udf({args}) -> Result<Option<{_require_spec(return_type).ret}>, String>"
 
@@ -163,9 +161,14 @@ def call_expr(name: str, input_types: list[str]) -> str:
 
     Comet's analyzer check inserts no casts: an ``int`` column passed to a
     ``bigint`` parameter fails analysis. The CAST makes the call total over
-    whatever the caller passes (a no-op the optimizer drops when it matches).
+    whatever the caller passes (a no-op the optimizer drops when it matches),
+    except that a fraction is never cut off an ``int`` parameter.
     """
-    args = ", ".join(f"CAST(_udf_param_{i} AS {_require_spec(t).sql})" for i, t in enumerate(input_types))
+    from ai_udf_transpile.verify import pinned_param
+
+    args = ", ".join(
+        f"CAST({pinned_param(i, input_types)} AS {_require_spec(t).sql})" for i, t in enumerate(input_types)
+    )
     return f"{name}({args})"
 
 
@@ -174,8 +177,6 @@ def call_expr(name: str, input_types: list[str]) -> str:
 
 def render_lib(name: str, input_types: list[str], return_type: str) -> str:
     """``src/lib.rs``: the Arrow glue around ``udf::udf``."""
-    if not supports_types(input_types, return_type):
-        raise RustCompileError(f"rust target does not support ({', '.join(input_types)}) -> {return_type}")
     specs = [_require_spec(t) for t in input_types]
     out = _require_spec(return_type)
     arrays = sorted({"Array", "ArrayRef", out.builder, *(s.array for s in specs)})
@@ -337,9 +338,6 @@ def _sdk_dir(candidate: str) -> Optional[Path]:
     return None
 
 
-_PATH_SDKS: dict[str, SdkSpec] = {}
-
-
 def _workspace_manifest(crate: Path) -> Optional[Path]:
     """The nearest ancestor Cargo.toml with a [workspace] table, if any."""
     for parent in crate.parents:
@@ -357,8 +355,7 @@ def _workspace_manifest(crate: Path) -> Optional[Path]:
 def _path_sdk(crate: Path) -> SdkSpec:
     """A local SDK crate, identified by its bytes (a checkout can change ref).
 
-    Every lookup hit resolves the SDK, so the hash is memoized on the files'
-    stat signature instead of re-read per UDF definition.
+    Re-hashed on every resolve, so an edit in place is seen.
     """
 
     # Every file of the crate, not only src/**/*.rs: a build script (build.rs,
@@ -371,8 +368,6 @@ def _path_sdk(crate: Path) -> SdkSpec:
         return path.is_file() and "target" not in parts and not any(p.startswith(".") for p in parts)
 
     files_ = sorted(p for p in crate.rglob("*") if _sdk_file(p))
-    if crate / "Cargo.toml" not in files_:
-        files_.insert(0, crate / "Cargo.toml")
     # The SDK takes its arrow version from the workspace manifest
     # (`arrow = { workspace = true }`): an in-place bump there is a new SDK.
     workspace = _workspace_manifest(crate)
@@ -382,17 +377,11 @@ def _path_sdk(crate: Path) -> SdkSpec:
     for item in files_:
         digest.update(str(item).encode())  # the crate's Cargo.toml and the workspace's differ by path
         digest.update(item.read_bytes())
-    ident = f"path:{crate}:{digest.hexdigest()[:16]}"
-    cached = _PATH_SDKS.get(ident)
-    if cached is not None:
-        return cached
-    spec = SdkSpec(
+    return SdkSpec(
         dependency=f"{{ path = {_toml_str(str(crate))} }}",
-        ident=ident,
+        ident=f"path:{crate}:{digest.hexdigest()[:16]}",
         path=crate,
     )
-    _PATH_SDKS[ident] = spec
-    return spec
 
 
 def _jar_version(spark: Any) -> tuple[str, str]:
@@ -517,15 +506,9 @@ def _arrow_from_manifest(crate: Path) -> Optional[str]:
         manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
         dep = manifest.get("dependencies", {}).get("arrow")
         if isinstance(dep, dict) and dep.get("workspace"):
-            dep = None
-            for parent in crate.parents:
-                candidate = parent / "Cargo.toml"
-                if not candidate.is_file():
-                    continue
-                workspace = tomllib.loads(candidate.read_text(encoding="utf-8")).get("workspace")
-                if workspace:
-                    dep = workspace.get("dependencies", {}).get("arrow")
-                    break
+            path = _workspace_manifest(crate)
+            workspace = tomllib.loads(path.read_text(encoding="utf-8"))["workspace"] if path else {}
+            dep = workspace.get("dependencies", {}).get("arrow")
         version = dep.get("version") if isinstance(dep, dict) else dep
         return str(version) if version else None
     except Exception:
@@ -555,12 +538,12 @@ def _sdk_state(spark: Any, spec: SdkSpec) -> _SdkState:
     """
     root = build_dir(spark)
     key = (str(root), spec.ident)
-    sdk_name = "sdk-" + hashlib.sha256(spec.ident.encode()).hexdigest()[:16]
-    with _SDK_LOCK, _locked(sdk_name, root):
+    digest = hashlib.sha256(spec.ident.encode()).hexdigest()[:16]
+    with _SDK_LOCK, _locked(f"sdk-{digest}", root):
         cached = _SDK_STATES.get(key)
         if cached is not None:
             return cached
-        home = root / "sdk" / hashlib.sha256(spec.ident.encode()).hexdigest()[:16]
+        home = root / "sdk" / digest
         req_file = home / "arrow_req"
         lock_file = home / "Cargo.lock"
         if req_file.is_file():
@@ -667,8 +650,9 @@ def _locked(name: str, root: Path) -> Iterator[None]:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _planned(spark: Any, rust_source: str, input_types: list[str], return_type: str) -> CompiledRust:
-    spec = resolve_sdk(spark)
+def _planned(
+    spark: Any, spec: SdkSpec, rust_source: str, input_types: list[str], return_type: str
+) -> CompiledRust:
     name = udf_name(rust_source, input_types, return_type, spec.ident)
     return CompiledRust(name=name, library=build_dir(spark) / "lib" / _lib_filename(name))
 
@@ -678,7 +662,7 @@ def cached_library(
 ) -> Optional[CompiledRust]:
     """The already-built library for this rewrite, or None. Never builds."""
     try:
-        planned = _planned(spark, rust_source, input_types, return_type)
+        planned = _planned(spark, resolve_sdk(spark), rust_source, input_types, return_type)
     except RustUnavailable:
         return None
     return planned if planned.library.is_file() else None
@@ -692,12 +676,13 @@ def compile_rust(spark: Any, rust_source: str, input_types: list[str], return_ty
     """
     if not (rust_source or "").strip():
         raise RustCompileError("empty Rust source")
-    planned = _planned(spark, rust_source, input_types, return_type)
+    spec = resolve_sdk(spark)
+    planned = _planned(spark, spec, rust_source, input_types, return_type)
     root = build_dir(spark)
     with _locked(planned.name, root):
         if planned.library.is_file():
             return planned  # built by another thread or process while we waited
-        state = _sdk_state(spark, resolve_sdk(spark))
+        state = _sdk_state(spark, spec)
         crate = root / "crates" / planned.name
         # Fresh directory: nothing stale (a build.rs, an extra module) rides along.
         shutil.rmtree(crate, ignore_errors=True)
@@ -752,7 +737,7 @@ def _prune(target: Path, name: str) -> None:
 def compile_in_background(spark: Any, rust_source: str, input_types: list[str], return_type: str) -> None:
     """Start a build unless one is already running. UDF definition never waits on cargo."""
     try:
-        name = _planned(spark, rust_source, input_types, return_type).name
+        name = _planned(spark, resolve_sdk(spark), rust_source, input_types, return_type).name
     except RustUnavailable:
         return
 

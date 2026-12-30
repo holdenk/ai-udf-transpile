@@ -3,7 +3,13 @@ from __future__ import annotations
 
 import pytest
 
-from ai_udf_transpile.verify import VerifyFailed, exec_udf_source, load_python_udf, rejected_rewrite
+from ai_udf_transpile.verify import (
+    VerifyFailed,
+    exec_udf_source,
+    lambda_captured_placeholder,
+    load_python_udf,
+    rejected_rewrite,
+)
 
 
 def test_import_inside_function():
@@ -71,27 +77,28 @@ def test_out_of_contract_only_examples_do_not_verify(ansi_session):
     assert "no signal" in (err or "")
 
 
-def test_batched_sql_result_must_fit_return_type(monkeypatch, ansi_session):
+def test_rewrite_is_evaluated_with_the_served_cast_to_the_return_type(monkeypatch, ansi_session):
     import ai_udf_transpile.verify as verify
     from ai_udf_transpile.targets import TranspileResult
 
-    monkeypatch.setattr(
-        verify,
-        "_eval_sql_batch",
-        lambda spark, sql, rows, input_types, native=False: [2**63 for _ in rows],
-    )
+    evaluated = []
+
+    def batch(spark, sql, rows, input_types, native=False):
+        evaluated.append(sql)
+        return [2**63 - 1 for _ in rows]
+
+    monkeypatch.setattr(verify, "_eval_sql_batch", batch)
     ok, err = verify.hypothesis_check(
         source_text="def max_long(x: int) -> int:\n    return 2**63 - 1\n",
         captures={},
-        result=TranspileResult(kind="catalyst", sql="_udf_param_0"),
+        result=TranspileResult(kind="catalyst", sql="9223372036854775807"),
         input_types=["bigint"],
         return_type="bigint",
         spark=ansi_session,
         max_examples=1,
-        tolerance=1.0,
     )
-    assert not ok
-    assert "does not fit" in (err or "")
+    assert ok, err
+    assert set(evaluated) == {"CAST((9223372036854775807) AS bigint)"}
 
 
 def test_no_function_raises():
@@ -99,18 +106,90 @@ def test_no_function_raises():
         load_python_udf("x = 1")
 
 
-def test_lambda_placeholder_scan():
-    from ai_udf_transpile.verify import lambda_captures_placeholder
+def test_loads_the_udf_not_an_import_of_its_module():
+    # `dedent` is also imported (first) by this function's module, `indent` after it.
+    import textwrap
 
+    source = "def dedent(x):\n    return 'mine'\n"
+    captures = {"dedent": textwrap.dedent, "indent": textwrap.indent}
+    assert load_python_udf(source, captures)("a") == "mine"
+
+
+@pytest.mark.parametrize(
+    "source, message",
+    [
+        ("def f(n: int) -> int:\n    while True:\n        n = 1\n", "ran longer than 0.3s"),
+        # The UDF's own handler does not swallow the deadline.
+        (
+            "def f(n: int) -> int:\n    try:\n        while True:\n            n = 1\n"
+            "    except Exception:\n        return 0\n",
+            "ran longer than 0.3s",
+        ),
+        ("def f(n: int) -> int:\n    raise SystemExit(1)\n", "python raised on every example"),
+    ],
+)
+def test_a_udf_that_hangs_or_exits_fails_the_check(monkeypatch, ansi_session, source, message):
+    from ai_udf_transpile import conf, verify
+    from ai_udf_transpile.targets import TranspileResult
+
+    monkeypatch.setitem(conf._RUNTIME, conf.VERIFY_QUERY_TIMEOUT, "0.3")
+    monkeypatch.setattr(verify, "_eval_sql_batch", lambda spark, sql, rows, *_: [None for _ in rows])
+    ok, err = verify.hypothesis_check(
+        source_text=source,
+        captures={},
+        result=TranspileResult(kind="catalyst", sql="_udf_param_0"),
+        input_types=["bigint"],
+        return_type="bigint",
+        spark=ansi_session,
+    )
+    assert not ok
+    assert message in err
+
+
+def test_lambda_placeholder_scan():
     outside = "transform(sequence(_udf_param_0, _udf_param_1), x -> date_format(x, 'yyyy-MM-dd'))"
     inside = "transform(sequence(0, 1), i -> concat(i, _udf_param_0))"
-    assert not lambda_captures_placeholder(outside)
-    assert lambda_captures_placeholder(inside)
-    assert not lambda_captures_placeholder("_udf_param_0 + 1")
+    assert not lambda_captured_placeholder(outside)
+    assert lambda_captured_placeholder(inside)
+    assert not lambda_captured_placeholder("_udf_param_0 + 1")
     # A quoted arrow must not start a lambda, and a quoted placeholder inside
     # a lambda is text, not a column reference.
-    assert not lambda_captures_placeholder("concat('->', _udf_param_0)")
-    assert not lambda_captures_placeholder("transform(arr, x -> concat(x, '_udf_param_0'))")
+    assert not lambda_captured_placeholder("concat('->', _udf_param_0)")
+    assert not lambda_captured_placeholder("transform(arr, x -> concat(x, '_udf_param_0'))")
+    # Past the lambda's closing paren it is a plain reference again.
+    assert not lambda_captured_placeholder("concat(transform(arr, x -> (x)), _udf_param_0)")
+    assert lambda_captured_placeholder("/* don't */ transform(arr, x -> x + _udf_param_0)")
+
+
+_REFLECT = "reflect('java.lang.Math', 'abs', -7)"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"concat('\\'', {_REFLECT})",
+        f'concat("\'", {_REFLECT})',
+        f'concat("--", {_REFLECT})',
+        f"concat(r'\\', {_REFLECT}, r'\\')",
+        f"concat(`it's`, {_REFLECT}, `it's`)",
+        f"/* /* */ ' */ {_REFLECT} -- '",
+        f"-- \\\n ' \n {_REFLECT} -- '",
+        f"(SELECT /*+ x('*/ ') */ {_REFLECT}) -- '",
+        "IDENTIFIER('reflect')('java.lang.Math', 'abs', -7)",
+    ],
+)
+def test_reflect_cannot_hide_behind_literals_or_comments(sql):
+    # Spark 4.3 runs the call in every one of these.
+    from ai_udf_transpile.targets import TranspileResult
+
+    assert rejected_rewrite(TranspileResult(kind="catalyst", sql=sql))
+
+
+def test_a_quoted_or_commented_reflect_is_not_a_call():
+    from ai_udf_transpile.targets import TranspileResult
+
+    sql = "upper('it''s reflect(') || \"reflect(\" /* reflect( /* x */ reflect( */ -- reflect("
+    assert not rejected_rewrite(TranspileResult(kind="catalyst", sql=sql))
 
 
 def test_reflect_and_process_builder_rejected_without_spark():

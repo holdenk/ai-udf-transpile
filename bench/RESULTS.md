@@ -43,6 +43,8 @@ write (best of the repeats) with no baseline subtracted, so their speedups are r
 **Noise.** `~` marks a noise-sensitive cell: its net time is below the query baseline. This hits
 almost every rewritten `plus_one` cell and every cell in the 100k and 1M-row runs. Per-cell
 spread (max-min over median) ranges 0.001-1.231 over all runs, and many cells exceed 0.15.
+These runs dropped repeats at or below the baseline before taking medians, which understates fast
+rewrites; the harness now keeps them, so do not compare `~` cells with a new run.
 
 ## Headline findings
 

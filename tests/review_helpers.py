@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared setup for the review-store, review-worker and review-CLI tests."""
+"""Shared setup: pending and parked catalog rows, jobs, gate runs and review decisions."""
 
 from __future__ import annotations
+
+import typing
 
 from ai_udf_transpile import conf, review
 from ai_udf_transpile.backends.fake import FakeBackend, greet
 from ai_udf_transpile.catalog import AWAITING_APPROVAL
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.keys import canonical_source_from_func
-from ai_udf_transpile.targets import TranspileResult
+from ai_udf_transpile.targets import KIND_CATALYST, TranspileJob, TranspileResult
+from ai_udf_transpile.verify import hypothesis_check
 from ai_udf_transpile.worker import process_row
 
+_SPARK_TYPES = {int: "bigint", str: "string", float: "double", bool: "boolean"}
 OK = lambda **k: (True, None)  # noqa: E731
 
 
@@ -28,10 +32,18 @@ class ScriptedBackend:
         return TranspileResult(kind="catalyst", sql=self.sql)
 
 
-def pending(cat, key="k", func=greet, types=("string",), ret="string"):
+def _source(func) -> str:
+    return func if isinstance(func, str) else canonical_source_from_func(func)
+
+
+def pending(cat, key="k", func=greet, types=None, ret=None):
+    """Seed a pending row. ``func`` may be source text; types default to its annotations."""
+    if types is None or ret is None:
+        *hinted, returned = [_SPARK_TYPES[t] for t in typing.get_type_hints(func).values()]
+        types, ret = types or hinted, ret or returned
     cat.insert_pending(
         udf_key=key,
-        source_text=canonical_source_from_func(func),
+        source_text=_source(func),
         param_names=[f"p{i}" for i in range(len(types))],
         input_types=list(types),
         input_categories=["string" if t == "string" else "numeric" for t in types],
@@ -41,6 +53,47 @@ def pending(cat, key="k", func=greet, types=("string",), ret="string"):
         captures={},
     )
     return cat.get(key)
+
+
+def job_for(func, **overrides) -> TranspileJob:
+    """A bigint -> bigint job for ``func``, with any field overridden."""
+    params = list(func.__code__.co_varnames[: func.__code__.co_argcount])
+    fields = dict(
+        udf_key="k",
+        source_text=canonical_source_from_func(func),
+        param_names=params,
+        input_types=["bigint"] * len(params),
+        input_categories=["numeric"] * len(params),
+        return_type="bigint",
+        captures={},
+    )
+    return TranspileJob(**{**fields, **overrides})
+
+
+def check_sql(func, sql, spark, input_types, return_type, *, max_examples=20, **opts):
+    """Run the gate on a SQL rewrite of ``func`` (a function or its source text)."""
+    return hypothesis_check(
+        source_text=_source(func),
+        captures={},
+        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
+        input_types=input_types,
+        return_type=return_type,
+        spark=spark,
+        max_examples=max_examples,
+        **opts,
+    )
+
+
+def approval_of_tests(row, decision, reviewer="alice", project="default", created_at=None):
+    return review.Approval(
+        project=project,
+        code_digest=row.code_digest,
+        scope=review.SCOPE_TESTS,
+        decision=decision,
+        reviewer=reviewer,
+        test_digest=row.test_digest,
+        created_at=created_at,
+    )
 
 
 def run(cat, key="k", backend=None, verify_fn=OK):

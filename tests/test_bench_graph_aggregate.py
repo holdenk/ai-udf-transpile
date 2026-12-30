@@ -103,7 +103,7 @@ def test_aggregate_rust_arm_is_comet_native_whatever_the_file_is_called(tmp_path
         "ai_rust_speedup_vs_regular",
         "transpile_succeeded_ai_rust",
     ]
-    for name, speedup in (("bench_micro.csv", 30.0), ("bench_micro_comet.csv", 40.0)):
+    for name, speedup in (("micro.csv", 30.0), ("micro_comet.csv", 40.0)):
         with open(tmp_path / name, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(header)

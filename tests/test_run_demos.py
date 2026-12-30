@@ -140,6 +140,20 @@ def test_setup_spark_refuses_a_release_without_the_hook(tmp_path):
     assert "transpile.py" in proc.stderr
 
 
+def test_setup_scripts_name_the_jar_or_zip_they_miss(tmp_path):
+    home = _fake_release(tmp_path)
+    (home / "python" / "lib" / "py4j-test-src.zip").unlink()
+    (home / "jars" / "spark-core_2.13-4.3.0.jar").unlink()
+    for args, error in (
+        (["setup_spark.sh", "--spark", "4.3.0", "--cache-dir", str(tmp_path)], "no py4j-*-src.zip"),
+        (["setup_comet.sh", "--spark-home", str(home), "--dry-run"], "no jars/spark-core_*.jar"),
+    ):
+        proc = subprocess.run(
+            [str(EXAMPLES / args[0]), *args[1:]], capture_output=True, text=True, timeout=60
+        )
+        assert proc.returncode == 2 and error in proc.stderr
+
+
 def test_run_demos_spark_flag_picks_the_release_and_records_it(tmp_path):
     cache = tmp_path / "cache"
     home = _fake_release(cache)

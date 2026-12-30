@@ -14,15 +14,16 @@ from __future__ import annotations
 
 import datetime
 import os
+import sqlite3
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional, cast
+from typing import Any, Callable, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from pyspark.sql import SparkSession  # noqa: E402
+from _common import KIND_LABELS, PY_TRANSPILERS_CONF, session_builder, wait_settled, wait_transpiled  # noqa: E402
 from pyspark.sql import functions as F  # noqa: E402
 from pyspark.sql.types import (  # noqa: E402
     ArrayType,
@@ -36,9 +37,20 @@ from pyspark.sql.udf import UserDefinedFunction  # noqa: E402
 
 from ai_udf_transpile import conf, enable, register_impl, shutdown  # noqa: E402
 from ai_udf_transpile.backends import ai_backend  # noqa: E402
-from ai_udf_transpile.catalog import CacheRow, Catalog  # noqa: E402
+from ai_udf_transpile.backends.fake import (  # noqa: E402
+    always_decline,
+    backwards,
+    both_positive,
+    extract_domain,
+    flatlist,
+    is_none_branch,
+    mod_bucket,
+    round_half,
+    split_dot,
+    weekday_of,
+    zfill3,
+)
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog  # noqa: E402
-from ai_udf_transpile.keys import canonical_source_from_func  # noqa: E402
 from ai_udf_transpile.transpiler import get_catalog, served_kind  # noqa: E402
 
 
@@ -111,74 +123,6 @@ def BSPIn(prev_lac: str, cur_lac: str, bsp_lacs: list[str], mid_lacs: list[str])
     return 1 if prev_lac in bsp_lacs and cur_lac in mid_lacs else 0
 
 
-def flatlist(groups: list[list[str]]) -> list[str]:
-    # Rewritten from a contributed UDF (`def flatlist(s): fl = [item for
-    # sublist in s for item in sublist]; return fl`, registered via
-    # F.udf(flatlist, ArrayType(StringType()))). flatten() is faithful: it
-    # preserves order, duplicates, and null elements; a null outer or inner
-    # array raises TypeError in python (verify allows any sql result there).
-    return [item for sub in groups for item in sub]
-
-
-def mod_bucket(value: int, modulus: int) -> int:
-    # Adversarial pack: python `%` floors (result takes the divisor's sign);
-    # Spark `%` truncates toward zero and pmod only matches python for
-    # POSITIVE divisors (7 % -3 == -2 in python, pmod gives 1). The faithful
-    # rewrite is the truncated remainder plus a sign-correction CASE.
-    return value % modulus
-
-
-def round_half(x: float) -> int:
-    # python round is banker's rounding (round(2.5) == 2); Spark round is
-    # half-up. The faithful rewrite is cast(bround(x) as bigint) -- an int
-    # cast overflows on 1e16 where python returns 10000000000000000.
-    return round(x)
-
-
-def weekday_of(t: datetime) -> int:
-    # python weekday(): Monday=0; Spark dayofweek: Sunday=1. Faithful:
-    # pmod(dayofweek(t) + 5, 7).
-    return t.weekday()
-
-
-def split_dot(s: str) -> list[str]:
-    # Spark's split takes a REGEX: split(s, '.') turns 'a.b' into four empty
-    # strings. Faithful: split(s, '\\.') with the dot escaped.
-    return s.split(".")
-
-
-def zfill3(s: str) -> str:
-    # python zfill never truncates and pads after a +/- sign; lpad truncates
-    # ('abcd' -> 'abc') and pads before the sign ('-5' -> '0-5').
-    return s.zfill(3)
-
-
-def backwards(name: str) -> str:
-    # SQL reverse() covers this; the demo pins the targets conf to java_udf
-    # to show the Java UDF target on the same function.
-    if name is None:
-        return None
-    return name[::-1]
-
-
-def widget_name(doc: str) -> str:
-    import json
-
-    if doc is None:
-        return None
-    return json.loads(doc).get("widget")
-
-
-def both_positive(x: int, y: int) -> bool:
-    return x > 0 and y > 0
-
-
-def is_none_branch(x: int) -> int:
-    if x is None:
-        return -1
-    return x
-
-
 def pymap_to_json(mapping: dict[str, str]) -> str:
     import ast
     import json
@@ -226,73 +170,30 @@ def kms_encrypt(text: str, key_id: str) -> str:
     return base64.b64encode(resp["CiphertextBlob"]).decode("utf-8")
 
 
-def always_decline(x: int) -> int:
-    import os
-
-    return len(os.getcwd())
-
-
 _TIMEOUTS: list[str] = []
 
 
-# What served_kind() names, for the printed label.
-_KIND_LABELS = {
-    "catalyst": "Catalyst SQL",
-    "java_udf": "Java UDF",
-    "gpu_kernel": "Java UDF + CUDA",
-    "rust": "Rust UDF",
-}
-
-
-def gave_up(func: Callable[..., Any]) -> bool:
-    """The backend already failed func; failed rows cool down instead of re-queueing."""
-    catalog = get_catalog()
-    # write-back wraps the sqlite catalog
-    sqlite_catalog = cast(SqliteCatalog, getattr(catalog, "_staging", catalog))
-    with sqlite_catalog._lock:
-        row = sqlite_catalog._conn.execute(
-            "SELECT status FROM cache WHERE source_text = ?", (canonical_source_from_func(func),)
-        ).fetchone()
-    return row is not None and row[0] == "failed"
-
-
-def wait_transpiled(
-    desc: str, func: Callable[..., Any], rtype: DataType, timeout: float = 900
-) -> UserDefinedFunction:
-    """Poll a fresh UDF until the cache hit transpiles it; return the last UDF.
-
-    A timeout is recorded so main() can exit non-zero (run_demos.sh keys on it).
-    """
-    deadline = time.time() + timeout
-    udf = UserDefinedFunction(func, rtype)
-    while time.time() < deadline and not udf.transpiled and not gave_up(func):
-        time.sleep(1.0)
-        udf = UserDefinedFunction(func, rtype)
+def wait_for_hit(desc: str, func: Callable[..., Any], rtype: DataType) -> UserDefinedFunction:
+    """wait_transpiled, recording a miss so main() can exit non-zero (run_demos.sh keys on it)."""
+    udf = wait_transpiled(func, rtype)
     if not udf.transpiled:
         _TIMEOUTS.append(desc)
     return udf
 
 
-def wait_for_status(catalog: Catalog, key: str, want: str, timeout: float = 900) -> Optional[CacheRow]:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        row = catalog.get(key)
-        if row is not None and row.status == want:
-            return row
-        time.sleep(0.5)
-    row = catalog.get(key)
-    if row is None or row.status != want:
-        _TIMEOUTS.append(f"{key[:16]}: wanted {want}, still {row.status if row else None}")
+def wait_for_decline(func: Callable[..., Any]) -> sqlite3.Row:
+    """func's settled row; one that is neither failed nor registered by a human is recorded as a miss."""
+    row = wait_settled(func)
+    assert row is not None  # the caller just queued it
+    if row["status"] != "failed" and row["origin"] != "human":
+        _TIMEOUTS.append(f"{func.__name__}: wanted failed, still {row['status']}")
     return row
 
 
 def main() -> int:
     spark = (
-        SparkSession.builder.master("local[2]")
-        .appName("ai-udf-transpile-demo")
-        .config("spark.ui.enabled", "false")
+        session_builder("ai-udf-transpile-demo", "local[2]")
         .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.sql.ansi.enabled", "true")
         .getOrCreate()
     )
     sqlite = os.environ.get("AI_UDF_TRANSPILE_SQLITE") or os.path.join(
@@ -300,7 +201,7 @@ def main() -> int:
     )
     enable(spark, sqlite_path=sqlite, backend=ai_backend(spark), inline_worker=True)
     catalog = cast(SqliteCatalog, get_catalog())
-    spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")
     # greet/upper/zfill raise on NULL, and those parameters are text.
     conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
     # Opt in to real-row sampling (off by default) for the sampling section below.
@@ -316,24 +217,24 @@ def main() -> int:
         first = UserDefinedFunction(func, rtype)
         print(f"{func.__name__}: first call transpiled={bool(first.transpiled)} (cache miss -> Python)")
         # wait for the inline worker
-        second = wait_transpiled(f"{func.__name__} cache hit", func, rtype)
+        second = wait_for_hit(f"{func.__name__} cache hit", func, rtype)
         print(f"{func.__name__}: second call transpiled={bool(second.transpiled)} (cache hit)")
         rows = df.filter("x is not null").select(second("x").alias("r")).collect()
         print(f"{func.__name__}: results={[r[0] for r in rows]}")
 
-    g = wait_transpiled("g not transpiled", greet, StringType())
+    g = wait_for_hit("g not transpiled", greet, StringType())
     names = spark.createDataFrame([("bo",), ("holden",)], ["name"])
     greet_rows = [r[0] for r in names.select(g("name")).collect()]
     print(f"greet: transpiled={bool(g.transpiled)} results={greet_rows}")
 
-    ua = wait_transpiled("ua not transpiled", upper_useragent, StringType())
+    ua = wait_for_hit("ua not transpiled", upper_useragent, StringType())
     uas = spark.createDataFrame([("Mozilla/5.0 (Windows NT 10.0; Win64; x64)",)], ["ua"])
     print(
         f"upper_useragent (SPARK-21935): transpiled={bool(ua.transpiled)} "
         f"results={[r[0] for r in uas.select(ua('ua')).collect()]}"
     )
 
-    ci = wait_transpiled("ci not transpiled", contains_ingredient, BooleanType())
+    ci = wait_for_hit("ci not transpiled", contains_ingredient, BooleanType())
     recipes = spark.createDataFrame(
         [("2 cups flour, 1 tsp salt", "salt"), ("100% whole wheat", "%"), (None, "salt")],
         ["recipe", "ingredient"],
@@ -346,7 +247,7 @@ def main() -> int:
 
     # Timestamp inputs are gated out by default; opt in for this one.
     conf.set_value(conf.INPUT_CATEGORIES, "numeric,string,bool,binary,map,timestamp", spark)
-    te = wait_transpiled("te not transpiled", timestamp_to_epoch, StringType())
+    te = wait_for_hit("te not transpiled", timestamp_to_epoch, StringType())
     pickups = spark.createDataFrame(
         [
             (datetime.datetime(2015, 1, 1, 0, 12, 0),),
@@ -382,7 +283,7 @@ def main() -> int:
         f"BSPIn: first call transpiled={bool(bi.transpiled)} results={first_rows} "
         "(miss -> Python, rows sampled)"
     )
-    bi = wait_transpiled("BSPIn not transpiled", BSPIn, IntegerType())
+    bi = wait_for_hit("BSPIn not transpiled", BSPIn, IntegerType())
     print(
         f"BSPIn (array<string> inputs): transpiled={bool(bi.transpiled)} "
         f"results={[r[0] for r in lac.select(bi('OLD_LAC', 'NEW_LAC', 'bsp', 'mid')).collect()]}"
@@ -404,7 +305,7 @@ def main() -> int:
     mb = UserDefinedFunction(mod_bucket, LongType())
     first_rows = [r[0] for r in mods.select(mb("value", "modulus")).collect()]
     print(f"mod_bucket: first call transpiled={bool(mb.transpiled)} results={first_rows} (miss -> Python)")
-    mb = wait_transpiled("mod_bucket not transpiled", mod_bucket, LongType())
+    mb = wait_for_hit("mod_bucket not transpiled", mod_bucket, LongType())
     print(
         f"mod_bucket (floored modulo): transpiled={bool(mb.transpiled)} "
         f"results={[r[0] for r in mods.select(mb('value', 'modulus')).collect()]} "
@@ -412,7 +313,7 @@ def main() -> int:
     )
 
     halves = spark.createDataFrame([(0.5,), (2.5,), (3.5,), (-2.5,), (1e16,)], ["x"])
-    rh = wait_transpiled("rh not transpiled", round_half, LongType())
+    rh = wait_for_hit("rh not transpiled", round_half, LongType())
     print(
         f"round_half (banker's rounding): transpiled={bool(rh.transpiled)} "
         f"results={[r[0] for r in halves.select(rh('x')).collect()]} "
@@ -423,14 +324,14 @@ def main() -> int:
         [(datetime.datetime(2026, 9, 21),), (datetime.datetime(2026, 9, 27),)],  # Monday, Sunday
         ["t"],
     )
-    wd = wait_transpiled("wd not transpiled", weekday_of, LongType())
+    wd = wait_for_hit("wd not transpiled", weekday_of, LongType())
     print(
         f"weekday_of (Monday=0): transpiled={bool(wd.transpiled)} "
         f"results={[r[0] for r in days.select(wd('t')).collect()]} (bare dayofweek rejected)"
     )
 
     zins = spark.createDataFrame([("5",), ("-5",), ("+7",), ("abcd",)], ["s"])
-    zf = wait_transpiled("zf not transpiled", zfill3, StringType())
+    zf = wait_for_hit("zf not transpiled", zfill3, StringType())
     print(
         f"zfill3 (sign-aware, never truncates): transpiled={bool(zf.transpiled)} "
         f"results={[r[0] for r in zins.select(zf('s')).collect()]} (bare lpad rejected)"
@@ -440,35 +341,35 @@ def main() -> int:
     print("=== REAL-ROW SAMPLING (string inputs feed Hypothesis) ===")
     # First call is a cache miss: it runs as a Python UDF, and the real string
     # arguments are sampled into the catalog so the verifier sees realistic
-    # JSON instead of only random strings (which would let a wrong JSON path
-    # pass vacuously).
-    payloads = spark.createDataFrame(
-        [('{"widget": "gizmo", "n": 1}',), ('{"widget": "sprocket", "n": 2}',)],
-        ["payload"],
+    # URLs instead of only random strings (which would let a wrong regex pass
+    # vacuously).
+    urls = spark.createDataFrame(
+        [("https://spark.apache.org/docs",), ("http://example.com/a?b=1",)],
+        ["url"],
     )
-    w = UserDefinedFunction(widget_name, StringType())
-    first_rows = [r[0] for r in payloads.select(w("payload")).collect()]
-    print(f"widget_name: first call transpiled={bool(w.transpiled)} results={first_rows} (miss -> Python)")
-    w = wait_transpiled("widget_name not transpiled", widget_name, StringType())
+    w = UserDefinedFunction(extract_domain, StringType())
+    first_rows = [r[0] for r in urls.select(w("url")).collect()]
+    print(f"extract_domain: first call transpiled={bool(w.transpiled)} results={first_rows} (miss -> Python)")
+    w = wait_for_hit("extract_domain not transpiled", extract_domain, StringType())
     sampled = catalog._conn.execute("SELECT args_json FROM samples").fetchall()
-    print(f"widget_name: sampled real rows={len(sampled)} e.g. {sampled[0][0] if sampled else None}")
+    print(f"extract_domain: sampled real rows={len(sampled)} e.g. {sampled[0][0] if sampled else None}")
     print(
-        f"widget_name: transpiled={bool(w.transpiled)} "
-        f"results={[r[0] for r in payloads.select(w('payload')).collect()]} (verified against samples)"
+        f"extract_domain: transpiled={bool(w.transpiled)} "
+        f"results={[r[0] for r in urls.select(w('url')).collect()]} (verified against samples)"
     )
 
     print()
     print("=== JAVA UDF TARGET (compiled on the driver, Hypothesis-verified) ===")
     conf.set_value(conf.TARGETS, "java_udf", spark)  # only a Java UDF is asked for, or accepted
-    bw = wait_transpiled("bw not transpiled", backwards, StringType())
+    bw = wait_for_hit("bw not transpiled", backwards, StringType())
     conf.set_value(conf.TARGETS, conf.DEFAULTS[conf.TARGETS], spark)
     bw_rows = [r[0] for r in names.select(bw("name")).collect()]
     # Labeled by what was served. On a reused catalog an earlier SQL rewrite
     # of backwards keeps the main key; this block gets its own Java twin.
-    bw_kind = _KIND_LABELS.get(served_kind(bw) or "", "not served")
+    bw_kind = KIND_LABELS.get(served_kind(bw) or "", "not served")
     print(f"backwards: transpiled={bool(bw.transpiled)} results={bw_rows} ({bw_kind} from cache)")
 
-    b = wait_transpiled("b not transpiled", both_positive, BooleanType())
+    b = wait_for_hit("b not transpiled", both_positive, BooleanType())
     pairs = spark.createDataFrame([(1, 2), (-1, 2)], ["a", "b"])
     print(
         f"both_positive: transpiled={bool(b.transpiled)} "
@@ -553,15 +454,11 @@ def main() -> int:
     )
 
     UserDefinedFunction(always_decline, LongType())
-    cur = catalog._conn.execute("SELECT udf_key FROM cache WHERE source_text LIKE '%always_decline%'")
-    found = cur.fetchone()
-    if found:
-        row = wait_for_status(catalog, found[0], "failed")
-        assert row is not None  # found[0] was just read from the cache table
-        print(
-            f"always_decline: status={row.status} origin={row.origin} backend={row.backend} "
-            f"error={row.error!r} (declined -> failed, cooldown applies)"
-        )
+    row = wait_for_decline(always_decline)
+    print(
+        f"always_decline: status={row['status']} origin={row['origin']} backend={row['backend']} "
+        f"error={row['error']!r} (declined -> failed, cooldown applies)"
+    )
     before = catalog.count()
     UserDefinedFunction(always_decline, LongType())
     print(f"always_decline second call: catalog rows {before} -> {catalog.count()} (cooldown, no re-queue)")
@@ -579,18 +476,14 @@ def main() -> int:
     # service can never succeed in the verification env; both outcomes are
     # shown, and only the first is the intended fail-closed story.
     UserDefinedFunction(kms_encrypt, StringType())
-    cur = catalog._conn.execute("SELECT udf_key FROM cache WHERE source_text LIKE '%kms_encrypt%'")
-    found = cur.fetchone()
+    row = wait_for_decline(kms_encrypt)
     # A rerun on the same cache already holds the register_impl row below.
-    prior = catalog.get(found[0]) if found else None
-    if prior is not None and prior.origin == "human":
-        print(f"kms_encrypt: status={prior.status} origin=human (registered by an earlier run)")
-    elif found:
-        row = wait_for_status(catalog, found[0], "failed")
-        assert row is not None  # found[0] was just read from the cache table
+    if row["origin"] == "human":
+        print(f"kms_encrypt: status={row['status']} origin=human (registered by an earlier run)")
+    else:
         print(
-            f"kms_encrypt (boto3 KMS per row): status={row.status} origin={row.origin} "
-            f"backend={row.backend} error={row.error!r} (declined -> failed, cooldown applies)"
+            f"kms_encrypt (boto3 KMS per row): status={row['status']} origin={row['origin']} "
+            f"backend={row['backend']} error={row['error']!r} (declined -> failed, cooldown applies)"
         )
     try:
         register_impl(
@@ -839,10 +732,10 @@ def main() -> int:
         backend=ai_backend(spark),
         inline_worker=True,
     )
-    spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")
     wb_df = spark.createDataFrame([(1,), (2,)], ["x"])
     for func in (plus_one, is_none_branch):
-        u = wait_transpiled(f"{func.__name__} (writeback) not transpiled", func, LongType())
+        u = wait_for_hit(f"{func.__name__} (writeback) not transpiled", func, LongType())
         print(
             f"{func.__name__}: transpiled={bool(u.transpiled)} "
             f"results={[r[0] for r in wb_df.select(u('x')).collect()]}"
@@ -865,7 +758,7 @@ def main() -> int:
         backend=ai_backend(spark),
         inline_worker=True,
     )
-    spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")
     u = UserDefinedFunction(plus_one, LongType())
     print(
         f"plus_one on a fresh catalog: transpiled={bool(u.transpiled)} at FIRST definition "

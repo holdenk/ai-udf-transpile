@@ -9,20 +9,13 @@ import sqlite3
 import pytest
 from review_helpers import OK, ScriptedBackend, parked, pending, run
 
-from ai_udf_transpile import approve, conf
+from ai_udf_transpile import approve
 from ai_udf_transpile.backends.base import BackendDecline
 from ai_udf_transpile.catalog.sqlite import _SCHEMA, SqliteCatalog
 from ai_udf_transpile.review import validate_annotations
 from ai_udf_transpile.targets import TranspileResult
 
 BAD = lambda **k: (False, "output differs")  # noqa: E731
-
-
-@pytest.fixture(autouse=True)
-def _reset_conf():
-    conf.reset_runtime()
-    yield
-    conf.reset_runtime()
 
 
 class Raising:
@@ -91,7 +84,8 @@ def test_new_annotations_start_the_budget_over(tmp_path):
 def test_an_old_database_gains_the_column_at_zero(tmp_path):
     path = tmp_path / "old.sqlite"
     conn = sqlite3.connect(path)
-    conn.execute(_SCHEMA.replace("    verification_retries INTEGER NOT NULL DEFAULT 0,\n", ""))
+    conn.execute(_SCHEMA)
+    conn.execute("ALTER TABLE cache DROP COLUMN verification_retries")
     conn.execute(
         "INSERT INTO cache (udf_key, source_text, param_names, input_types, input_categories, return_type, "
         "closure_fingerprint, status, attempt_count) "

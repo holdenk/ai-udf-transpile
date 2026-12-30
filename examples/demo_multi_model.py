@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pyspark.sql import SparkSession  # noqa: E402
+from _common import session_builder  # noqa: E402
 from pyspark.sql import functions as F  # noqa: E402
 
 from ai_udf_transpile.backends import ai_backend, get_backend  # noqa: E402
@@ -119,13 +119,7 @@ def main() -> int:
         print("No AI CLIs on PATH")
         return 1
 
-    spark = (
-        SparkSession.builder.master("local[*]")
-        .appName("ai-udf-transpile-multi-model")
-        .config("spark.ui.enabled", "false")
-        .config("spark.sql.ansi.enabled", "true")
-        .getOrCreate()
-    )
+    spark = session_builder("ai-udf-transpile-multi-model").getOrCreate()
 
     print(f"=== MULTI-MODEL TRANSPILATION ({', '.join(backend_names)}) ===\n")
 
@@ -151,7 +145,7 @@ def main() -> int:
         for name, func, rtype, itypes, df_key in UDFS:
             job = _job_for(func, itypes, rtype)
             print(f"--- {name} ---")
-            candidates: list[tuple[str, str, str]] = []  # (backend, model, sql)
+            answers: list[Optional[str]] = []  # one per backend; None for a Java rewrite
 
             for bname in backend_names:
                 backend = get_backend(bname, spark)
@@ -162,21 +156,22 @@ def main() -> int:
                     print(f"  {bname:<10} DECLINED")
                     continue
                 _, model, result = got
-                sql = result.sql or "(java)"
-                print(f"  {bname:<10} model={model:<20} {_short(sql)}")
-                candidates.append((bname, model, sql))
-                all_candidates.append((name, bname, model, sql))
+                print(f"  {bname:<10} model={model:<20} {_short(result.sql or result.java_source)}")
+                answers.append(result.sql)
+                if result.sql:  # only SQL can be compared as text and benchmarked here
+                    all_candidates.append((name, bname, model, result.sql))
 
-            if not candidates:
+            if not answers:
                 print("  (all backends declined)\n")
                 continue
 
-            sqls = [c[2] for c in candidates if c[2] != "(java)"]
-            unique = len(set(sqls))
-            if unique == 1:
-                print(f"  >> all {len(candidates)} model(s) AGREE\n")
+            unique = len(set(answers))
+            if None in answers:
+                print("  >> not all SQL: not compared\n")
+            elif unique == 1:
+                print(f"  >> all {len(answers)} model(s) AGREE\n")
             else:
-                print(f"  >> {len(candidates)} models, {unique} distinct SQL(s) -- DIVERGENCE\n")
+                print(f"  >> {len(answers)} models, {unique} distinct SQL(s) -- DIVERGENCE\n")
 
     # --- success rate table, from the catalog the other examples filled ---
     shared = os.environ.get("AI_UDF_TRANSPILE_SQLITE")

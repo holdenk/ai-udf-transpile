@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from review_helpers import job_for
 
 from ai_udf_transpile.backends.base import BackendDecline
 from ai_udf_transpile.backends.fake import (
@@ -20,20 +21,6 @@ from ai_udf_transpile.sandbox import make_sandbox
 from ai_udf_transpile.targets import TranspileJob
 
 
-def _job_for(func, **kwargs) -> TranspileJob:
-    src = canonical_source_from_func(func)
-    params = list(func.__code__.co_varnames[: func.__code__.co_argcount])
-    return TranspileJob(
-        udf_key="k",
-        source_text=src,
-        param_names=params,
-        input_types=kwargs.get("input_types", ["bigint"] * len(params)),
-        input_categories=kwargs.get("input_categories", ["numeric"] * len(params)),
-        return_type=kwargs.get("return_type", "bigint"),
-        captures={},
-    )
-
-
 def test_fixtures_cover_annotated_defs():
     assert canonical_source_from_func(plus_one) in FIXTURES
     assert canonical_source_from_func(is_none_branch) in FIXTURES
@@ -44,7 +31,7 @@ def test_fixtures_cover_annotated_defs():
 
 def test_plus_one_sql():
     backend = FakeBackend()
-    job = _job_for(plus_one)
+    job = job_for(plus_one)
     with make_sandbox(job) as sandbox:
         result = backend.run(job, sandbox)
         assert (Path(sandbox) / "OUT.sql").read_text().strip() == "_udf_param_0 + 1"
@@ -54,17 +41,17 @@ def test_plus_one_sql():
 
 def test_greet_and_branch_and_bool():
     backend = FakeBackend()
-    with make_sandbox(_job_for(greet, input_types=["string"], return_type="string")) as sandbox:
-        assert backend.run(_job_for(greet, input_types=["string"], return_type="string"), sandbox).sql == (
+    with make_sandbox(job_for(greet, input_types=["string"], return_type="string")) as sandbox:
+        assert backend.run(job_for(greet, input_types=["string"], return_type="string"), sandbox).sql == (
             "concat('hi ', _udf_param_0)"
         )
-    with make_sandbox(_job_for(is_none_branch)) as sandbox:
-        assert "IS NULL" in backend.run(_job_for(is_none_branch), sandbox).sql
+    with make_sandbox(job_for(is_none_branch)) as sandbox:
+        assert "IS NULL" in backend.run(job_for(is_none_branch), sandbox).sql
     with make_sandbox(
-        _job_for(both_positive, input_types=["bigint", "bigint"], return_type="boolean")
+        job_for(both_positive, input_types=["bigint", "bigint"], return_type="boolean")
     ) as sandbox:
         result = backend.run(
-            _job_for(both_positive, input_types=["bigint", "bigint"], return_type="boolean"),
+            job_for(both_positive, input_types=["bigint", "bigint"], return_type="boolean"),
             sandbox,
         )
         assert "AND" in result.sql
@@ -72,7 +59,7 @@ def test_greet_and_branch_and_bool():
 
 def test_always_decline():
     backend = FakeBackend()
-    job = _job_for(always_decline)
+    job = job_for(always_decline)
     with make_sandbox(job) as sandbox:
         with pytest.raises(BackendDecline):
             backend.run(job, sandbox)
@@ -94,7 +81,7 @@ def test_unknown_source_declines():
 
 
 def _job_with_targets(func, targets, **kwargs) -> TranspileJob:
-    job = _job_for(func, **kwargs)
+    job = job_for(func, **kwargs)
     job.targets = list(targets)
     return job
 

@@ -15,6 +15,7 @@ import types
 from pathlib import Path
 
 import pytest
+from review_helpers import job_for, pending
 
 from ai_udf_transpile import conf, rustc
 from ai_udf_transpile.backends.base import BackendDecline
@@ -25,40 +26,23 @@ from ai_udf_transpile.backends.fake import (
     PLUS_ONE_RS,
     FakeBackend,
     collatz_steps,
+    plus_one,
 )
 from ai_udf_transpile.catalog import CacheRow
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
-from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.sandbox import make_sandbox, write_sandbox
 from ai_udf_transpile.targets import (
     KIND_RUST,
     OPT_IN_KINDS,
-    RESERVED_KINDS,
     SERVABLE_KINDS,
     TranspileJob,
     TranspileResult,
 )
 from ai_udf_transpile.transpiler import _reconstruct_rust
-from ai_udf_transpile.verify import hypothesis_check, rejected_rewrite
+from ai_udf_transpile.verify import hypothesis_check, pinned_param, rejected_rewrite
 from ai_udf_transpile.worker import process_row
 
 _COMET_PLUGIN = "org.apache.spark.CometPlugin"
-
-
-def _job(func=collatz_steps, *, targets=None, input_types=None, return_type="bigint") -> TranspileJob:
-    params = list(func.__code__.co_varnames[: func.__code__.co_argcount])
-    job = TranspileJob(
-        udf_key="k",
-        source_text=canonical_source_from_func(func),
-        param_names=params,
-        input_types=input_types or ["bigint"] * len(params),
-        input_categories=["numeric"] * len(params),
-        return_type=return_type,
-        captures={},
-    )
-    if targets is not None:
-        job.targets = targets
-    return job
 
 
 class _Conf:
@@ -110,10 +94,9 @@ def _comet_session(**overrides):
 # -- the kind itself ----------------------------------------------------------
 
 
-def test_rust_is_an_opt_in_kind_not_a_reserved_one():
+def test_rust_is_an_opt_in_kind():
     assert KIND_RUST in OPT_IN_KINDS
     assert KIND_RUST in SERVABLE_KINDS
-    assert KIND_RUST not in RESERVED_KINDS
     assert KIND_RUST not in conf.get_csv(conf.TARGETS, None)
     assert KIND_RUST not in TranspileJob("k", "", [], [], [], "bigint").targets
 
@@ -198,7 +181,7 @@ def test_call_expr_casts_every_argument():
     # Comet's analyzer check inserts no casts: an int column into a bigint
     # parameter fails analysis unless the call casts.
     assert rustc.call_expr("f", ["bigint", "string"]) == (
-        "f(CAST(_udf_param_0 AS BIGINT), CAST(_udf_param_1 AS STRING))"
+        f"f(CAST({pinned_param(0, ['bigint'])} AS BIGINT), CAST(_udf_param_1 AS STRING))"
     )
     assert rustc.call_expr("f", []) == "f()"
 
@@ -406,12 +389,14 @@ def test_rust_on_stdout(tmp_path):
 
 
 def test_prompt_offers_rust_only_when_the_job_accepts_it(tmp_path):
-    plain = write_sandbox(tmp_path / "plain", _job())
+    plain = write_sandbox(tmp_path / "plain", job_for(collatz_steps))
     text = (plain / "PROMPT.md").read_text(encoding="utf-8")
     assert "OUT.rs" not in text and "Rust" not in text
     assert "rust_signature" not in (plain / "types.json").read_text(encoding="utf-8")
 
-    offered = write_sandbox(tmp_path / "rust", _job(targets=["catalyst", "java_udf", "rust"]))
+    offered = write_sandbox(
+        tmp_path / "rust", job_for(collatz_steps, targets=["catalyst", "java_udf", "rust"])
+    )
     text = (offered / "PROMPT.md").read_text(encoding="utf-8")
     signature = "pub fn udf(arg0: Option<i64>) -> Result<Option<i64>, String>"
     assert "## Rust target (`OUT.rs`)" in text
@@ -423,7 +408,7 @@ def test_prompt_offers_rust_only_when_the_job_accepts_it(tmp_path):
 
 
 def test_prompt_never_offers_rust_for_unsupported_types(tmp_path):
-    job = _job(targets=["catalyst", "java_udf", "rust"], input_types=["array<string>"])
+    job = job_for(collatz_steps, targets=["catalyst", "java_udf", "rust"], input_types=["array<string>"])
     root = write_sandbox(tmp_path, job)
     assert "OUT.rs" not in (root / "PROMPT.md").read_text(encoding="utf-8")
 
@@ -447,14 +432,14 @@ def test_rust_prompt_covers_the_lookalikes():
 
 
 def test_fake_declines_a_rust_fixture_the_job_does_not_accept():
-    job = _job()
+    job = job_for(collatz_steps)
     with make_sandbox(job) as sandbox:
         with pytest.raises(BackendDecline, match="does not accept"):
             FakeBackend().run(job, sandbox)
 
 
 def test_fake_serves_a_rust_fixture_when_offered():
-    job = _job(targets=["catalyst", "java_udf", "rust"])
+    job = job_for(collatz_steps, targets=["catalyst", "java_udf", "rust"])
     with make_sandbox(job) as sandbox:
         result = FakeBackend().run(job, sandbox)
         assert (Path(sandbox) / "OUT.rs").read_text(encoding="utf-8") == COLLATZ_STEPS_RS
@@ -695,19 +680,9 @@ class _RustBackend:
         return TranspileResult(kind=KIND_RUST, rust_source=PLUS_ONE_RS, model="stub-1")
 
 
-def _pending(tmp_path, input_types=None) -> SqliteCatalog:
+def _pending(tmp_path, types=None):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    cat.insert_pending(
-        udf_key="k",
-        source_text="def f(x: int) -> int:\n    return x + 1\n",
-        param_names=["x"],
-        input_types=input_types or ["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat, func=plus_one, types=types)
     assert cat.claim("k", "stub")
     return cat
 
@@ -723,7 +698,7 @@ def test_worker_refuses_rust_nobody_asked_for(tmp_path):
 
 
 def test_worker_refuses_rust_for_types_the_contract_cannot_carry(tmp_path):
-    cat = _pending(tmp_path, input_types=["array<string>"])
+    cat = _pending(tmp_path, types=["array<string>"])
     process_row(cat, cat.get("k"), _RustBackend(), spark=None, verify_fn=lambda **k: (True, None))
     assert "rust target does not support (array<string>) -> bigint" in cat.get("k").error
 
@@ -975,8 +950,11 @@ def test_cli_backend_passes_the_job_targets(tmp_path):
 
     backend = CliBackend(CLAUDE_SPEC, runner=runner)
     (tmp_path / "PROMPT.md").write_text("p", encoding="utf-8")
-    assert backend.run(_job(), tmp_path).kind == "java_udf"
-    assert backend.run(_job(targets=["catalyst", "java_udf", "rust"]), tmp_path).kind == KIND_RUST
+    assert backend.run(job_for(collatz_steps), tmp_path).kind == "java_udf"
+    assert (
+        backend.run(job_for(collatz_steps, targets=["catalyst", "java_udf", "rust"]), tmp_path).kind
+        == KIND_RUST
+    )
 
 
 def test_unbuildable_memo_is_per_toolchain(probe, monkeypatch):
@@ -1169,7 +1147,6 @@ def test_scan_allows_a_call_chain_without_a_cycle():
 def test_local_sdk_identity_includes_the_workspace_manifest(tmp_path, monkeypatch):
     for key in ("AI_UDF_TRANSPILE_COMET_HOME", "COMET_HOME"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(rustc, "_PATH_SDKS", {})
     _fake_checkout(tmp_path / "comet", arrow="59.2.0")
     conf.set_value(conf.RUST_COMET_SDK, str(tmp_path / "comet"))
     before = rustc.resolve_sdk().ident
@@ -1183,7 +1160,6 @@ def test_local_sdk_identity_includes_its_build_script(tmp_path, monkeypatch):
     """A build.rs change (nothing in src/ or the manifests) is a new SDK, not a cache hit."""
     for key in ("AI_UDF_TRANSPILE_COMET_HOME", "COMET_HOME"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(rustc, "_PATH_SDKS", {})
     _fake_checkout(tmp_path / "comet", arrow="59.2.0")
     conf.set_value(conf.RUST_COMET_SDK, str(tmp_path / "comet"))
     crate = rustc.resolve_sdk().path
@@ -1588,7 +1564,7 @@ def test_a_session_that_cannot_run_rust_never_parks_the_rust_row(tmp_path):
 
 
 @pytest.mark.spark  # the transpiler hook imports pyspark (no JVM started)
-def test_no_rust_routing_forces_the_twin_key(tmp_path):
+def test_twin_routing_forces_the_twin_key(tmp_path):
     """The worker's smoke test of a twin row must reconstruct that row, even where Rust runs."""
     import ast
 
@@ -1608,7 +1584,7 @@ def test_no_rust_routing_forces_the_twin_key(tmp_path):
                 None, tree, tree.body[0], ["name"], "string"
             )
 
-        with T.no_rust_routing():
+        with T.twin_routing({KIND_RUST}):
             call()  # MISS under the twin key, with no base row at all
         (version,) = [r[0] for r in cat._conn.execute("SELECT spark_version FROM cache")]
         assert version.endswith("+no-rust")

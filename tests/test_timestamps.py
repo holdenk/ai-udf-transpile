@@ -5,20 +5,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-import ai_udf_transpile.catalog as catalog_mod
-from ai_udf_transpile.catalog import iso_now, parse_iso
+from ai_udf_transpile.catalog import iso_format, iso_now, parse_iso
 
 
-def test_same_second_stamps_are_ordered(monkeypatch):
-    times = iter(
-        [
-            datetime(2026, 12, 10, 10, 0, 0, 100_000, tzinfo=timezone.utc),
-            datetime(2026, 12, 10, 10, 0, 0, 200_000, tzinfo=timezone.utc),
-        ]
-    )
-    monkeypatch.setattr(catalog_mod, "utc_now", lambda: next(times))
-    first, second = iso_now(), iso_now()
-    assert first < second
+def test_same_second_stamps_are_ordered():
+    first = datetime(2026, 12, 10, 10, 0, 0, 100_000, tzinfo=timezone.utc)
+    assert iso_format(first) < iso_format(first.replace(microsecond=200_000))
 
 
 def test_stamps_sort_after_older_second_resolution_rows():

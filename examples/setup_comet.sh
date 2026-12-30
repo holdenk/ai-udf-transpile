@@ -173,7 +173,7 @@ done
 # --spark 4.3) only has jars, whose names carry the same two facts.
 SPARK_CORE_JAR=""
 if [ ! -f "$SPARK_HOME_ARG/pom.xml" ]; then
-  SPARK_CORE_JAR="$(ls "$SPARK_HOME_ARG"/jars/spark-core_*.jar 2>/dev/null | head -n1)"
+  SPARK_CORE_JAR="$(ls "$SPARK_HOME_ARG"/jars/spark-core_*.jar 2>/dev/null | head -n1 || true)"
   [ -n "$SPARK_CORE_JAR" ] \
     || error "no pom.xml and no jars/spark-core_*.jar under $SPARK_HOME_ARG"
 fi

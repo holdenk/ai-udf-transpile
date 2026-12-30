@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Optional
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -181,24 +181,27 @@ def default_max_examples() -> str:
 
 
 ANSI_ENABLED = "spark.sql.ansi.enabled"
+ARROW_UDFS = "spark.sql.execution.pythonUDF.arrow.enabled"
 
 
 class AnsiModeRequired(RuntimeError):
     """Raised when this plugin is asked to run on a session with ANSI mode off."""
 
 
-def ansi_enabled(spark: Any) -> bool:
-    """True only when ``spark.sql.ansi.enabled`` reads back as ``true``.
-
-    An unreadable conf counts as off: every rewrite is written and verified
-    against ANSI semantics (overflow and bad casts raise, divide-by-zero
-    raises), so a session we cannot confirm is ANSI is one we do not run in.
-    """
+def spark_flag(spark: Any, key: str) -> bool:
+    """True only when one of Spark's own confs reads back as ``true``; unreadable is off."""
     try:
-        value = spark.conf.get(ANSI_ENABLED)
+        return str(spark.conf.get(key)).strip().lower() == "true"
     except Exception:
         return False
-    return value is not None and str(value).strip().lower() == "true"
+
+
+def ansi_enabled(spark: Any) -> bool:
+    """Every rewrite is written and verified against ANSI semantics (overflow, bad
+    casts and divide-by-zero raise), so a session we cannot confirm is ANSI is one
+    we do not run in.
+    """
+    return spark_flag(spark, ANSI_ENABLED)
 
 
 def require_ansi(spark: Any, what: str = "ai_udf_transpile") -> None:
@@ -234,10 +237,10 @@ def default_for(key: str) -> str:
     return dynamic() if dynamic else DEFAULTS.get(key, "")
 
 
-def get_value(key: str, spark: Any = None, default: Optional[str] = None) -> str:
+def get_value(key: str, spark: Any = None) -> str:
     if key in _RUNTIME:
         return _RUNTIME[key]
-    fallback = default if default is not None else default_for(key)
+    fallback = default_for(key)
     if spark is None:
         return fallback
     try:

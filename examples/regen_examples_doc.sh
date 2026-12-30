@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regenerate docs/EXAMPLES_TRANSPILED.md from real AI backends (never the
 # fake one). Default backend is ensemble: CoCo answers, and when CoCo
-# declines or errors (auth, rate limit), cursor gets the row. Every example
+# declines or errors (auth, rate limit), Claude gets the row. Every example
 # runs twice against one fresh SQLite cache: pass one is the cache miss that
 # waits on the backend, pass two is the cache hit where things actually
 # party on. Then dump the cache.
@@ -15,7 +15,7 @@
 # bench_catalog.py is the coverage bench -- every cached function attempts every
 # transpiled arm and gets numbers or a loud skip; micro/tpcds add deeper arms.
 #
-#   examples/regen_examples_doc.sh                                     # CoCo, cursor fallback
+#   examples/regen_examples_doc.sh                                     # CoCo, Claude fallback
 #   AI_UDF_TRANSPILE_BACKEND=claude examples/regen_examples_doc.sh
 #   examples/regen_examples_doc.sh --rust-accel                     # extra run_demos.sh flags
 set -u -o pipefail

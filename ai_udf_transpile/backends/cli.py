@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -34,47 +33,30 @@ def parse_sandbox(sandbox: Path, stdout: str = "", targets: Optional[list[str]] 
     stdout) from a job that was never shown the Rust rules must not shadow a
     Java answer, or become a refused row in a session that cannot run it.
     """
-    sql_path = sandbox / "OUT.sql"
-    rust_path = sandbox / "OUT.rs"
-    java_path = sandbox / "OUT.java"
     rust_ok = targets is None or KIND_RUST in targets
-    # DECLINE is cheap and final (prompt.md): a DECLINE file never falls
-    # through to leftovers in the other file or stdout.
-    if sql_path.exists():
-        sql = sql_path.read_text(encoding="utf-8").strip()
-        if sql and sql.upper() == "DECLINE":
-            raise BackendDecline("OUT.sql: DECLINE")
-        if sql:
-            return TranspileResult(kind=KIND_CATALYST, sql=sql)
+    if sql := _answer(sandbox / "OUT.sql"):
+        return TranspileResult(kind=KIND_CATALYST, sql=sql)
     # Same order the prompt gives: SQL, then Rust (only ever asked for when
     # the job accepts it), then Java.
-    if rust_ok and rust_path.exists():
-        source = rust_path.read_text(encoding="utf-8").strip()
-        if source and source.upper() == "DECLINE":
-            raise BackendDecline("OUT.rs: DECLINE")
-        if source:
-            return TranspileResult(kind=KIND_RUST, rust_source=source)
-    if java_path.exists():
-        source = java_path.read_text(encoding="utf-8").strip()
-        if source and source.upper() == "DECLINE":
-            raise BackendDecline("OUT.java: DECLINE")
-        if source:
-            # OUT.cu rides on OUT.java only: the Java class is the CPU path a
-            # kernel needs, and a Catalyst rewrite already runs on the GPU.
-            kernel = _kernel_source(sandbox)
-            return TranspileResult(
-                kind=KIND_GPU_KERNEL if kernel else KIND_JAVA_UDF,
-                java_source=source,
-                class_name=extract_java_class(source),
-                entry=kernel,
-            )
+    if rust_ok and (source := _answer(sandbox / "OUT.rs")):
+        return TranspileResult(kind=KIND_RUST, rust_source=source)
+    if source := _answer(sandbox / "OUT.java"):
+        # OUT.cu rides on OUT.java only: the Java class is the CPU path a
+        # kernel needs, and a Catalyst rewrite already runs on the GPU.
+        kernel = _kernel_source(sandbox)
+        return TranspileResult(
+            kind=KIND_GPU_KERNEL if kernel else KIND_JAVA_UDF,
+            java_source=source,
+            class_name=extract_java_class(source),
+            entry=kernel,
+        )
+    if not rust_ok and (sandbox / "OUT.rs").exists():
+        raise BackendDecline("only OUT.rs, and this job does not accept Rust")
     text = (stdout or "").strip()
     if not text:
         # No files, no stdout: the CLI itself failed (crash, auth, rate limit).
         # An explicit DECLINE is the model deciding; silence is an error, and
         # errors get retried instead of cooling down like a decline.
-        if not rust_ok and rust_path.exists():
-            raise BackendDecline("only OUT.rs, and this job does not accept Rust")
         raise BackendError("empty CLI output (no OUT.sql, OUT.rs, OUT.java, or stdout)")
     if text.upper().startswith("DECLINE"):
         raise BackendDecline(text)
@@ -93,6 +75,18 @@ def parse_sandbox(sandbox: Path, stdout: str = "", targets: Optional[list[str]] 
         )
     sql = rest.strip() if first.strip().upper() == "SQL" else text
     return TranspileResult(kind=KIND_CATALYST, sql=sql)
+
+
+def _answer(path: Path) -> str:
+    """The text of one output file, "" when absent or blank.
+
+    DECLINE is cheap and final (prompt.md): a DECLINE file never falls
+    through to leftovers in the other files or stdout.
+    """
+    text = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+    if text.upper() == "DECLINE":
+        raise BackendDecline(f"{path.name}: DECLINE")
+    return text
 
 
 def _kernel_source(sandbox: Path) -> Optional[str]:
@@ -124,6 +118,7 @@ def _parse_claude_json(stdout: str) -> tuple[str, str]:
     """Extract (model, result_text) from claude's ``--output-format json`` stdout.
 
     Falls back to ("", original stdout) when the output is not a JSON object.
+    An ``is_error`` result is the CLI's own message, not an answer: no text.
     """
     text = (stdout or "").strip()
     if not text.startswith("{"):
@@ -140,7 +135,7 @@ def _parse_claude_json(stdout: str) -> tuple[str, str]:
         model = str(next(iter(usage.keys())))
     if not model and data.get("model"):
         model = str(data["model"])
-    result_text = data.get("result")
+    result_text = None if data.get("is_error") else data.get("result")
     return model, (result_text if isinstance(result_text, str) else "")
 
 
@@ -172,7 +167,7 @@ def _parse_coco_json(stdout: str) -> tuple[str, str]:
                 model = str(message["model"])
         elif kind == "system" and not model and data.get("model"):
             model = str(data["model"])
-        elif kind == "result" and isinstance(data.get("result"), str):
+        elif kind == "result" and isinstance(data.get("result"), str) and not data.get("is_error"):
             result_text = data["result"]
     if not seen_json:
         return "", stdout
@@ -182,11 +177,10 @@ def _parse_coco_json(stdout: str) -> tuple[str, str]:
 @dataclass(frozen=True)
 class CliSpec:
     name: str
-    default_binary: str
     binary_conf_key: str
     argv: ArgvBuilder
-    model_conf_key: Optional[str] = None
-    model_flag: Optional[str] = None
+    model_conf_key: str
+    model_flag: str
     json_parser: Optional[Callable[[str], tuple[str, str]]] = None
 
 
@@ -265,7 +259,6 @@ def codex_argv(binary: str, sandbox: Path, prompt_text: str) -> list[str]:
 
 COCO_SPEC = CliSpec(
     name="coco",
-    default_binary=conf.DEFAULTS[conf.BINARY_COCO],
     binary_conf_key=conf.BINARY_COCO,
     argv=coco_argv,
     model_conf_key=conf.MODEL_COCO,
@@ -274,7 +267,6 @@ COCO_SPEC = CliSpec(
 )
 PI_SPEC = CliSpec(
     name="pi",
-    default_binary=conf.DEFAULTS[conf.BINARY_PI],
     binary_conf_key=conf.BINARY_PI,
     argv=pi_argv,
     model_conf_key=conf.MODEL_PI,
@@ -282,7 +274,6 @@ PI_SPEC = CliSpec(
 )
 CURSOR_SPEC = CliSpec(
     name="cursor",
-    default_binary=conf.DEFAULTS[conf.BINARY_CURSOR],
     binary_conf_key=conf.BINARY_CURSOR,
     argv=cursor_argv,
     model_conf_key=conf.MODEL_CURSOR,
@@ -290,7 +281,6 @@ CURSOR_SPEC = CliSpec(
 )
 CLAUDE_SPEC = CliSpec(
     name="claude",
-    default_binary=conf.DEFAULTS[conf.BINARY_CLAUDE],
     binary_conf_key=conf.BINARY_CLAUDE,
     argv=claude_argv,
     model_conf_key=conf.MODEL_CLAUDE,
@@ -299,12 +289,13 @@ CLAUDE_SPEC = CliSpec(
 )
 CODEX_SPEC = CliSpec(
     name="codex",
-    default_binary=conf.DEFAULTS[conf.BINARY_CODEX],
     binary_conf_key=conf.BINARY_CODEX,
     argv=codex_argv,
     model_conf_key=conf.MODEL_CODEX,
     model_flag="--model",
 )
+
+CLI_SPECS = {spec.name: spec for spec in (COCO_SPEC, PI_SPEC, CLAUDE_SPEC, CODEX_SPEC, CURSOR_SPEC)}
 
 
 class CliBackend:
@@ -315,12 +306,10 @@ class CliBackend:
         self._runner = runner or subprocess.run
 
     def binary(self) -> str:
-        return conf.get_value(self.spec.binary_conf_key, self.spark, self.spec.default_binary)
+        return conf.get_value(self.spec.binary_conf_key, self.spark)
 
     def model(self) -> str:
-        if not self.spec.model_conf_key:
-            return ""
-        return conf.get_value(self.spec.model_conf_key, self.spark, "").strip()
+        return conf.get_value(self.spec.model_conf_key, self.spark).strip()
 
     def reported_model(self) -> str:
         """Model to record in the catalog: the configured model or ``<name>-unknown``.
@@ -333,7 +322,7 @@ class CliBackend:
     def build_argv(self, sandbox: Path, prompt_text: str) -> list[str]:
         argv = self.spec.argv(self.binary(), sandbox, prompt_text)
         model = self.model()
-        if model and self.spec.model_flag:
+        if model:
             # Right after the binary: safe regardless of where the prompt sits.
             argv = [argv[0], self.spec.model_flag, model] + argv[1:]
         return argv
@@ -343,7 +332,6 @@ class CliBackend:
         prompt_text = prompt_path.read_text(encoding="utf-8") if prompt_path.exists() else ""
         argv = self.build_argv(sandbox, prompt_text)
         timeout = conf.get_int(conf.CLI_TIMEOUT, self.spark)
-        env = os.environ.copy()
         logger.debug("running CLI backend %s: %s", self.name, argv)
         try:
             completed = self._runner(
@@ -353,31 +341,35 @@ class CliBackend:
                 stdin=subprocess.DEVNULL,
                 text=True,
                 timeout=timeout,
-                env=env,
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
             raise BackendError(f"{self.name} timed out after {timeout}s") from exc
-        except FileNotFoundError as exc:
-            raise BackendError(f"{self.name} binary not found: {argv[0]}") from exc
-        stdout = completed.stdout or ""
+        except OSError as exc:
+            # Not found, not executable, or a prompt past the argv size limit.
+            raise BackendError(f"{self.name} could not run {argv[0]}: {exc}") from exc
+        output = answer = completed.stdout or ""
         stderr = completed.stderr or ""
-        if completed.returncode not in (0, None):
-            # Still try to parse sandbox outputs; some CLIs exit non-zero after writing files.
-            logger.debug("%s exit %s stderr=%s", self.name, completed.returncode, stderr[:500])
         model = self.model()
         if self.spec.json_parser:
-            detected, stdout = self.spec.json_parser(stdout)
+            detected, answer = self.spec.json_parser(output)
             model = model or detected
+        if completed.returncode:
+            # What a failed CLI prints is its error, not a rewrite. Files still
+            # count: some CLIs exit non-zero after writing them.
+            answer = ""
         try:
             targets = list(job.targets) if job is not None else None
-            result = parse_sandbox(sandbox, stdout, targets=targets)
+            result = parse_sandbox(sandbox, answer, targets=targets)
         except BackendDecline as exc:
             if model:
                 exc.model = model  # the worker records it on the declined row
             raise
         except Exception as exc:
-            raise BackendError(f"{self.name} produced no rewrite: {exc}; stderr={stderr[:300]}") from exc
+            raise BackendError(
+                f"{self.name} produced no rewrite (exit {completed.returncode}): {exc}; "
+                f"stdout={output[:300]} stderr={stderr[:300]}"
+            ) from exc
         if not result.model:
             result.model = model or f"{self.name}-unknown"
         return result

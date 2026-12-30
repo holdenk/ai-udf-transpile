@@ -91,7 +91,8 @@ def disassembly_text(source_text: str) -> str:
     except SyntaxError:
         return ""
     for const in module.co_consts:
-        if isinstance(const, types.CodeType):
+        # Python 3.14 compiles an annotated def's __annotate__ first.
+        if isinstance(const, types.CodeType) and const.co_name != "__annotate__":
             return dis.Bytecode(const).dis()
     return ""
 

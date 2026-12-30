@@ -34,8 +34,10 @@ from __future__ import annotations
 
 import json
 import time
+from functools import partial
 
 import pytest
+from review_helpers import check_sql
 
 pytest.importorskip("pyspark")
 
@@ -45,11 +47,8 @@ from pyspark.sql.udf import UserDefinedFunction
 
 from ai_udf_transpile import conf, enable, register_impl
 from ai_udf_transpile.backends.fake import BSPIn
-from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.sampling import _encode, decode_args
-from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
 from ai_udf_transpile.transpiler import get_catalog
-from ai_udf_transpile.verify import hypothesis_check
 
 pytestmark = pytest.mark.spark
 
@@ -81,18 +80,9 @@ BSP_SAMPLES = [
 ARRAY_CATEGORIES = "numeric,string,bool,binary,array"
 
 
-def _check(sql, spark, samples=None, party_on_strings=False):
-    return hypothesis_check(
-        source_text=canonical_source_from_func(BSPIn),
-        captures={},
-        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
-        input_types=["string", "string", "array<string>", "array<string>"],
-        return_type="int",
-        spark=spark,
-        max_examples=20,
-        samples=samples,
-        party_on_strings=party_on_strings,
-    )
+_check = partial(
+    check_sql, BSPIn, input_types=["string", "string", "array<string>", "array<string>"], return_type="int"
+)
 
 
 def test_pasted_code_raises_as_written():

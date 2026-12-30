@@ -2,30 +2,19 @@
 from __future__ import annotations
 
 import pytest
+from review_helpers import pending
 
 from ai_udf_transpile import conf, enable, shutdown
 from ai_udf_transpile.backends.base import BackendDecline
 from ai_udf_transpile.backends.fake import FakeBackend, always_decline, plus_one
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
-from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.targets import TranspileResult
 from ai_udf_transpile.worker import inline_thread_alive, poll_once, process_row
 
 
 def test_process_row_fake_success(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    src = canonical_source_from_func(plus_one)
-    cat.insert_pending(
-        udf_key="k",
-        source_text=src,
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat, func=plus_one)
     assert cat.claim("k", "fake")
     process_row(cat, cat.get("k"), FakeBackend(), spark=None, verify_fn=lambda **k: (True, None))
     row = cat.get("k")
@@ -37,21 +26,10 @@ def test_process_row_fake_success(tmp_path):
 # A string row is only served with partyOnStrings on, so the worker verifies it
 # with the built-in strings even in a session with the flag off.
 def test_process_row_verifies_strings_with_party_even_when_off(tmp_path):
-    from ai_udf_transpile.backends.fake import greet
 
     conf.set_value(conf.PARTY_ON_STRINGS, "false")
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    cat.insert_pending(
-        udf_key="k",
-        source_text=canonical_source_from_func(greet),
-        param_names=["name"],
-        input_types=["string"],
-        input_categories=["string"],
-        return_type="string",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat)
     assert cat.claim("k", "fake")
     seen = []
 
@@ -65,18 +43,7 @@ def test_process_row_verifies_strings_with_party_even_when_off(tmp_path):
 
 def test_process_row_hypothesis_failure_keeps_candidate(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    src = canonical_source_from_func(plus_one)
-    cat.insert_pending(
-        udf_key="k",
-        source_text=src,
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat, func=plus_one)
     assert cat.claim("k", "fake")
     process_row(cat, cat.get("k"), FakeBackend(), spark=None, verify_fn=lambda **k: (False, "mismatch"))
     row = cat.get("k")
@@ -87,18 +54,7 @@ def test_process_row_hypothesis_failure_keeps_candidate(tmp_path):
 
 def test_rejected_human_candidate_retries_on_backend(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    src = canonical_source_from_func(plus_one)
-    cat.insert_pending(
-        udf_key="k",
-        source_text=src,
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat, func=plus_one)
     assert cat.claim("k", "human")
     cat.mark_failed(
         "k", "mismatch", origin="human", result=TranspileResult(kind="catalyst", sql="_udf_param_0 + 2")
@@ -116,18 +72,7 @@ def test_rejected_human_candidate_retries_on_backend(tmp_path):
 
 def test_process_row_records_the_tolerance_it_checked(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    src = canonical_source_from_func(plus_one)
-    cat.insert_pending(
-        udf_key="k",
-        source_text=src,
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat, func=plus_one)
     assert cat.claim("k", "fake")
     conf.set_value(conf.TOLERANCE, "0.01")
     process_row(cat, cat.get("k"), FakeBackend(), spark=None, verify_fn=lambda **k: (True, None))
@@ -138,18 +83,7 @@ def test_process_row_records_the_tolerance_it_checked(tmp_path):
 
 def test_process_row_fake_decline_marks_failed(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    src = canonical_source_from_func(always_decline)
-    cat.insert_pending(
-        udf_key="k",
-        source_text=src,
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat, func=always_decline)
     assert cat.claim("k", "fake")
     process_row(cat, cat.get("k"), FakeBackend(), spark=None, verify_fn=lambda **k: (True, None))
     row = cat.get("k")
@@ -178,18 +112,7 @@ class _DecliningDetectedModelBackend:
 
 def _run_decline(backend, tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    src = canonical_source_from_func(always_decline)
-    cat.insert_pending(
-        udf_key="k",
-        source_text=src,
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat, func=always_decline)
     assert cat.claim("k", "coco")
     process_row(cat, cat.get("k"), backend, spark=None, verify_fn=lambda **k: (True, None))
     return cat.get("k")
@@ -211,18 +134,7 @@ def test_decline_records_detected_model(tmp_path):
 
 def test_poll_once_claims_one(tmp_path):
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    src = canonical_source_from_func(plus_one)
-    cat.insert_pending(
-        udf_key="k",
-        source_text=src,
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat, func=plus_one)
     assert poll_once(cat, FakeBackend(), spark=None, verify_fn=lambda **k: (True, None))
     assert cat.get("k").status == "success"
     assert poll_once(cat, FakeBackend(), spark=None, verify_fn=lambda **k: (True, None)) is False

@@ -64,6 +64,7 @@ def main() -> int:
         .config("spark.ui.enabled", "false")
         .config("spark.driver.host", "127.0.0.1")
         .config("spark.sql.ansi.enabled", "true")
+        .config("spark.sql.execution.pythonUDF.arrow.enabled", "false")
         .config("spark.sql.experimental.optimizer.transpilePyUDFs", "true")
         .config("spark.sql.experimental.optimizer.pyTranspilers", "ai")
         .getOrCreate()
