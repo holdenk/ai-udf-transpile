@@ -123,6 +123,7 @@ from ai_udf_transpile import enable, register_impl
 
 spark = SparkSession.builder.getOrCreate()
 spark.conf.set("spark.sql.ansi.enabled", "true")  # required: enable() raises without it
+spark.conf.set("spark.sql.execution.pythonUDF.arrow.enabled", "false")  # see below
 enable(spark, backend="coco")  # or pi / claude / codex / cursor / auto
 
 from pyspark.sql.functions import udf
@@ -135,6 +136,17 @@ def plus_one(x: int) -> int:
 
 f = udf(plus_one, LongType())  # first call: Python path; worker may fill cache
 ```
+
+Spark 4.3 turns `spark.sql.execution.pythonUDF.arrow.enabled` on by default.
+With pandas and pyarrow installed, a plain `udf()` is then an Arrow UDF,
+which Spark never offers to transpilers. Turn it off as above, or pass
+`udf(..., useArrow=False)` to the UDFs to transpile. `enable()` only warns,
+because the setting changes type coercion for every UDF in the session.
+
+A UDF whose behaviour depends on more than its source and simple constants
+stays in Python: bound methods, functions that rebind a name outside themselves
+(`global`, `nonlocal`), and captures other than literals, tuples of literals and stdlib modules (an enum
+member or a NumPy scalar is not a literal).
 
 Types must be known: every public parameter needs a recognized annotation
 (`int` / `float` / `str` / `bool` / `bytes` / `datetime`, or `list[...]` /
@@ -326,6 +338,7 @@ spark = (
     .config("spark.memory.offHeap.enabled", "true")
     .config("spark.memory.offHeap.size", "2g")
     .config("spark.sql.ansi.enabled", "true")
+    .config("spark.sql.execution.pythonUDF.arrow.enabled", "false")
     .getOrCreate()
 )
 enable(spark, backend="claude")
@@ -575,7 +588,7 @@ and is a tripwire, not a sandbox.
 examples/run_demos.sh           # quickstart + full demo ($AI_UDF_TRANSPILE_BACKEND, else auto)
 examples/run_demos.sh --bench   # + local micro benchmarks
 examples/run_demos.sh --live    # + every CLI backend on PATH (cortex/pi/agent/claude/codex)
-examples/regen_examples_doc.sh  # every example twice on the AI chain (CoCo, cursor fallback), one cache, then docs/EXAMPLES_TRANSPILED.md
+examples/regen_examples_doc.sh  # every example twice on the AI chain (CoCo, Claude fallback), one cache, then docs/EXAMPLES_TRANSPILED.md
 examples/run_demos.sh --bench --transpilation-timing-csv bench_transpilation_timing.csv
 examples/run_demos.sh --bench --rust-accel
 examples/run_demos.sh --bench-bytecode   # static (AST) vs bytecode->SQL vs Java bytecode eval vs python
@@ -686,9 +699,7 @@ command writes the linear chart and a log-scale sibling
 
 Regenerate them the same way the committed PNGs were made — a 10M-row,
 min-of-3 local run against a Spark checkout with the transpiler surface
-(here `upstream/branch-4.x`; master works too). CI uploads the same CSV
-from its reduced-settings run as the `bench-micro-csv` artifact, so the
-second command re-plots that one too:
+(here `upstream/branch-4.x`; master works too):
 
 ```bash
 examples/run_demos.sh --bench --csv bench_micro.csv   # or: python examples/bench_micro.py --csv bench_micro.csv
@@ -742,8 +753,10 @@ dump of what every transpiler did to every UDF the examples put in the
 cache — conversions and declines side by side, with the backend and model
 that made each AI row. `examples/regen_examples_doc.sh` fills that cache
 from the AI chain (every example, twice: miss, then hit; CoCo answers,
-cursor picks up what CoCo cannot), runs all benchmarks, and attaches every
+Claude picks up what CoCo cannot), runs all benchmarks, and attaches every
 transpiled arm's rate in [docs/EXAMPLES_TRANSPILED.md](docs/EXAMPLES_TRANSPILED.md).
+(Its Comet speedups divide by Python timed on a non-Parquet frame; a new run
+times both on the same Parquet frame, so the two are not comparable.)
 The examples and benchmarks refuse the fake backend; raw runs live
 under `questionable_benchmark_results/`.
 
@@ -911,10 +924,11 @@ approves, `n` rejects (with an optional reason), `skip` or Enter leaves it
 for later, `q` stops. When a rewrite with string, map, timestamp or
 array inputs has no sampled rows, the script says so in a banner at the
 start and a `!! NO REAL INPUT ROWS SAMPLED` note on that row: it was
-checked only on built-in and generated values. Turn on
-[real-row sampling](#real-row-sampling) and run the UDF again before
-approving it. `--browse` is the same view without the decisions: page through
-with Enter/`n`, `p`, a row number, or `q`, and nothing in the catalog
+checked only on built-in and generated values. Rows are sampled only when a
+UDF has no catalog row yet, so to check it against real ones: reject it,
+delete its row from the catalog, turn on
+[real-row sampling](#real-row-sampling) and run the UDF again. `--browse` is
+the same view without the decisions: page through with Enter/`n`, `p`, a row number, or `q`, and nothing in the catalog
 changes. The reviewer (`--reviewer`, else `$AI_UDF_TRANSPILE_REVIEWER`, else
 `$USER`) and time are recorded with the decision (and, for `--scope code`,
 on the row as `reviewed_by`, `reviewed_at`; see

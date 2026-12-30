@@ -49,8 +49,8 @@ Non-plain arms are keyed `<arm>@<type>`.
    before it), arms interleaved round-robin so drift hits all arms alike.
 
 A `baseline` arm (select the first input column) is timed the same way. **Net** seconds are
-`raw - median(baseline)` per function; rows/s and speedups use net, so scan and write overhead is not
-credited to an arm. Executor run and CPU time come from Spark's status store. A run is only
+`raw - median(baseline)` per function; rows/s and speedups use the median net, so scan and write overhead
+is not credited to an arm. An arm whose median net is not above zero gets no rate. Executor run and CPU time come from Spark's status store. A run is only
 trustworthy if `python -m aibench.verify out/<run>/results.jsonl` passes (every expected cell
 present, plans ok, spread reported).
 
@@ -113,7 +113,7 @@ its own `ai.catalog_dir`, per UDF type, and runs under `--min-rows` (default 5M)
 and `executor_memory`. The harness checks that the executors are separate JVMs (distinct parent pids,
 none the driver) and aborts otherwise. `scripts/run_standalone.sh configs/standalone-noai.toml`
 starts a single-machine master and worker sized from the config, runs it and stops them.
-`tools/compare_standalone.py name=results.jsonl ...` prints net rows/s tables to compare with a local run.
+Compare it with a local run by running `aibench summarize` on each `results.jsonl`.
 
 ## Other Spark builds and containers
 
@@ -132,8 +132,8 @@ config). `kind` says what a row is:
 - `prep`: per `function` x `arm`: `status` (`ok`, `declined`, `plan_mismatch`, `error`,
   `runtime_error`, `timeout` (`run.timeout_s` exceeded), `skipped`, `not_implemented`), `plan_ok`, `plan_note`, `udf_type`, `prep_s`,
   `fill_s`, `lookup_s`.
-- `timed`: per repeat: `seconds_raw`, `baseline_median_s`, `net_seconds`, `rows_per_s` (net),
-  `rows_per_s_raw`, `executor_run_s`, `executor_cpu_s`.
+- `timed`: per repeat: `seconds` (raw), `baseline_median_s`, `net_seconds` (signed: below zero when a
+  repeat beat the baseline), `executor_run_s`, `executor_cpu_s`.
 
 `python -m aibench.status add <run> <state>` keeps a small `out/STATUS.md` table when you run many
 configs.

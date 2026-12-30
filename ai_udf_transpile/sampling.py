@@ -19,6 +19,7 @@ cluster. Built-in string examples run only when partyOnStrings is set.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import sqlite3
@@ -223,54 +224,30 @@ def _encode(value: Any) -> Any:
     return {"__repr__": repr(value)[:200]}
 
 
-class _Undecodable(Exception):
-    """A sample value we cannot faithfully reconstruct (e.g. __repr__)."""
-
-
 def _decode_value(item: Any) -> Any:
+    """Inverse of ``_encode``. Raises on a value it cannot faithfully rebuild."""
     if not isinstance(item, dict):
         return item
     if "__bytes__" in item:
-        try:
-            return bytes.fromhex(item["__bytes__"])
-        except Exception:
-            raise _Undecodable
+        return bytes.fromhex(item["__bytes__"])
     if "__map__" in item:
-        try:
-            return {_decode_value(k): _decode_value(v) for k, v in item["__map__"]}
-        except Exception:
-            raise _Undecodable
+        return {_decode_value(k): _decode_value(v) for k, v in item["__map__"]}
     if "__datetime__" in item:
         import datetime as _dt
 
-        try:
-            return _dt.datetime.fromisoformat(item["__datetime__"])
-        except Exception:
-            raise _Undecodable
+        return _dt.datetime.fromisoformat(item["__datetime__"])
     if "__array__" in item:
-        # Recurse: array<array<string>> args encode as nested markers.
-        try:
-            return [_decode_value(v) for v in item["__array__"]]
-        except Exception:
-            raise _Undecodable
+        return [_decode_value(v) for v in item["__array__"]]
     if "__tuple__" in item:
-        try:
-            return tuple(_decode_value(v) for v in item["__tuple__"])
-        except Exception:
-            raise _Undecodable
-    raise _Undecodable  # __repr__ placeholders are not real values
+        return tuple(_decode_value(v) for v in item["__tuple__"])
+    raise ValueError("a __repr__ placeholder is not a real value")
 
 
 def decode_args(text: str) -> Optional[list]:
     try:
         data = json.loads(text)
+        return [_decode_value(item) for item in data] if isinstance(data, list) else None
     except Exception:
-        return None
-    if not isinstance(data, list):
-        return None
-    try:
-        return [_decode_value(item) for item in data]
-    except _Undecodable:
         return None
 
 
@@ -361,11 +338,14 @@ def wrap_for_sampling(
     are recorded. Only works where executors can write that path (local mode,
     shared filesystem). The wrapper never changes the return value or raises.
     """
+    param_names = list(inspect.signature(func).parameters)
 
-    def _sampling_wrapper(*args: Any) -> Any:
-        maybe_record(sqlite_path, udf_key, list(args), max_samples)
-        return func(*args)
+    def _sampling_wrapper(*args: Any, **kwargs: Any) -> Any:
+        row = list(args) + [kwargs.get(name) for name in param_names[len(args) :]]
+        maybe_record(sqlite_path, udf_key, row, max_samples)
+        return func(*args, **kwargs)
 
+    _sampling_wrapper._aut_func = func  # type: ignore[attr-defined]
     return _sampling_wrapper
 
 
@@ -424,6 +404,7 @@ def wrap_for_sampling_accumulator(
             pass
         return func(*args, **kwargs)
 
+    _sampling_wrapper._aut_func = func  # type: ignore[attr-defined]
     return _sampling_wrapper
 
 
@@ -466,13 +447,11 @@ def _register_sink(acc: Any, udf_key: str, sqlite_path: str) -> None:
 def udf_instance_from_spark_stack() -> Any:
     """Best-effort: the UserDefinedFunction being constructed holds ``self``
     in a parent frame of the transpiler call."""
-    import inspect as _inspect
-
     try:
         from pyspark.sql.udf import UserDefinedFunction
     except Exception:
         return None
-    current = _inspect.currentframe()
+    current = inspect.currentframe()
     frame = current.f_back if current is not None else None
     try:
         while frame is not None:

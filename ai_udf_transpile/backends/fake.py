@@ -747,6 +747,8 @@ FIXTURES: dict[str, TranspileResult] = {
     canonical_source_from_func(timestamp_to_epoch): _result(
         "coalesce(cast(unix_timestamp(date_trunc('SECOND', _udf_param_0)) as string), 'nan')"
     ),
+    # Right only for string values: Python returns a nested or numeric "widget"
+    # as an object, so the gate rejects this once it draws such a document.
     canonical_source_from_func(widget_name): _result("get_json_object(_udf_param_0, '$.widget')"),
     # NOTE: the _udf_param_N refs stay OUTSIDE the transform lambda -- Spark's
     # TranspiledPythonUDF placeholder substitution does not descend into
@@ -872,7 +874,8 @@ FIXTURES: dict[str, TranspileResult] = {
     ),
     canonical_source_from_func(tpcds_in_quarter): _result(
         "CASE WHEN _udf_param_0 IS NULL OR _udf_param_1 IS NULL OR _udf_param_2 IS NULL THEN NULL "
-        "ELSE _udf_param_0 BETWEEN _udf_param_1 AND _udf_param_1 + _udf_param_2 END"
+        # Decimal: python ints do not overflow, and a bigint sum can.
+        "ELSE _udf_param_0 BETWEEN _udf_param_1 AND cast(_udf_param_1 as decimal(20, 0)) + _udf_param_2 END"
     ),
     # Common real-world patterns.
     canonical_source_from_func(common_discount_price): _result("_udf_param_0 * (1 - _udf_param_1 / 100.0)"),
@@ -883,7 +886,8 @@ FIXTURES: dict[str, TranspileResult] = {
     canonical_source_from_func(common_url_decode): _result("replace(_udf_param_0, '%20', ' ')"),
     # More from apache/spark test_udf.py.
     canonical_source_from_func(spark_add_two): _result(
-        "CASE WHEN _udf_param_0 IS NOT NULL THEN cast(_udf_param_0 + 2 as double) END"
+        # Decimal: python ints do not overflow, and bigint + 2 does near the top.
+        "CASE WHEN _udf_param_0 IS NOT NULL THEN cast(cast(_udf_param_0 as decimal(20, 0)) + 2 as double) END"
     ),
     canonical_source_from_func(spark_substr): _result(
         "CASE WHEN _udf_param_0 IS NULL THEN NULL "
@@ -910,6 +914,8 @@ FIXTURES: dict[str, TranspileResult] = {
     canonical_source_from_func(tpcds_trunc30): _result("substr(_udf_param_0, 1, 30)"),
     # More common real-world patterns.
     canonical_source_from_func(common_full_name): _result("_udf_param_0 || ' ' || _udf_param_1"),
+    # Wrong on inputs such as 1.005 (Spark rounds the printed decimal half-up,
+    # Python the exact binary value); no simple SQL matches.
     canonical_source_from_func(common_round2): _result("round(_udf_param_0, 2)"),
     canonical_source_from_func(common_is_adult): _result("_udf_param_0 >= 18"),
     # From UDFBench (VLDB 2025, Foufoulas et al.) -- https://github.com/athenarc/UDFBench
@@ -994,9 +1000,10 @@ class FakeBackend:
             key = canonical_source_text(job.source_text)
         except Exception:
             key = (job.source_text or "").strip()
-        result = _pick(key, job.targets)
-        # A fresh object per run: verification stamps build outputs on it.
-        result = replace(result)
+        # A copy: the worker rewrites a result in place (compiled jar, a
+        # gpu_kernel that is served as its java_udf), and the fixture table
+        # must hand the next run the original.
+        result = replace(_pick(key, job.targets))
         if result.rust_source:
             (sandbox / "OUT.rs").write_text(result.rust_source, encoding="utf-8")
         if result.sql:
@@ -1005,7 +1012,4 @@ class FakeBackend:
             (sandbox / "OUT.java").write_text(result.java_source + "\n", encoding="utf-8")
         if result.kind == KIND_GPU_KERNEL and result.entry:
             (sandbox / "OUT.cu").write_text(result.entry + "\n", encoding="utf-8")
-        # A copy: the worker rewrites a result in place (compiled jar, a
-        # gpu_kernel that is served as its java_udf), and the fixture table
-        # must hand the next run the original.
-        return replace(result)
+        return result

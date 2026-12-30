@@ -6,7 +6,7 @@ from __future__ import annotations
 import sqlite3
 
 import pytest
-from review_helpers import decision_on, parked, pending, review_tests, run
+from review_helpers import approval_of_tests, decision_on, parked, pending, review_tests, run
 
 from ai_udf_transpile import conf, review
 from ai_udf_transpile.approval import PARK, SERVE, STALE, gate
@@ -19,25 +19,6 @@ from ai_udf_transpile.targets import TranspileResult
 DATE = review.validate_annotations({"params": {"p0": {"format": "date"}}}, ["p0"], ["string"])
 
 
-@pytest.fixture(autouse=True)
-def _reset_conf():
-    conf.reset_runtime()
-    yield
-    conf.reset_runtime()
-
-
-def _tests_approval(row, decision, reviewer="alice", project="p", created_at=None):
-    return Approval(
-        project=project,
-        code_digest=row.code_digest,
-        scope=SCOPE_TESTS,
-        decision=decision,
-        reviewer=reviewer,
-        test_digest=row.test_digest,
-        created_at=created_at,
-    )
-
-
 # -- columns, migration ------------------------------------------------------
 
 
@@ -46,7 +27,9 @@ def test_migration_from_an_old_schema_backfills_code_digest(tmp_path):
     seeded = parked(tmp_path / "seed.sqlite")
     row = seeded.get("k")
     conn = sqlite3.connect(path)
-    conn.execute(_SCHEMA)  # the schema before review columns
+    conn.execute(_SCHEMA)
+    for column in ("reviewed_by", "reviewed_at", "code_digest", "test_digest", "test_spec_json"):
+        conn.execute(f"ALTER TABLE cache DROP COLUMN {column}")
     conn.execute(
         "INSERT INTO cache (udf_key, source_text, param_names, input_types, input_categories, return_type, "
         "closure_fingerprint, status, attempt_count) VALUES (?, ?, ?, ?, ?, ?, ?, 'success', 0)",
@@ -249,11 +232,11 @@ def test_gate_by_decision_in_the_current_project(tmp_path):
     cat = parked(tmp_path / "c.sqlite")
     row = cat.get("k")
     assert gate(row, None, cat) == PARK
-    cat.record_approval(_tests_approval(row, APPROVE, project="other"))
+    cat.record_approval(approval_of_tests(row, APPROVE, project="other"))
     assert gate(row, None, cat) == PARK, "another project's approval is not ours"
-    cat.record_approval(_tests_approval(row, APPROVE, project="default"))
+    cat.record_approval(approval_of_tests(row, APPROVE, project="default"))
     assert gate(row, None, cat) == SERVE
-    cat.record_approval(_tests_approval(row, REJECT, "bob", project="default"))
+    cat.record_approval(approval_of_tests(row, REJECT, "bob", project="default"))
     assert gate(row, None, cat) == PARK, "a later reject revokes"
     conf.set_value(conf.PROJECT, "other")
     assert gate(row, None, cat) == SERVE, "per project"
@@ -387,7 +370,7 @@ def test_annotations_latest_wins_and_history_is_kept(tmp_path):
 
 def test_annotations_requeue_parked_rows_and_clear_their_tests(tmp_path):
     cat = parked(tmp_path / "c.sqlite")
-    pending(cat, "other", func=plus_one, types=("bigint",), ret="bigint")
+    pending(cat, "other", func=plus_one)
     assert run(cat, "other").status == AWAITING_APPROVAL
     row = cat.get("k")
     assert row.attempt_count == 1 and row.test_digest
@@ -488,7 +471,7 @@ def test_requeue_with_a_reclaimed_token_leaves_the_new_claim_alone(tmp_path):
 def test_merge_remote_adds_once_marks_written_back_and_requeues(tmp_path):
     cat = parked(tmp_path / "c.sqlite")
     row = cat.get("k")
-    approval = _tests_approval(row, REJECT, "bob", created_at="2026-12-01T10:00:00.000001")
+    approval = approval_of_tests(row, REJECT, "bob", created_at="2026-12-01T10:00:00.000001")
     record = review.AnnotationRecord("default", row.code_digest, DATE, "carol", "2026-12-01T10:00:00.000002")
     cat.merge_remote([approval], [record])
     cat.merge_remote([approval], [record])
@@ -502,7 +485,7 @@ def test_merge_remote_adds_once_marks_written_back_and_requeues(tmp_path):
 def test_merge_remote_skips_records_without_a_past_time(tmp_path, stamp):
     cat = parked(tmp_path / "c.sqlite")
     row = cat.get("k")
-    approval = _tests_approval(row, APPROVE, "bob", created_at=stamp)
+    approval = approval_of_tests(row, APPROVE, "bob", created_at=stamp)
     record = review.AnnotationRecord("default", row.code_digest, DATE, "carol", stamp)
     for _ in range(2):
         cat.merge_remote([approval], [record])
@@ -624,6 +607,10 @@ def test_delta_lists_counts_and_has_no_review_records():
     assert "test_digest" not in queries[-1], "Delta has no test columns"
     cat.promote_success("k")
     assert "reviewed_by" not in queries[-1]
+    cat.mark_failed("k", "declined")
+    assert "impl_binary" not in queries[-1] and "reviewed_by" not in queries[-1]
+    cat.mark_failed("k", "mismatch", result=TranspileResult(kind="catalyst", sql="1"))
+    assert "impl_binary = NULL" in queries[-1] and "reviewed_by = NULL" in queries[-1]
     assert (cat.annotations_for("p", "c"), cat.seed_for("p", "c"), cat.approvals_for("c")) == (None, None, [])
 
 
@@ -653,12 +640,12 @@ def test_annotating_a_provisional_row_drops_the_old_attempts_claim(tmp_path):
 
 
 def test_restoring_a_row_keeps_its_approved_tests(tmp_path):
-    from ai_udf_transpile import _restore_success
+    from ai_udf_transpile import _restore
 
     cat = parked(tmp_path / "c.sqlite")
     assert review_tests(cat, "k", APPROVE)
     before = cat.get("k")
-    _restore_success(cat, before)
+    _restore(cat, before)
     after = cat.get("k")
     assert (after.test_digest, after.test_spec) == (before.test_digest, before.test_spec)
     assert after.test_digest and gate(after, None, cat) == SERVE

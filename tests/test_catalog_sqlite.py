@@ -1,29 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from functools import partial
 
 import pytest
+from review_helpers import pending
 
 from ai_udf_transpile import conf
-from ai_udf_transpile.catalog import HIT, MISS, WAIT
+from ai_udf_transpile.backends.fake import plus_one
+from ai_udf_transpile.catalog import HIT, MISS, WAIT, payload_digest
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.targets import TranspileResult
 
-
-def _pending(cat: SqliteCatalog, key: str = "k1") -> None:
-    cat.insert_pending(
-        udf_key=key,
-        source_text="def f(x: int) -> int:\n    return x + 1",
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+_pending = partial(pending, key="k1", func=plus_one)
 
 
 def test_insert_pending_rejects_missing_types(tmp_path):
@@ -253,8 +246,6 @@ def test_mark_failed_without_origin_keeps_existing(tmp_path):
 
 
 def test_model_column_added_to_existing_db(tmp_path):
-    import sqlite3
-
     path = tmp_path / "old.sqlite"
     conn = sqlite3.connect(path)
     conn.execute(
@@ -340,3 +331,49 @@ def test_provisional_is_hidden_until_promoted(tmp_path):
     assert cat.staged_successes() == []
     cat.mark_publish_ready("k1")
     assert [r.udf_key for r in cat.staged_successes()] == ["k1"]
+
+
+def test_a_failed_retry_replaces_the_whole_candidate_and_its_review(tmp_path):
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    _pending(cat)
+    java = TranspileResult(
+        kind="java_udf", java_source="class J {}", class_name="J", entry="e", binary=b"jar"
+    )
+    cat.mark_success("k1", java, "fake")
+    cat.mark_awaiting_approval("k1")
+    assert cat.reject("k1", "alice", expected_digest=payload_digest(cat.get("k1")))
+    cat.mark_failed("k1", "declined")
+    assert cat.get("k1").as_result() == java and cat.get("k1").reviewed_by == "alice", "nothing new to store"
+    retry = TranspileResult(kind="catalyst", sql="_udf_param_0")
+    cat.mark_failed("k1", "mismatch", result=retry)
+    row = cat.get("k1")
+    assert row.as_result() == retry
+    assert (row.reviewed_by, row.reviewed_at) == (None, None)
+
+
+def test_only_the_version_that_was_published_is_marked_written_back(tmp_path):
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    _pending(cat)
+    cat.mark_success("k1", TranspileResult(kind="catalyst", sql="old"), "fake")
+    cat.mark_publish_ready("k1")
+    published = cat.staged_successes()
+    cat.mark_success("k1", TranspileResult(kind="catalyst", sql="new"), "fake")  # while the append runs
+    cat.mark_publish_ready("k1")
+    cat.mark_written_back(published)
+    staged = cat.staged_successes()
+    assert [row.catalyst_sql for row in staged] == ["new"]
+    cat.mark_written_back(staged)
+    assert cat.staged_successes() == []
+
+
+def test_concurrent_opens_of_an_old_file_migrate_it_once(tmp_path):
+    with ThreadPoolExecutor(8) as pool:
+        for i in range(20):
+            path = tmp_path / f"{i}.sqlite"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE cache (udf_key TEXT PRIMARY KEY, return_type TEXT NOT NULL, status TEXT)"
+            )
+            conn.close()
+            for cat in pool.map(SqliteCatalog, [path] * 8):
+                cat.close()

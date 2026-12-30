@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import time
+from functools import partial
 
 import pytest
+from review_helpers import check_sql
 
 pytest.importorskip("pyspark")
 
@@ -15,9 +17,7 @@ from pyspark.sql.udf import UserDefinedFunction
 from ai_udf_transpile import conf, enable, sampling
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.sampling import wrap_for_sampling, wrap_for_sampling_accumulator
-from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
 from ai_udf_transpile.transpiler import get_catalog
-from ai_udf_transpile.verify import hypothesis_check
 
 pytestmark = pytest.mark.spark
 
@@ -36,29 +36,18 @@ RIGHT_KEY_SQL = "get_json_object(_udf_param_0, '$.widget')"
 REAL_SAMPLE = [['{"widget": "real-value", "other": 1}']]
 
 
-def _check(sql, samples, spark, **kwargs):
-    return hypothesis_check(
-        source_text=WIDGET,
-        captures={},
-        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
-        input_types=["string"],
-        return_type="string",
-        spark=spark,
-        max_examples=20,
-        samples=samples,
-        **kwargs,
-    )
+_check = partial(check_sql, WIDGET, input_types=["string"], return_type="string")
 
 
 def test_wrong_key_passes_vacuously_without_samples(spark):
     # Random/built-in strings never contain "widget", so python raises or
     # returns None and the wrong SQL agrees. This is the vacuous pass.
-    ok, err = _check(WRONG_KEY_SQL, [], spark)
+    ok, err = _check(WRONG_KEY_SQL, spark)
     assert ok, err
 
 
 def test_real_sample_exposes_wrong_key(spark):
-    ok, err = _check(WRONG_KEY_SQL, REAL_SAMPLE, spark)
+    ok, err = _check(WRONG_KEY_SQL, spark, samples=REAL_SAMPLE)
     assert not ok
     assert "mismatch" in (err or "")
     assert "real-value" in (err or "")
@@ -67,13 +56,13 @@ def test_real_sample_exposes_wrong_key(spark):
 def test_right_key_passes_with_samples(spark):
     # Structured draws are off: they add non-string values, which this UDF
     # returns raw where get_json_object returns text.
-    ok, err = _check(RIGHT_KEY_SQL, REAL_SAMPLE, spark, structured_strings=False)
+    ok, err = _check(RIGHT_KEY_SQL, spark, samples=REAL_SAMPLE, structured_strings=False)
     assert ok, err
 
 
 # With structured draws on, a non-string value exposes the raw-value UDF vs the text rewrite.
 def test_right_key_rejected_on_structured_draws(spark):
-    ok, err = _check(RIGHT_KEY_SQL, REAL_SAMPLE, spark)
+    ok, err = _check(RIGHT_KEY_SQL, spark, samples=REAL_SAMPLE)
     assert not ok
     assert "mismatch on" in (err or "")
 
@@ -95,6 +84,14 @@ def test_direct_sampler_records_and_caps(tmp_path):
         wrapped(value)
     assert seen == ["a", None, "b", "c", "d", "e"]  # passthrough, all calls run
     assert cat.samples_for("key1") == [["c"], ["b"], ["a"]]  # newest first; None-only skipped; capped
+
+
+def test_direct_sampler_maps_kwargs_to_positional(tmp_path):
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    wrapped = wrap_for_sampling(lambda a, b=None: (a, b), "key_kw", cat.path, 8)
+    assert wrapped("x", b="y") == ("x", "y")
+    assert wrapped(b="q", a="p") == ("p", "q")
+    assert sorted(cat.samples_for("key_kw")) == [["p", "q"], ["x", "y"]]
 
 
 def test_accumulator_sampler_records_and_caps(spark, tmp_path):

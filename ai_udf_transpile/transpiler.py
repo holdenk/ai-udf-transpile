@@ -195,12 +195,6 @@ def twin_routing(excluded: Iterable[str]) -> Iterator[None]:
         _TWIN_ROUTING.reset(token)
 
 
-@contextlib.contextmanager
-def no_rust_routing() -> Iterator[None]:
-    with twin_routing({KIND_RUST}):
-        yield
-
-
 # Statuses whose row holds a payload that is served, or will be once checked
 # or approved. A failed or pending row's kind is no promise of the next one.
 _LIVE = frozenset({"success", "provisional", AWAITING_APPROVAL})
@@ -216,11 +210,13 @@ def _unwanted_kind(row: Any, spark: Any) -> Optional[str]:
     if row is None or not row.target_kind:
         return None
     if row.target_kind == KIND_RUST:
-        return KIND_RUST if _rust_elsewhere(row, spark) else None
+        from ai_udf_transpile.rustc import rust_unservable
+
+        return KIND_RUST if rust_unservable(spark) else None
     if row.status not in _LIVE:
         return None
     kind = KIND_JAVA_UDF if row.target_kind == KIND_GPU_KERNEL else row.target_kind
-    return None if kind in conf.get_csv(conf.TARGETS, spark, conf.DEFAULTS[conf.TARGETS]) else kind
+    return None if kind in conf.get_csv(conf.TARGETS, spark) else kind
 
 
 def _peek(catalog: Any, key: str, spark: Any) -> list[Any]:
@@ -259,15 +255,6 @@ def route_key(catalog: Any, spark: Any, version: str, key_of: Callable[[str], st
         if found is None:
             return twin_version, key
         excluded.add(found)
-
-
-def _rust_elsewhere(row: Any, spark: Any) -> bool:
-    """A served Rust row this session could never attach (no target, no Comet)."""
-    if row.target_kind != "rust":
-        return False
-    from ai_udf_transpile.rustc import rust_unservable
-
-    return rust_unservable(spark) is not None
 
 
 def _gpu_kernel_column(
@@ -327,14 +314,14 @@ def inputs_refused(in_cats: list[str], spark: Any) -> Optional[str]:
     String inputs need ``partyOnStrings``: random text is weak evidence for
     a string UDF, so with the flag off (the default) the Python UDF runs.
     """
-    allowed = conf.get_csv(conf.INPUT_CATEGORIES, spark, conf.DEFAULTS[conf.INPUT_CATEGORIES])
+    allowed = conf.get_csv(conf.INPUT_CATEGORIES, spark)
     gated = [cat for cat in in_cats if cat not in allowed]
     if gated:
         return f"inputs {sorted(set(gated))} not enabled by {conf.INPUT_CATEGORIES}"
     if (
         "string" in in_cats
         and not _ALLOW_STRING_INPUTS.get()
-        and not conf.get_bool(conf.PARTY_ON_STRINGS, spark, False)
+        and not conf.get_bool(conf.PARTY_ON_STRINGS, spark)
     ):
         return f"string inputs need {conf.PARTY_ON_STRINGS}=true"
     return None
@@ -345,9 +332,9 @@ def _maybe_wrap_sampling(spark: Any, key: str, in_cats: list[str], params: list[
     if spark is None or not ({"string", "map", "timestamp", "array"} & set(in_cats)):
         return
     try:
-        if not conf.get_bool(conf.SAMPLING, spark, conf.DEFAULTS[conf.SAMPLING] == "true"):
+        if not conf.get_bool(conf.SAMPLING, spark):
             return
-        if conf.get_value(conf.CATALOG, spark, conf.DEFAULTS[conf.CATALOG]).strip().lower() != "sqlite":
+        if conf.get_value(conf.CATALOG, spark).strip().lower() != "sqlite":
             return
         from ai_udf_transpile.sampling import (
             udf_instance_from_spark_stack,
@@ -359,9 +346,9 @@ def _maybe_wrap_sampling(spark: Any, key: str, in_cats: list[str], params: list[
         func = getattr(instance, "func", None)
         if instance is None or func is None:
             return
-        sqlite_path = conf.get_value(conf.SQLITE_PATH, spark, "")
-        max_samples = conf.get_int(conf.MAX_SAMPLES, spark, int(conf.DEFAULTS[conf.MAX_SAMPLES]))
-        if conf.get_bool(conf.SAMPLING_ACCUMULATOR, spark, False):
+        sqlite_path = conf.get_value(conf.SQLITE_PATH, spark)
+        max_samples = conf.get_int(conf.MAX_SAMPLES, spark)
+        if conf.get_bool(conf.SAMPLING_ACCUMULATOR, spark):
             instance.func = wrap_for_sampling_accumulator(
                 func, key, list(params), sqlite_path, max_samples, spark.sparkContext
             )

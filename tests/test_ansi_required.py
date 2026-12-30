@@ -8,11 +8,11 @@ import types
 
 import pytest
 from conftest import _ConfOnlySession
+from review_helpers import pending
 
 from ai_udf_transpile import AnsiModeRequired, conf, enable, register_impl
 from ai_udf_transpile.backends.fake import FakeBackend, plus_one
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
-from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.targets import TranspileResult
 from ai_udf_transpile.transpiler import get_catalog, get_session, set_catalog
 from ai_udf_transpile.verify import hypothesis_check
@@ -90,17 +90,7 @@ def test_worker_claims_nothing_without_ansi(non_ansi_session, tmp_path, caplog, 
 
     monkeypatch.setattr(worker_mod, "_ansi_warned", False)
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    cat.insert_pending(
-        udf_key="k",
-        source_text=canonical_source_from_func(plus_one),
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat, func=plus_one)
     assert not poll_once(cat, FakeBackend(), non_ansi_session)
     assert not poll_once(cat, FakeBackend(), non_ansi_session)
     # Still pending and unclaimed: a worker on an ANSI session can take it.

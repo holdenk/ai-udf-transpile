@@ -15,7 +15,7 @@ pytest.importorskip("pyspark")
 
 from ai_udf_transpile.backends.fake import BACKWARDS_JAVA
 from ai_udf_transpile.targets import KIND_CATALYST, KIND_JAVA_UDF, TranspileResult
-from ai_udf_transpile.verify import _strategy_for, hypothesis_check
+from ai_udf_transpile.verify import _strategy_for, hypothesis_check, pin_param_types
 
 pytestmark = pytest.mark.spark
 
@@ -103,6 +103,84 @@ def test_null_semantics_mismatch_rejected(spark):
     assert not ok
     assert "mismatch" in (err or "")
     assert "None" in (err or "")
+
+
+@pytest.mark.parametrize(
+    "body, return_type, sql, expected",
+    [
+        # python sorts its list: the rewrite must not see it sorted.
+        ("xs.sort()\n    return xs[0]", "string", "_udf_param_0[0]", False),
+        ("n = len(xs)\n    xs.clear()\n    return n", "bigint", "size(_udf_param_0)", True),
+    ],
+)
+def test_a_udf_that_mutates_its_argument(spark, body, return_type, sql, expected):
+    ok, err = hypothesis_check(
+        source_text=f"def f(xs):\n    {body}\n",
+        captures={},
+        result=_sql(sql),
+        input_types=["array<string>"],
+        return_type=return_type,
+        spark=spark,
+        max_examples=1,
+        samples=[(["b", "a"],)],
+    )
+    assert ok is expected, err
+
+
+@pytest.mark.parametrize(
+    "source, sql, input_type, return_type",
+    [
+        # A DECIMAL literal is served as the double it is cast to.
+        ("def f(x):\n    return 0.2\n", "0.2", "bigint", "double"),
+        # A Decimal result is stored at the declared scale, HALF_UP.
+        (
+            "def f(x):\n    return None if x is None else x / 8\n",
+            "CAST(_udf_param_0 / 8 AS DECIMAL(22,2))",
+            "decimal(10,0)",
+            "decimal(22,2)",
+        ),
+    ],
+)
+def test_the_served_cast_to_the_return_type_is_judged(spark, source, sql, input_type, return_type):
+    ok, err = _check(source, _sql(sql), [input_type], return_type, spark)
+    assert ok, err
+
+
+def test_int_sample_of_a_float_param_is_widened(spark):
+    ok, err = hypothesis_check(
+        source_text="def f(x: float) -> float:\n    return x / 2\n",
+        captures={},
+        result=_sql("_udf_param_0 / 2"),
+        input_types=["double"],
+        return_type="double",
+        spark=spark,
+        samples=[(3,)],
+    )
+    assert ok, err
+
+
+@pytest.mark.parametrize(
+    "column, expected",
+    [
+        ("CAST(3 AS INT)", 1.5),
+        ("3.0D", 1.5),
+        ("true", 0.5),
+        ("CAST(NULL AS DOUBLE)", None),
+        ("1.5D", "raises"),
+        ("9007199254740992.5BD", "raises"),  # integral as a double
+    ],
+)
+def test_int_param_never_truncates_its_column(spark, column, expected):
+    df = (
+        spark.range(1)
+        .selectExpr(f"{column} AS _udf_param_0")
+        .selectExpr(pin_param_types("_udf_param_0 / 2", ["bigint"]))
+    )
+    if expected == "raises":
+        with pytest.raises(Exception, match="non-integral value for an int parameter"):
+            df.collect()
+    else:
+        assert df.collect()[0][0] == expected
 
 
 IN_RANGE = (

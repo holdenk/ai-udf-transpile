@@ -17,19 +17,17 @@ from ai_udf_transpile import conf
 from ai_udf_transpile.backends import BackendError, get_backend, pick_auto
 from ai_udf_transpile.backends.base import BackendDecline
 from ai_udf_transpile.backends.bytecode import BytecodeBackend
-from ai_udf_transpile.backends.claude import ClaudeBackend
 from ai_udf_transpile.backends.cli import (
+    CLAUDE_SPEC,
+    CLI_SPECS,
+    COCO_SPEC,
+    CURSOR_SPEC,
     CliBackend,
-    CliSpec,
     _parse_claude_json,
     _parse_coco_json,
     parse_sandbox,
 )
-from ai_udf_transpile.backends.coco import CocoBackend
-from ai_udf_transpile.backends.codex import CodexBackend
-from ai_udf_transpile.backends.cursor import CursorBackend
 from ai_udf_transpile.backends.ensemble import EnsembleBackend
-from ai_udf_transpile.backends.pi import PiBackend
 from ai_udf_transpile.keys import (
     _resolve_name,
     closure_fingerprint,
@@ -44,13 +42,6 @@ from ai_udf_transpile.types import (
     input_categories,
     return_spark_type,
 )
-
-
-@pytest.fixture(autouse=True)
-def _reset_conf_runtime():
-    conf.reset_runtime()
-    yield
-    conf.reset_runtime()
 
 
 def _ast(func) -> ast.FunctionDef:
@@ -121,12 +112,12 @@ def test_get_value_swallows_spark_conf_errors():
 
 def test_get_int_falls_back_on_bad_value():
     conf.set_value(conf.MAX_RETRIES, "notanumber")
-    assert conf.get_int(conf.MAX_RETRIES, default=7) == 7
+    assert conf.get_int(conf.MAX_RETRIES) == 3
 
 
 def test_get_float_falls_back_on_bad_value():
     conf.set_value(conf.TOLERANCE, "notafloat")
-    assert conf.get_float(conf.TOLERANCE, default=1.5) == 1.5
+    assert conf.get_float(conf.TOLERANCE) == 0.0
 
 
 # ----------------------------------------------------------- backends/__init__
@@ -145,16 +136,13 @@ def test_pick_auto_skips_empty_and_duplicate_priority_entries(monkeypatch):
     "name,cls",
     [
         ("bytecode", BytecodeBackend),
-        ("coco", CocoBackend),
-        ("pi", PiBackend),
-        ("cursor", CursorBackend),
-        ("claude", ClaudeBackend),
-        ("codex", CodexBackend),
+        *((name, CliBackend) for name in CLI_SPECS),
         ("ensemble", EnsembleBackend),
     ],
 )
 def test_get_backend_dispatches_by_name(name, cls):
-    assert isinstance(get_backend(name), cls)
+    backend = get_backend(name)
+    assert isinstance(backend, cls) and backend.name == name
 
 
 def test_get_backend_auto_resolves_via_pick_auto(monkeypatch):
@@ -162,7 +150,7 @@ def test_get_backend_auto_resolves_via_pick_auto(monkeypatch):
         "ai_udf_transpile.backends.shutil.which",
         lambda binary: "/tmp/cortex" if binary == "cortex" else None,
     )
-    assert isinstance(get_backend("auto"), CocoBackend)
+    assert get_backend("auto").name == "coco"
 
 
 def test_get_backend_unknown_name_errors():
@@ -240,23 +228,13 @@ def test_parse_coco_json_skips_malformed_and_non_dict_lines():
     assert text == "done"
 
 
-def test_model_returns_empty_without_model_conf_key():
-    spec = CliSpec(
-        name="x",
-        default_binary="x",
-        binary_conf_key=conf.BINARY_COCO,
-        argv=lambda binary, sandbox, prompt: [binary],
-    )
-    assert CliBackend(spec).model() == ""
-
-
 def test_reported_model_default_is_name_unknown():
-    assert CursorBackend().reported_model() == "cursor-unknown"
+    assert CliBackend(CURSOR_SPEC).reported_model() == "cursor-unknown"
 
 
 def test_reported_model_uses_configured_model():
     conf.set_value(conf.MODEL_CURSOR, "gpt-x-1")
-    assert CursorBackend().reported_model() == "gpt-x-1"
+    assert CliBackend(CURSOR_SPEC).reported_model() == "gpt-x-1"
 
 
 def test_run_wraps_timeout(tmp_path):
@@ -264,15 +242,16 @@ def test_run_wraps_timeout(tmp_path):
         raise subprocess.TimeoutExpired(cmd=argv, timeout=1)
 
     with pytest.raises(BackendError, match="timed out"):
-        CursorBackend(runner=runner).run(None, tmp_path)
+        CliBackend(CURSOR_SPEC, runner=runner).run(None, tmp_path)
 
 
-def test_run_wraps_missing_binary(tmp_path):
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError, OSError])
+def test_run_wraps_a_binary_that_cannot_start(tmp_path, error):
     def runner(argv, **kwargs):
-        raise FileNotFoundError()
+        raise error("no exec")
 
-    with pytest.raises(BackendError, match="binary not found"):
-        CursorBackend(runner=runner).run(None, tmp_path)
+    with pytest.raises(BackendError, match="could not run agent: no exec"):
+        CliBackend(CURSOR_SPEC, runner=runner).run(None, tmp_path)
 
 
 def test_run_nonzero_returncode_still_parses_sandbox(tmp_path):
@@ -280,8 +259,30 @@ def test_run_nonzero_returncode_still_parses_sandbox(tmp_path):
         (Path(kwargs["cwd"]) / "OUT.sql").write_text("_udf_param_0 + 1\n")
         return _Completed(returncode=1)
 
-    result = CursorBackend(runner=runner).run(None, tmp_path)
+    result = CliBackend(CURSOR_SPEC, runner=runner).run(None, tmp_path)
     assert result.sql == "_udf_param_0 + 1"
+
+
+@pytest.mark.parametrize(
+    "spec,stdout,returncode",
+    [
+        (CURSOR_SPEC, "Error: rate limit exceeded", 1),
+        (CLAUDE_SPEC, json.dumps({"is_error": True, "result": "API Error: rate limit exceeded"}), 0),
+        (COCO_SPEC, json.dumps({"type": "result", "is_error": True, "result": "rate limit exceeded"}), 0),
+    ],
+)
+def test_run_reports_cli_error_text_as_an_error(tmp_path, spec, stdout, returncode):
+    def runner(argv, **kwargs):
+        return _Completed(stdout=stdout, returncode=returncode)
+
+    with pytest.raises(BackendError, match="rate limit exceeded"):
+        CliBackend(spec, runner=runner).run(None, tmp_path)
+
+
+def test_parse_sandbox_chatter_beside_an_unaccepted_rust_answer_declines(tmp_path):
+    (tmp_path / "OUT.rs").write_text("pub fn udf() {}\n")
+    with pytest.raises(BackendDecline, match="only OUT.rs"):
+        parse_sandbox(tmp_path, stdout="Wrote OUT.rs.", targets=["catalyst", "java_udf"])
 
 
 # ------------------------------------------------------------- targets.py
@@ -354,17 +355,17 @@ def test_extract_captures_allows_tuple_literal():
         return add_offset
 
     f = make((1, 2))
-    assert extract_captures(f, _ast(f), ["x"]) == {"offset": (1, 2)}
+    assert extract_captures(f, _ast(f), ["x"]) == {"offset": {"__tuple__": [1, 2]}}
 
 
 def test_free_names_binds_posonly_kwonly_vararg_kwarg():
     tree = _parse("def f(x, /, y, *args, z, **kwargs):\n    return x + y + z + len(args) + len(kwargs)")
-    assert free_names(tree, ["x", "y", "z"]) == {"len"}
+    assert free_names(tree) == {"len"}
 
 
 def test_free_names_visits_decorators():
     tree = _parse("@some_decorator\ndef f(x: int) -> int:\n    return x")
-    assert "some_decorator" in free_names(tree, ["x"])
+    assert "some_decorator" in free_names(tree)
 
 
 def test_free_names_binds_nested_def_class_import_from():
@@ -381,7 +382,7 @@ def test_free_names_binds_nested_def_class_import_from():
             return x + len(p.sep) + helper() + len(C.__name__)
         """
     )
-    names = free_names(tree, ["x"])
+    names = free_names(tree)
     assert not {"p", "helper", "ahelper", "C"} & names
 
 
@@ -401,7 +402,7 @@ def test_free_names_binds_except_and_match_captures():
             return y
         """
     )
-    names = free_names(tree, ["x"])
+    names = free_names(tree)
     assert not {"e", "a", "rest", "v", "rest2"} & names
 
 

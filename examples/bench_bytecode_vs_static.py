@@ -36,12 +36,17 @@ import csv
 import os
 import sys
 import tempfile
-import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from pyspark.sql import DataFrame, SparkSession  # noqa: E402
+from _common import (  # noqa: E402
+    PY_TRANSPILERS_CONF,
+    TRANSPILE_CONF,
+    plans_python,
+    session_builder,
+    session_row,
+)
 from pyspark.sql import functions as F  # noqa: E402
 from pyspark.sql.types import BooleanType, LongType, StringType  # noqa: E402
 from pyspark.sql.udf import UserDefinedFunction  # noqa: E402
@@ -56,19 +61,11 @@ from ai_udf_transpile.backends.fake import (  # noqa: E402
     mod_bucket,
     plus_one,
 )
+from ai_udf_transpile.benchmark import noop_seconds  # noqa: E402
 from ai_udf_transpile.javac import compile_java, register_java_udf, verify_function_name  # noqa: E402
-from ai_udf_transpile.keys import canonical_source_from_func  # noqa: E402
 from ai_udf_transpile.worker import poll_once  # noqa: E402
 
-TRANSPILE_CONF = "spark.sql.experimental.optimizer.transpilePyUDFs"
-PY_TRANSPLIERS_CONF = "spark.sql.experimental.optimizer.pyTranspilers"
 PARTITIONS = os.cpu_count() or 16
-
-
-def noop_seconds(df: DataFrame) -> float:
-    start = time.perf_counter()
-    df.write.format("noop").mode("overwrite").save()
-    return time.perf_counter() - start
 
 
 def main() -> int:
@@ -82,11 +79,8 @@ def main() -> int:
 
     rows = args.rows
     spark = (
-        SparkSession.builder.master("local[*]")
-        .appName("ai-udf-transpile-bench-bytecode")
-        .config("spark.ui.enabled", "false")
+        session_builder("ai-udf-transpile-bench-bytecode")
         .config("spark.sql.shuffle.partitions", str(PARTITIONS))
-        .config("spark.sql.ansi.enabled", "true")
         .config(TRANSPILE_CONF, "false")  # python phase stays interpreted
         .getOrCreate()
     )
@@ -143,11 +137,11 @@ def main() -> int:
         assert not udf.transpiled
         py_udfs[name] = udf
         py_expect[name] = [r[0] for r in sample.select(udf(*sample.columns)).collect()]
-    assert "BatchEvalPython" in ints.select(py_udfs["plus_one"]("x"))._jdf.queryExecution().toString()
+    assert plans_python(ints.select(py_udfs["plus_one"]("x")))
 
     # -- static phase: built-in catalyst, plugin not enabled.
     spark.conf.set(TRANSPILE_CONF, "true")
-    spark.conf.set(PY_TRANSPLIERS_CONF, "catalyst")
+    spark.conf.set(PY_TRANSPILERS_CONF, "catalyst")
     st_udfs: dict[str, UserDefinedFunction] = {}
     static_ok: dict[str, bool] = {}
     static_correct: dict[str, bool] = {}
@@ -162,7 +156,7 @@ def main() -> int:
         got = [r[0] for r in sample.select(st_udfs[name](*cols)).collect()]
         static_correct[name] = got == py_expect[name]
         if static_correct[name]:
-            assert "EvalPython" not in df.select(st_udfs[name](*cols))._jdf.queryExecution().toString(), (
+            assert not plans_python(df.select(st_udfs[name](*cols))), (
                 f"static {name} claims transpiled but plan still has EvalPython"
             )
 
@@ -170,19 +164,17 @@ def main() -> int:
     # the fill is an explicit poll_once (deterministic, no race).
     sqlite = os.path.join(tempfile.mkdtemp(prefix="ai-udf-bench-bc-"), "cache.sqlite")
     catalog = enable(spark, sqlite_path=sqlite, backend="bytecode", inline_worker=False)
-    spark.conf.set(PY_TRANSPLIERS_CONF, "ai")
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")
     # greet takes text: string inputs are refused without it.
     conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
     bc_udfs: dict[str, UserDefinedFunction] = {}
     for name, fn, rtype, _df, _cols, _sample in functions:
         UserDefinedFunction(fn, rtype)  # construction queues the pending row
         assert poll_once(catalog, BytecodeBackend(), spark)
-        with catalog._lock:
-            status, error = catalog._conn.execute(
-                "SELECT status, error FROM cache WHERE source_text = ?",
-                (canonical_source_from_func(fn),),
-            ).fetchone()
-        assert status == "success", f"bytecode backend did not fill {name}: {status} {error}"
+        row = session_row(fn)
+        assert row is not None and row["status"] == "success", (
+            f"bytecode backend did not fill {name}: {row and row['error']}"
+        )
         udf = UserDefinedFunction(fn, rtype)
         assert udf.transpiled, f"bytecode fill did not hit for {name}"
         bc_udfs[name] = udf
@@ -191,7 +183,7 @@ def main() -> int:
         got = [r[0] for r in sample.select(bc_udfs[name](*cols)).collect()]
         bytecode_correct[name] = got == py_expect[name]
         if bytecode_correct[name]:
-            assert "EvalPython" not in df.select(bc_udfs[name](*cols))._jdf.queryExecution().toString()
+            assert not plans_python(df.select(bc_udfs[name](*cols)))
 
     # -- java eval: same opcode subset, fixed Java interpreter, compiled once.
     java_name: dict[str, str] = {}

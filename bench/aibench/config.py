@@ -39,7 +39,6 @@ DEFAULTS = {
         "udf_types": ["plain"],  # plain | arrow | pandas (pandas only for element-wise functions)
         "interleave": "round_robin",  # round_robin | blocked
         "timeout_s": 600,
-        "sink": "noop",
         "gc": True,  # System.gc() + gc.collect() before each timed run
         "out_dir": "out",
         "name": "",
@@ -49,11 +48,7 @@ DEFAULTS = {
     },
     "ai": {
         "representation": "source",  # source | bytecode | source+bytecode
-        "backend": "",  # empty = no backend (never calls a model)
-        "model": "",
-        "catalog": "",  # sqlite path with cached rewrites
         "catalog_dir": "",  # <dir>/{catalyst,java_udf,rust}.sqlite, one per target kind
-        "replay_only": True,
         "fork_adapter": False,  # unmerged PR build only: see arms.fork_adapter
     },
     # the plugin checkout this harness lives in (bench/ sits at its root)

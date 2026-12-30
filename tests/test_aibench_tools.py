@@ -29,7 +29,6 @@ def _tool(name):
 
 
 breakeven = _tool("breakeven")
-compare = _tool("compare_standalone")
 
 
 def _env(catalog_dir="", repeats=2):
@@ -53,7 +52,8 @@ def _row(kind, fn="f", arm="python", bench="b", repeat=-1, status="ok", rows=10_
 
 
 def _timed(arm, repeat, rate, **kw):
-    return _row("timed", arm=arm, repeat=repeat, seconds=1.0, rows_per_s=rate, **kw)
+    r = _row("timed", arm=arm, repeat=repeat, seconds=1.0, **kw)
+    return {**r, "net_seconds": r["rows"] / rate}
 
 
 def _write(path, rs):
@@ -194,17 +194,25 @@ def test_breakeven_ignores_coverage_runs_and_failed_arms(tmp_path):
     assert summ["with_perf"] == 1
 
 
-def test_compare_standalone_baseline_per_type_and_arm_filter(tmp_path, capsys):
-    run = [
-        _timed("python", 0, 1e7),
-        _timed("python@arrow", 0, 2e7),
-        _timed("ai_sql@arrow", 0, 4e7),
-        _timed("ai_sql", 0, 3e7),
+def test_repeats_at_or_below_the_baseline_count_in_the_median(tmp_path, capsys):
+    cats = tmp_path / "cats"
+    _fill(cats, "f")
+    rs = [
+        _row("timed", arm=arm, repeat=i, seconds=s, env=_env(str(cats)))
+        for arm, seconds in (
+            ("baseline", (0.9, 1.0, 1.1)),
+            ("python", (5.0, 5.0, 5.0)),  # net 4
+            ("ai_sql", (0.5, 2.0, 3.0)),  # net -0.5, 1, 2: 4x, not the survivors' 2.7x
+            ("static", (0.5, 0.6, 3.0)),  # median below the baseline: no rate at all
+        )
+        for i, s in enumerate(seconds)
     ]
-    compare.table("run", _write(tmp_path / "r.jsonl", run), arms={"ai_sql", "ai_sql@arrow"})
-    out = capsys.readouterr().out
-    assert "| f | ai_sql@arrow | 40.0 | 2.0x |" in out and "| f | ai_sql | 30.0 | 3.0x |" in out
-    assert "| f | python |" not in out
+    runner._subtract_baseline(rs)
+    preps = [_row("prep", arm=arm) for arm in ("baseline", "python", "ai_sql", "static")]
+    lines = {ln.split()[1]: ln for ln in _summary(tmp_path, preps + rs, capsys).splitlines()[1:]}
+    assert "4.0x" in lines["ai_sql"] and "nanx" in lines["static"]
+    _, csv_text = _breakeven(tmp_path, cats, _write(tmp_path / "r.jsonl", rs))
+    assert [r["speedup"] for r in csv.DictReader(io.StringIO(csv_text))] == ["4.0"]
 
 
 def test_private_copy_includes_committed_wal_rows(tmp_path):

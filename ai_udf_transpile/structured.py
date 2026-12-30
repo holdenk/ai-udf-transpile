@@ -126,9 +126,16 @@ def infer_shape(values: Iterable[Any], format_name: str) -> Shape:
     return shape
 
 
-def _text() -> SearchStrategy[str]:
-    """Short text that a Spark string can hold (no surrogates, no unassigned code points)."""
-    return st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cn")), max_size=6)
+def random_text(max_size: int = 16) -> SearchStrategy[str]:
+    """Plain random text that a Spark string can hold.
+
+    Excludes surrogates (invalid in Spark strings) and codepoints
+    unassigned in this Python's Unicode: the JVM may run a newer Unicode
+    and case-map them (e.g. U+A7D5 -> U+A7D4 on JDKs with Unicode 16 vs
+    Python 3.13's 15.1), a version skew no rewrite can control.
+    Assigned-char mappings are stable per Unicode policy.
+    """
+    return st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cn")), max_size=max_size)
 
 
 def _key() -> SearchStrategy[str]:
@@ -143,7 +150,7 @@ def _scalar_by_type() -> dict[str, SearchStrategy[Any]]:
         "bool": st.booleans(),
         "int": st.integers(min_value=-1000, max_value=1000),
         "float": st.floats(allow_nan=False, allow_infinity=False),
-        "str": _text(),
+        "str": random_text(6),
     }
 
 

@@ -21,8 +21,10 @@ from __future__ import annotations
 import datetime
 import json
 import time
+from functools import partial
 
 import pytest
+from review_helpers import check_sql
 
 pytest.importorskip("pyspark")
 
@@ -31,11 +33,8 @@ from pyspark.sql.udf import UserDefinedFunction
 
 from ai_udf_transpile import conf, enable, register_impl
 from ai_udf_transpile.backends.fake import timestamp_to_epoch
-from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.sampling import _encode, decode_args
-from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
 from ai_udf_transpile.transpiler import get_catalog
-from ai_udf_transpile.verify import hypothesis_check
 
 pytestmark = pytest.mark.spark
 
@@ -51,17 +50,7 @@ TAXI_SAMPLES = [
 ]
 
 
-def _check(sql, spark, samples=None):
-    return hypothesis_check(
-        source_text=canonical_source_from_func(timestamp_to_epoch),
-        captures={},
-        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
-        input_types=["timestamp"],
-        return_type="string",
-        spark=spark,
-        max_examples=20,
-        samples=samples,
-    )
+_check = partial(check_sql, timestamp_to_epoch, input_types=["timestamp"], return_type="string")
 
 
 def test_default_gate_blocks_timestamp(spark, sqlite_path):

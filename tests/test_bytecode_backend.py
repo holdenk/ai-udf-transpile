@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from review_helpers import job_for
 
 from ai_udf_transpile.backends.base import BackendDecline
 from ai_udf_transpile.backends.bytecode import BytecodeBackend
@@ -20,31 +21,16 @@ from ai_udf_transpile.backends.fake import (
     upper_useragent,
     weekday_of,
 )
-from ai_udf_transpile.keys import canonical_source_from_func
 from ai_udf_transpile.sandbox import make_sandbox
 from ai_udf_transpile.targets import TranspileJob
 
 pytestmark = pytest.mark.skipif(sys.version_info[:2] != (3, 13), reason="requires Python 3.13 bytecode")
 
 
-def _job_for(func, **kwargs) -> TranspileJob:
-    src = canonical_source_from_func(func)
-    params = list(func.__code__.co_varnames[: func.__code__.co_argcount])
-    return TranspileJob(
-        udf_key="k",
-        source_text=src,
-        param_names=params,
-        input_types=kwargs.get("input_types", ["bigint"] * len(params)),
-        input_categories=kwargs.get("input_categories", ["numeric"] * len(params)),
-        return_type=kwargs.get("return_type", "bigint"),
-        captures={},
-    )
-
-
 def _run(func, **kwargs) -> str:
     backend = BytecodeBackend()
-    with make_sandbox(_job_for(func, **kwargs)) as sandbox:
-        return backend.run(_job_for(func, **kwargs), sandbox).sql
+    with make_sandbox(job_for(func, **kwargs)) as sandbox:
+        return backend.run(job_for(func, **kwargs), sandbox).sql
 
 
 def test_plus_one():
@@ -95,14 +81,19 @@ def test_precedence_unary():
     def f(x: int) -> int:
         return -(x + 1)
 
-    assert _run(f) == "(-(_udf_param_0 + 1))"
+    assert _run(f) == "(- (_udf_param_0 + 1))"
 
 
 def test_double_negation():
     def f(x: int) -> int:
         return -(-x)
 
-    assert _run(f) == "(-(-_udf_param_0))"
+    def const(x: int) -> int:
+        return -(-5 if x else 3)
+
+    assert _run(f) == "(- (- _udf_param_0))"
+    # `--` starts a SQL comment.
+    assert "(- -5)" in _run(const)
 
 
 # --- join point: shared code after the jump is seen by both branches ---
@@ -235,6 +226,15 @@ def test_arithmetic_on_string_declined():
         _run(f, input_types=["string", "bigint"], return_type="string")
 
 
+def test_string_plus_int_declined():
+    # Python raises; concat would cast the int.
+    def f(s: str, n: int) -> str:
+        return s + n
+
+    with pytest.raises(BackendDecline, match="string operand"):
+        _run(f, input_types=["string", "bigint"], return_type="string")
+
+
 def test_cross_kind_equality_declined():
     # Spark would coerce '5' = 5 to true; python says False. Not a rewrite.
     def f(s: str, n: int) -> bool:
@@ -329,13 +329,24 @@ def test_double_inequality_is_true_for_nan():
     )
 
 
-def test_int_and_double_compare_guards_the_double():
-    def f(n: int, x: float) -> bool:
-        return n == x
+@pytest.mark.parametrize(
+    "body",
+    ["n == x", "n / 1 < n", "x > 9007199254740993"],
+)
+def test_inexact_int_and_double_compare_declined(body):
+    # Spark rounds the integer: 2^53 + 1 <=> 2^53 as a double is true there.
+    job = job_for(plus_one)
+    job.source_text = f"def f(n: int, x: float) -> bool:\n    return {body}\n"
+    job.param_names, job.input_types = ["n", "x"], ["bigint", "double"]
+    with pytest.raises(BackendDecline, match="inexact"):
+        BytecodeBackend().run(job, make_sandbox(job).__enter__())
 
-    assert _run(f, input_types=["bigint", "double"], return_type="boolean") == (
-        "((_udf_param_0 <=> _udf_param_1) AND NOT isnan(_udf_param_1))"
-    )
+
+def test_true_division_is_a_double():
+    def f(n: int) -> bool:
+        return n / 2 > 1
+
+    assert _run(f, return_type="boolean") == "(NOT isnan((_udf_param_0 / 2)) AND (_udf_param_0 / 2) > 1)"
 
 
 def test_int_compares_stay_unguarded():
@@ -467,7 +478,7 @@ def test_walker_crash_is_a_decline_not_an_error(monkeypatch):
         raise ValueError("unexpected instruction shape")
 
     monkeypatch.setattr(bytecode_mod._Evaluator, "evaluate", boom)
-    job = _job_for(plus_one)
+    job = job_for(plus_one)
     with pytest.raises(BackendDecline, match="bytecode walk failed: ValueError"):
         BytecodeBackend().run(job, make_sandbox(job).__enter__())
 
@@ -537,9 +548,18 @@ def test_branch_explosion_declines_instead_of_hanging():
         BytecodeBackend().run(job, make_sandbox(job).__enter__())
 
 
+def test_long_jump_is_supported():
+    # A jump over more than 255 code units carries an EXTENDED_ARG.
+    body = " + ".join(["x"] * 200)
+    job = job_for(plus_one)
+    job.source_text = f"def f(x: int) -> int:\n    if x > 0:\n        return {body}\n    return 0\n"
+    with make_sandbox(job) as sandbox:
+        assert BytecodeBackend().run(job, sandbox).sql.endswith("ELSE 0 END")
+
+
 def test_out_sql_written():
     backend = BytecodeBackend()
-    job = _job_for(plus_one)
+    job = job_for(plus_one)
     with make_sandbox(job) as sandbox:
         backend.run(job, sandbox)
         assert (Path(sandbox) / "OUT.sql").read_text().strip() == "(_udf_param_0 + 1)"

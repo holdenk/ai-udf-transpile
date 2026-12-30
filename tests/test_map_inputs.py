@@ -14,8 +14,10 @@ matches json.dumps. The verifier must catch that.
 from __future__ import annotations
 
 import time
+from functools import partial
 
 import pytest
+from review_helpers import check_sql
 
 pytest.importorskip("pyspark")
 
@@ -24,9 +26,7 @@ from pyspark.sql.udf import UserDefinedFunction
 
 from ai_udf_transpile import conf, enable, register_impl
 from ai_udf_transpile.sampling import decode_args, flush_samples
-from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
 from ai_udf_transpile.transpiler import get_catalog
-from ai_udf_transpile.verify import hypothesis_check
 
 pytestmark = pytest.mark.spark
 
@@ -55,24 +55,7 @@ def value_for_a(inp: dict[str, str]) -> str:
     return inp.get("a")
 
 
-def _source(func) -> str:
-    import inspect
-    import textwrap
-
-    return textwrap.dedent(inspect.getsource(func))
-
-
-def _check(func, sql, spark, samples=None):
-    return hypothesis_check(
-        source_text=_source(func),
-        captures={},
-        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
-        input_types=["map<string,string>"],
-        return_type="string",
-        spark=spark,
-        max_examples=20,
-        samples=samples,
-    )
+_check = partial(check_sql, input_types=["map<string,string>"], return_type="string")
 
 
 def test_default_gate_blocks_map(spark, sqlite_path):

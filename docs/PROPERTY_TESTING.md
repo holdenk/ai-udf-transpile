@@ -21,7 +21,8 @@ lean on it.
 ## The pipeline
 
 1. **Static rejection** (`rejected_rewrite`). Before anything runs: SQL
-   that calls `reflect` / `java_method`, Java that names a denylisted API
+   that calls `reflect` / `java_method` (or `IDENTIFIER(..)`, which can name
+   them), Java that names a denylisted API
    (`Runtime`, `ProcessBuilder`, reflection, class loaders, `java.io`,
    `java.net`, ...), and Rust that reaches `std::fs` / `process` / `net` /
    `env`, `unsafe`, FFI, or compile-time includes are refused outright.
@@ -30,9 +31,14 @@ lean on it.
    the defining module's imports and captured values). A `NameError` /
    `ImportError` here fails verification: the gate cannot test what it
    cannot run.
-3. **Build the inputs** (next section) and run the Python UDF on each.
+3. **Build the inputs** (next section) and run the Python UDF on each, on
+   a copy, so a UDF that sorts or clears its list does not change what the
+   rewrite sees. All the Python calls together get
+   `verifyQueryTimeoutSeconds`; past it verification fails. One long C call
+   (`sum(range(n))`) is interrupted only when it returns.
 4. **Run the rewrite** on the same rows in a real `SparkSession`, about 100
-   rows per Spark job (`SQL_BATCH_ROWS`). A batch that throws (one ANSI
+   rows per Spark job (`SQL_BATCH_ROWS`), cast to the declared return type
+   as serving casts it. A batch that throws (one ANSI
    divide-by-zero fails the whole job) is retried row by row so the
    failing row is identified. Each query is cancelled after
    `verifyQueryTimeoutSeconds` (a Java/Rust loop that never ends).
@@ -48,9 +54,11 @@ lean on it.
    Verification binds a `bigint` / `double` param as exactly that type, but
    a served call can bind a narrower column (`int`, `smallint`, `float`):
    `_udf_param_0 + 1` would overflow at `int` max and `x * x` would compute
-   in float32. So both verification and serving wrap those placeholders in
-   `CAST(_udf_param_N AS BIGINT)` / `AS DOUBLE` (`verify.pin_param_types`),
-   and a Java rewrite's arguments get the same casts.
+   in float32. So both verification and serving cast those placeholders to
+   `BIGINT` / `DOUBLE` (`verify.pin_param_types`), and a Java rewrite's
+   arguments get the same casts. An `int` parameter called on a `double` or
+   `decimal` column is not truncated: a value with a fraction fails the
+   query. Declare the parameter `float` if the column has fractions.
 7. Optionally, **manual approval** for the input types the generator is
    weakest on (see [Manual approval](../README.md#manual-approval)).
 
@@ -119,7 +127,10 @@ an input the UDF will ever see, and `createDataFrame` refuses it. The gate
 used to hand `int`/`smallint`/`tinyint` columns int64 values and build
 `decimal` columns as `bigint`, so a *correct* rewrite of any of those UDFs
 was rejected as "sql raised". `tests/test_property_inputs.py` now pins
-this as a property of the generators.
+this as a property of the generators. A sampled `int` for a `double` /
+`float` parameter is widened, as serving does; any other sample that does
+not fit the declared type (1.5 for an `int`) still fails verification,
+since the UDF is called on values its annotation does not describe.
 
 ### String inputs need `partyOnStrings`
 
@@ -165,14 +176,14 @@ returned a value, the rewrite returned a value, and that parameter was not
 
 - NaN agrees with NaN (in lists and maps too); Python's `nan == nan` is
   False, but two NaN results are the same answer.
-- A `float` return is compared after rounding both sides to float32: that
-  is what the column stores, from Python or from the rewrite.
+- Python's result is compared as the return column stores it: rounded to
+  float32 for `float`, and to the declared scale (HALF_UP) for `decimal`.
 - `tolerance` (`spark.sql.experimental.aiUdfTranspile.tolerance`,
   default 0) is an absolute numeric distance. It never applies to strings,
   booleans, lists, or timestamps. A cached rewrite is served only to a
   reader whose tolerance is at least the one it was verified at.
-- The rewrite's result must fit the declared return type too: verification
-  rejects a value the production cast would overflow on.
+- The rewrite's result is compared after the cast to the return type, so
+  a value that cast would overflow on is "sql raised".
 - **No vacuous passes.** If Python raised on *every* example (say a
   `boto3` UDF with no credentials), "Python raises → anything goes" would
   pass any rewrite, so verification fails closed.

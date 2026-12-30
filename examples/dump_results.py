@@ -21,7 +21,6 @@ Declines are shown as declines, with the reason -- that is half the story.
 from __future__ import annotations
 
 import argparse
-import ast
 import csv
 import importlib.util
 import os
@@ -32,8 +31,9 @@ from collections import Counter
 from pathlib import Path
 from typing import Callable, Optional
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _common import PY_TRANSPILERS_CONF, TRANSPILE_CONF, function_name, session_builder  # noqa: E402
 from pyspark.sql import SparkSession  # noqa: E402
 from pyspark.sql.types import _parse_datatype_string  # noqa: E402
 from pyspark.sql.udf import UserDefinedFunction  # noqa: E402
@@ -43,26 +43,9 @@ from ai_udf_transpile.backends.base import BackendDecline, BackendError  # noqa:
 from ai_udf_transpile.backends.bytecode import BytecodeBackend  # noqa: E402
 from ai_udf_transpile.backends.bytecode_eval import emit_java_eval_source  # noqa: E402
 from ai_udf_transpile.catalog import CacheRow, infra_failure  # noqa: E402
-from ai_udf_transpile.catalog.sqlite import SqliteCatalog, _row_from_sql  # noqa: E402
+from ai_udf_transpile.catalog.sqlite import SqliteCatalog  # noqa: E402
 from ai_udf_transpile.sandbox import make_sandbox  # noqa: E402
 from ai_udf_transpile.targets import KIND_GPU_KERNEL, KIND_JAVA_UDF, KIND_RUST, excluded_kinds  # noqa: E402
-
-TRANSPILE_CONF = "spark.sql.experimental.optimizer.transpilePyUDFs"
-PY_TRANSPLIERS_CONF = "spark.sql.experimental.optimizer.pyTranspilers"
-
-
-def _all_rows(catalog: SqliteCatalog) -> list[CacheRow]:
-    cur = catalog._conn.execute("SELECT * FROM cache")
-    return [_row_from_sql(raw) for raw in cur.fetchall()]
-
-
-def _function_name(source_text: str) -> str:
-    try:
-        tree = ast.parse(source_text or "")
-        fn = next(n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
-        return fn.name
-    except Exception:
-        return ""
 
 
 def _bad_backend_rows(rows: list[CacheRow], backend: str) -> list[CacheRow]:
@@ -275,7 +258,7 @@ def _perf_for(perf: dict[str, dict[str, str]], name: str, udf_key: str) -> dict[
 
 
 def _builtin_result(row: CacheRow) -> str:
-    name = _function_name(row.source_text)
+    name = function_name(row.source_text)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "udf.py"
         path.write_text("from __future__ import annotations\n" + row.source_text, encoding="utf-8")
@@ -359,7 +342,7 @@ def dump(
     spark: SparkSession, rows: list[CacheRow], out_path: str, backend: str, perf: dict[str, dict[str, str]]
 ) -> int:
     spark.conf.set(TRANSPILE_CONF, "true")
-    spark.conf.set(PY_TRANSPLIERS_CONF, "catalyst")
+    spark.conf.set(PY_TRANSPILERS_CONF, "catalyst")
     by_status = dict(Counter(row.status for row in rows))
     lines = [
         "# What transpiles to what",
@@ -381,7 +364,7 @@ def dump(
     ]
     try:
         for row in rows:
-            name = _function_name(row.source_text) or row.udf_key[:12]
+            name = function_name(row.source_text) or row.udf_key[:12]
             p = _perf_for(perf, name, row.udf_key)
             title = name
             excluded = excluded_kinds(row.spark_version)
@@ -426,7 +409,7 @@ def dump(
             lines.append("")
     finally:
         spark.conf.set(TRANSPILE_CONF, "false")
-        spark.conf.unset(PY_TRANSPLIERS_CONF)
+        spark.conf.unset(PY_TRANSPILERS_CONF)
     _write_doc(out_path, lines)
     print(f"wrote {out_path} ({len(rows)} rows)")
     return 0
@@ -451,7 +434,7 @@ def _load_targets(targets_dir: str) -> dict[str, dict[str, tuple[CacheRow, dict[
         # misses) are not UDFs of their own.
         out[kind] = {
             r.udf_key: (r, bench.get(r.udf_key, {}))
-            for r in _all_rows(SqliteCatalog(path))
+            for r in SqliteCatalog(path).list_rows(limit=-1)
             if not excluded_kinds(r.spark_version)
         }
     return out
@@ -519,7 +502,7 @@ def dump_targets(spark: SparkSession, targets_dir: str, out_path: str, backend: 
     for rows in by_kind.values():
         for key, (row, _) in rows.items():
             keys.setdefault(key, row)
-    ordered = sorted(keys.values(), key=lambda r: (_function_name(r.source_text), r.udf_key))
+    ordered = sorted(keys.values(), key=lambda r: (function_name(r.source_text), r.udf_key))
     tally = {
         KIND_LABELS[k]: dict(
             Counter("accepted" if r.status == "success" else _verdict((r, {})) for r, _ in rows.values())
@@ -553,7 +536,7 @@ def dump_targets(spark: SparkSession, targets_dir: str, out_path: str, backend: 
         "|---|---|---|---|---|",
     ]
     for row in ordered:
-        name = _function_name(row.source_text) or row.udf_key[:12]
+        name = function_name(row.source_text) or row.udf_key[:12]
         py = ""
         for kind in KIND_LABELS:
             b = by_kind.get(kind, {}).get(row.udf_key, (None, {}))[1]
@@ -564,10 +547,10 @@ def dump_targets(spark: SparkSession, targets_dir: str, out_path: str, backend: 
         lines.append(f"| [{name}](#{name.lower()}) | {py or '-'} | " + " | ".join(cells) + " |")
     lines.append("")
     spark.conf.set(TRANSPILE_CONF, "true")
-    spark.conf.set(PY_TRANSPLIERS_CONF, "catalyst")
+    spark.conf.set(PY_TRANSPILERS_CONF, "catalyst")
     try:
         for row in ordered:
-            name = _function_name(row.source_text) or row.udf_key[:12]
+            name = function_name(row.source_text) or row.udf_key[:12]
             entries = {k: by_kind.get(k, {}).get(row.udf_key) for k in KIND_LABELS}
             lines += [
                 f"## {name}",
@@ -593,7 +576,7 @@ def dump_targets(spark: SparkSession, targets_dir: str, out_path: str, backend: 
             lines.append("")
     finally:
         spark.conf.set(TRANSPILE_CONF, "false")
-        spark.conf.unset(PY_TRANSPLIERS_CONF)
+        spark.conf.unset(PY_TRANSPILERS_CONF)
     _write_doc(out_path, lines)
     print(f"wrote {out_path} ({len(ordered)} UDFs)")
     return 0
@@ -626,13 +609,7 @@ def main() -> int:
         print(exc, file=sys.stderr)
         return 1
     if args.targets_dir:
-        spark = (
-            SparkSession.builder.master("local[1]")
-            .appName("ai-udf-transpile-dump")
-            .config("spark.ui.enabled", "false")
-            .config("spark.sql.ansi.enabled", "true")
-            .getOrCreate()
-        )
+        spark = session_builder("ai-udf-transpile-dump", "local[1]").getOrCreate()
         try:
             return dump_targets(spark, args.targets_dir, args.out, args.backend)
         finally:
@@ -643,7 +620,7 @@ def main() -> int:
         print(f"no sqlite catalog at {sqlite_path}", file=sys.stderr)
         return 1
     catalog = SqliteCatalog(sqlite_path)
-    rows = _all_rows(catalog)
+    rows = catalog.list_rows(limit=-1)
     if not rows:
         print(f"{sqlite_path} has zero rows", file=sys.stderr)
         return 1
@@ -652,13 +629,10 @@ def main() -> int:
         detail = ", ".join(f"{r.udf_key[:12]}(backend={r.backend!r},origin={r.origin!r})" for r in bad[:5])
         print(f"rows not produced by backend {args.backend!r}: {detail}", file=sys.stderr)
         return 1
-    rows.sort(key=lambda r: (_function_name(r.source_text), r.udf_key))
+    rows.sort(key=lambda r: (function_name(r.source_text), r.udf_key))
     spark = (
-        SparkSession.builder.master("local[1]")
-        .appName("ai-udf-transpile-dump")
-        .config("spark.ui.enabled", "false")
+        session_builder("ai-udf-transpile-dump", "local[1]")
         .config("spark.sql.shuffle.partitions", "1")
-        .config("spark.sql.ansi.enabled", "true")
         .getOrCreate()
     )
     try:

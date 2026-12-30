@@ -21,6 +21,7 @@ from __future__ import annotations
 import importlib.util
 
 import pytest
+from review_helpers import check_sql
 
 pytest.importorskip("pyspark")
 
@@ -29,10 +30,7 @@ from pyspark.sql.udf import UserDefinedFunction
 
 from ai_udf_transpile import conf, enable, register_impl
 from ai_udf_transpile.backends.fake import kms_encrypt
-from ai_udf_transpile.keys import canonical_source_from_func
-from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
 from ai_udf_transpile.transpiler import get_catalog
-from ai_udf_transpile.verify import hypothesis_check
 
 pytestmark = pytest.mark.spark
 
@@ -51,28 +49,16 @@ def picky_echo(text: str) -> str:
     return text
 
 
-def _check(func, sql, spark, arity=1):
-    return hypothesis_check(
-        source_text=canonical_source_from_func(func),
-        captures={},
-        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
-        input_types=["string"] * arity,
-        return_type="string",
-        spark=spark,
-        max_examples=20,
-    )
-
-
 def test_all_raised_fails_closed(spark):
     # base64 "looks plausible" for an encryption UDF and python never
     # contradicts it (it raises everywhere) -- reject for lack of signal.
-    ok, err = _check(creds_missing, "base64(_udf_param_0)", spark)
+    ok, err = check_sql(creds_missing, "base64(_udf_param_0)", spark, ["string"], "string")
     assert not ok
     assert "no signal" in (err or "")
 
 
 def test_mixed_raise_and_success_still_verifies(spark):
-    ok, err = _check(picky_echo, "_udf_param_0", spark)
+    ok, err = check_sql(picky_echo, "_udf_param_0", spark, ["string"], "string")
     assert ok, err
 
 
@@ -82,7 +68,7 @@ BOTO3 = importlib.util.find_spec("boto3") is not None
 def test_hallucinated_sql_fails_closed_without_boto3(spark):
     if BOTO3:
         pytest.skip("boto3 installed: the ImportError reality is not reachable")
-    ok, err = _check(kms_encrypt, "base64(_udf_param_0)", spark, arity=2)
+    ok, err = check_sql(kms_encrypt, "base64(_udf_param_0)", spark, ["string", "string"], "string")
     assert not ok
     assert "ModuleNotFoundError" in (err or "")  # ImportError subclass
 
@@ -95,7 +81,7 @@ def test_hallucinated_sql_with_boto3_is_the_documented_gap(spark):
     # change in this behavior is seen, not silently shipped.
     if not BOTO3:
         pytest.skip("boto3 absent: the no-credentials reality is not reachable")
-    ok, err = _check(kms_encrypt, "base64(_udf_param_0)", spark, arity=2)
+    ok, err = check_sql(kms_encrypt, "base64(_udf_param_0)", spark, ["string", "string"], "string")
     assert ok, err
 
 

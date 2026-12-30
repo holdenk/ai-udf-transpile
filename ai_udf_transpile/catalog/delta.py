@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 import uuid
 from typing import Any, Optional
@@ -18,12 +17,11 @@ from ai_udf_transpile.catalog import (
     failure_retry_blocked,
     iso_format,
     iso_now,
-    loads_dict,
-    loads_list,
     payload_digest,
     provisional_visible,
     rejection_error,
     require_digest,
+    row_from_mapping,
     tolerance_serves,
     utc_now,
 )
@@ -31,6 +29,19 @@ from ai_udf_transpile.review import DEFAULT_PROJECT, AnnotationRecord, Approval,
 from ai_udf_transpile.targets import TranspileResult
 
 _TABLE_NAME = re.compile(r"^[A-Za-z_][\w.]*$")
+
+# The write-back table has the same columns, so rows map 1:1 across catalogs.
+CACHE_DDL = """
+    udf_key STRING, source_text STRING, param_names STRING, input_types STRING,
+    input_categories STRING, return_type STRING, spark_version STRING,
+    closure_fingerprint STRING, captures_json STRING, status STRING,
+    target_kind STRING, catalyst_sql STRING, impl_source STRING, impl_class STRING,
+    impl_entry STRING, impl_binary BINARY, origin STRING, backend STRING,
+    model STRING, error STRING, hypothesis_passed BOOLEAN, tolerance DOUBLE,
+    attempt_count INT,
+    failed_at STRING, claimed_at STRING, created_at STRING, updated_at STRING,
+    reviewed_by STRING, reviewed_at STRING
+"""
 
 
 def require_delta(spark: Any) -> None:
@@ -79,47 +90,18 @@ def _sql_blob_hex(data: Optional[bytes]) -> str:
     return "X'" + data.hex() + "'"
 
 
+def _payload_sets(result: TranspileResult) -> str:
+    """SET fragment that replaces the row's whole rewrite, so no column of another one survives."""
+    return f"""target_kind = {_sql_str(result.kind)},
+                catalyst_sql = {_sql_str(result.sql)},
+                impl_source = {_sql_str(result.impl_source)},
+                impl_class = {_sql_str(result.class_name)},
+                impl_entry = {_sql_str(result.entry)},
+                impl_binary = {_sql_blob_hex(result.binary)}"""
+
+
 def _row_from_spark(rec: Any) -> CacheRow:
-    as_dict = rec.asDict() if hasattr(rec, "asDict") else dict(rec)
-    hyp = as_dict.get("hypothesis_passed")
-    binary = as_dict.get("impl_binary")
-    if binary is not None and not isinstance(binary, bytes):
-        binary = bytes(binary)
-    row = CacheRow(
-        udf_key=as_dict["udf_key"],
-        source_text=as_dict.get("source_text") or "",
-        param_names=loads_list(as_dict.get("param_names")),
-        input_types=loads_list(as_dict.get("input_types")),
-        input_categories=loads_list(as_dict.get("input_categories")),
-        return_type=as_dict.get("return_type") or "",
-        spark_version=as_dict.get("spark_version") or "",
-        closure_fingerprint=as_dict.get("closure_fingerprint") or "",
-        captures=loads_dict(as_dict.get("captures_json")),
-        status=as_dict.get("status") or "pending",
-        target_kind=as_dict.get("target_kind"),
-        catalyst_sql=as_dict.get("catalyst_sql"),
-        impl_source=as_dict.get("impl_source"),
-        impl_class=as_dict.get("impl_class"),
-        impl_entry=as_dict.get("impl_entry"),
-        impl_binary=binary,
-        origin=as_dict.get("origin"),
-        backend=as_dict.get("backend"),
-        model=as_dict.get("model"),
-        error=as_dict.get("error"),
-        hypothesis_passed=None if hyp is None else bool(hyp),
-        tolerance=None if as_dict.get("tolerance") is None else float(as_dict["tolerance"]),
-        attempt_count=int(as_dict.get("attempt_count") or 0),
-        failed_at=as_dict.get("failed_at"),
-        claimed_at=as_dict.get("claimed_at"),
-        created_at=as_dict.get("created_at"),
-        updated_at=as_dict.get("updated_at"),
-        reviewed_by=as_dict.get("reviewed_by"),
-        reviewed_at=as_dict.get("reviewed_at"),
-        code_digest=as_dict.get("code_digest") or "",
-        test_digest=as_dict.get("test_digest"),
-        test_spec=loads_dict(as_dict.get("test_spec_json")),
-        claim_token=as_dict.get("claim_token"),
-    )
+    row = row_from_mapping(rec.asDict() if hasattr(rec, "asDict") else rec)
     row.code_digest = row_code_digest(row)  # a shared row cannot ride another UDF's approvals
     return row
 
@@ -133,40 +115,7 @@ class DeltaCatalog:
 
     def _ensure(self) -> None:
         self.spark.sql(
-            f"""
-            CREATE TABLE IF NOT EXISTS {self.table} (
-                udf_key STRING,
-                source_text STRING,
-                param_names STRING,
-                input_types STRING,
-                input_categories STRING,
-                return_type STRING,
-                spark_version STRING,
-                closure_fingerprint STRING,
-                captures_json STRING,
-                status STRING,
-                target_kind STRING,
-                catalyst_sql STRING,
-                impl_source STRING,
-                impl_class STRING,
-                impl_entry STRING,
-                impl_binary BINARY,
-                origin STRING,
-                backend STRING,
-                model STRING,
-                error STRING,
-                hypothesis_passed BOOLEAN,
-                tolerance DOUBLE,
-                attempt_count INT,
-                failed_at STRING,
-                claimed_at STRING,
-                created_at STRING,
-                updated_at STRING,
-                reviewed_by STRING,
-                reviewed_at STRING,
-                claim_token STRING
-            ) USING delta
-            """
+            f"CREATE TABLE IF NOT EXISTS {self.table} ({CACHE_DDL}, claim_token STRING) USING delta"
         )
         self._migrate()
 
@@ -176,13 +125,15 @@ class DeltaCatalog:
             cols = {f.col_name for f in self.spark.sql(f"DESCRIBE {self.table}").collect()}
         except Exception:
             return
-        if "model" not in cols:
-            self.spark.sql(f"ALTER TABLE {self.table} ADD COLUMNS (model STRING)")
-        if "tolerance" not in cols:
-            self.spark.sql(f"ALTER TABLE {self.table} ADD COLUMNS (tolerance DOUBLE)")
-        for column in ("reviewed_by", "reviewed_at", "claim_token"):
+        for column, sql_type in (
+            ("model", "STRING"),
+            ("tolerance", "DOUBLE"),
+            ("reviewed_by", "STRING"),
+            ("reviewed_at", "STRING"),
+            ("claim_token", "STRING"),
+        ):
             if column not in cols:
-                self.spark.sql(f"ALTER TABLE {self.table} ADD COLUMNS ({column} STRING)")
+                self.spark.sql(f"ALTER TABLE {self.table} ADD COLUMNS ({column} {sql_type})")
 
     def _select(self, udf_key: str) -> Optional[CacheRow]:
         # insert_pending is select-then-insert and Delta has no PK, so
@@ -219,31 +170,27 @@ class DeltaCatalog:
                     self._park_for_approval(udf_key, ("success",))
                     return WAIT, self._select(udf_key)
                 return HIT, row
-            now = iso_now()
-            self.spark.sql(
-                f"""
-                UPDATE {self.table}
-                SET status = 'pending', error = NULL, updated_at = {_sql_str(now)}
-                WHERE udf_key = {_sql_str(udf_key)} AND status = 'success'
-                """
-            )
-            return WAIT, self._select(udf_key)
+            return self._to_pending(udf_key, "success")
         if row.status in {"pending", "running"}:
             return WAIT, row
         if row.status == "failed":
             session = spark if spark is not None else self.spark
             if failure_retry_blocked(row, session):
                 return WAIT, row
-            now = iso_now()
-            self.spark.sql(
-                f"""
-                UPDATE {self.table}
-                SET status = 'pending', error = NULL, updated_at = {_sql_str(now)}
-                WHERE udf_key = {_sql_str(udf_key)} AND status = 'failed'
-                """
-            )
-            return WAIT, self._select(udf_key)
+            return self._to_pending(udf_key, "failed")
         return WAIT, row
+
+    def _to_pending(self, udf_key: str, status: str) -> tuple[str, Optional[CacheRow]]:
+        # Only a failed row keeps its review stamp: there it is a rejection.
+        unstamp = "" if status == "failed" else "reviewed_by = NULL, reviewed_at = NULL, "
+        self.spark.sql(
+            f"""
+            UPDATE {self.table}
+            SET status = 'pending', error = NULL, {unstamp}updated_at = {_sql_str(iso_now())}
+            WHERE udf_key = {_sql_str(udf_key)} AND status = {_sql_str(status)}
+            """
+        )
+        return WAIT, self._select(udf_key)
 
     def insert_pending(
         self,
@@ -327,12 +274,7 @@ class DeltaCatalog:
             f"""
             UPDATE {self.table} SET
                 status = {_sql_str(status)},
-                target_kind = {_sql_str(result.kind)},
-                catalyst_sql = {_sql_str(result.sql)},
-                impl_source = {_sql_str(result.impl_source)},
-                impl_class = {_sql_str(result.class_name)},
-                impl_entry = {_sql_str(result.entry)},
-                impl_binary = {_sql_blob_hex(result.binary)},
+                {_payload_sets(result)},
                 origin = {_sql_str(origin)},
                 model = {_sql_str(result.model)},
                 hypothesis_passed = {str(bool(hypothesis_passed)).upper()},
@@ -387,6 +329,9 @@ class DeltaCatalog:
         claim_token: Optional[str] = None,
     ) -> None:
         now = iso_now()
+        replaced = (
+            "" if result is None else f"{_payload_sets(result)}, reviewed_by = NULL, reviewed_at = NULL, "
+        )
         self.spark.sql(
             f"""
             UPDATE {self.table} SET
@@ -398,11 +343,7 @@ class DeltaCatalog:
                 hypothesis_passed = FALSE,
                 origin = COALESCE({_sql_str(origin)}, origin),
                 model = COALESCE({_sql_str(model)}, model),
-                target_kind = COALESCE({_sql_str(result.kind if result else None)}, target_kind),
-                catalyst_sql = COALESCE({_sql_str(result.sql if result else None)}, catalyst_sql),
-                impl_source = COALESCE({_sql_str(result.impl_source if result else None)}, impl_source),
-                impl_class = COALESCE({_sql_str(result.class_name if result else None)}, impl_class),
-                updated_at = {_sql_str(now)}
+                {replaced}updated_at = {_sql_str(now)}
             WHERE udf_key = {_sql_str(udf_key)}{_owned(claim_token)}
             """
         )
@@ -454,12 +395,7 @@ class DeltaCatalog:
                 closure_fingerprint = {_sql_str(closure_fingerprint)},
                 captures_json = {_sql_str(dumps(captures))},
                 status = {_sql_str(status)},
-                target_kind = {_sql_str(result.kind)},
-                catalyst_sql = {_sql_str(result.sql)},
-                impl_source = {_sql_str(result.impl_source)},
-                impl_class = {_sql_str(result.class_name)},
-                impl_entry = {_sql_str(result.entry)},
-                impl_binary = {_sql_blob_hex(result.binary)},
+                {_payload_sets(result)},
                 origin = {_sql_str(origin)},
                 model = {_sql_str(result.model)},
                 hypothesis_passed = {hyp},
@@ -503,7 +439,7 @@ class DeltaCatalog:
             f"""
             UPDATE {self.table}
             SET status = {_sql_str(AWAITING_APPROVAL)}, claimed_at = NULL, claim_token = NULL,
-                updated_at = {_sql_str(now)}
+                reviewed_by = NULL, reviewed_at = NULL, updated_at = {_sql_str(now)}
             WHERE udf_key = {_sql_str(udf_key)} AND status IN ({statuses}){_owned(claim_token)}
             """
         )
@@ -526,35 +462,14 @@ class DeltaCatalog:
         if payload_digest(before) != expected_digest:
             return False
         now = iso_now()
-        # Pin the row we digested: updated_at is only second-resolution, so pin the payload too.
-        binary = (
-            "NULL" if before.impl_binary is None else _sql_str(hashlib.sha256(before.impl_binary).hexdigest())
-        )
-        pin = " AND ".join(
-            f"{col} <=> {_sql_str(val)}"
-            for col, val in (
-                ("updated_at", before.updated_at),
-                ("catalyst_sql", before.catalyst_sql),
-                ("impl_source", before.impl_source),
-                ("impl_class", before.impl_class),
-                ("impl_entry", before.impl_entry),
-                ("target_kind", before.target_kind),
-                ("source_text", before.source_text),
-                ("input_types", dumps(before.input_types)),
-                ("return_type", before.return_type),
-                ("captures_json", dumps(before.captures)),
-            )
-        )
-        # Every field payload_digest covers: upsert_success can rewrite them under the same udf_key.
-        tolerance = "NULL" if before.tolerance is None else f"CAST('{before.tolerance!r}' AS DOUBLE)"
-        pin += f" AND tolerance <=> {tolerance}"
+        # Every write stamps updated_at, so it pins the row that was digested.
         self.spark.sql(
             f"""
             UPDATE {self.table}
             SET {sets}, reviewed_by = {_sql_str(reviewer)}, reviewed_at = {_sql_str(now)},
                 updated_at = {_sql_str(now)}
             WHERE udf_key = {_sql_str(udf_key)} AND status = {_sql_str(AWAITING_APPROVAL)}
-                AND {pin} AND sha2(impl_binary, 256) <=> {binary}
+                AND updated_at <=> {_sql_str(before.updated_at)}
             """
         )
         after = self._select(udf_key)

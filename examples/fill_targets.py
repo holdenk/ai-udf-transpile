@@ -24,7 +24,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 for _key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
@@ -32,30 +31,16 @@ for _key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
 os.environ["PYSPARK_PYTHON"] = sys.executable
 os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 
-from bench_catalog import _function_name, _session  # noqa: E402
+from _common import comet_confs, comet_jar, function_name  # noqa: E402
+from bench_catalog import _session  # noqa: E402
 
 from ai_udf_transpile import conf, enable, shutdown  # noqa: E402
 from ai_udf_transpile.backends import get_backend  # noqa: E402
-from ai_udf_transpile.catalog import CacheRow, infra_failure  # noqa: E402
-from ai_udf_transpile.catalog.sqlite import SqliteCatalog, _row_from_sql  # noqa: E402
-from ai_udf_transpile.targets import excluded_kinds  # noqa: E402
+from ai_udf_transpile.catalog import infra_failure  # noqa: E402
+from ai_udf_transpile.catalog.sqlite import SqliteCatalog  # noqa: E402
 from ai_udf_transpile.worker import process_row  # noqa: E402
 
 KINDS = ("catalyst", "java_udf", "rust")
-
-
-def _comet_confs(jar: str) -> dict[str, str]:
-    return {
-        "spark.jars": jar,
-        "spark.driver.extraClassPath": jar,
-        "spark.executor.extraClassPath": jar,
-        "spark.plugins": "org.apache.spark.CometPlugin",
-        "spark.comet.enabled": "true",
-        "spark.comet.shuffle.enabled": "false",
-        "spark.comet.exec.range.enabled": "true",
-        "spark.memory.offHeap.enabled": "true",
-        "spark.memory.offHeap.size": "2g",
-    }
 
 
 def _fill_all(args: argparse.Namespace) -> int:
@@ -63,9 +48,7 @@ def _fill_all(args: argparse.Namespace) -> int:
     for rust) is fixed when its JVM starts, so kinds cannot share one."""
     failed = 0
     for kind in KINDS:
-        if kind == "rust" and not (
-            os.environ.get("AI_UDF_TRANSPILE_COMET_JAR") or os.environ.get("COMET_JAR")
-        ):
+        if kind == "rust" and not comet_jar():
             print("##### rust: skipped (no $COMET_JAR; source .comet-env) #####")
             continue
         print(f"##### {kind} #####", flush=True)
@@ -102,29 +85,35 @@ def main() -> int:
     if not Path(args.source).is_file():
         print(f"no source catalog at {args.source}", file=sys.stderr)
         return 1
-    src = SqliteCatalog(Path(args.source))
-    sources: dict[str, CacheRow] = {}
-    for raw in src._conn.execute("SELECT * FROM cache").fetchall():
-        row = _row_from_sql(raw)
-        if not excluded_kinds(row.spark_version) and row.origin != "human":
-            sources.setdefault(row.udf_key, row)
-    rows = sorted(sources.values(), key=lambda r: (_function_name(r.source_text), r.udf_key))
-    if args.only:
-        rows = [r for r in rows if _function_name(r.source_text) in args.only]
-    source_samples = {r.udf_key: src.samples_for(r.udf_key) for r in rows}
-    src.close()
-    if not rows:
-        print("no matching UDF sources", file=sys.stderr)
-        return 1
-
     extra = None
     if args.target == "rust":
-        jar = os.environ.get("AI_UDF_TRANSPILE_COMET_JAR") or os.environ.get("COMET_JAR") or ""
+        jar = comet_jar()
         if not Path(jar).is_file():
             print("rust target needs $COMET_JAR (source .comet-env)", file=sys.stderr)
             return 1
-        extra = _comet_confs(jar)
+        extra = comet_confs(jar)
     spark = _session(f"ai-udf-transpile-fill-{args.target}", extra)
+
+    src = SqliteCatalog(Path(args.source))
+    # Main rows of this Spark version: another version's key (or a "+no-<kind>"
+    # twin's) is one this session never looks up.
+    rows = sorted(
+        (
+            r
+            for r in src.list_rows(limit=-1)
+            if r.spark_version == spark.version
+            and r.origin != "human"
+            and (not args.only or function_name(r.source_text) in args.only)
+        ),
+        key=lambda r: (function_name(r.source_text), r.udf_key),
+    )
+    source_samples = {r.udf_key: src.samples_for(r.udf_key) for r in rows}
+    src.close()
+    if not rows:
+        print(f"no matching UDF sources for Spark {spark.version}", file=sys.stderr)
+        spark.stop()
+        return 1
+
     catalog = enable(spark, sqlite_path=str(out), inline_worker=False)
     conf.set_value(conf.TARGETS, args.target, spark)
     conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
@@ -135,7 +124,7 @@ def main() -> int:
     failed = False
     try:
         for i, row in enumerate(rows, 1):
-            name = _function_name(row.source_text) or row.udf_key[:12]
+            name = function_name(row.source_text) or row.udf_key[:12]
             have = catalog.get(row.udf_key)
             if have is not None and have.status in ("success", "failed") and not infra_failure(have):
                 print(f"[{i}/{len(rows)}] {name}: already {have.status}")

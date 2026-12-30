@@ -1,11 +1,11 @@
-import re
+from datetime import datetime
 
 from django.conf import settings
 from django.contrib import messages
 from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
 from django.urls import reverse
-from django.utils.http import urlencode
+from django.utils.http import content_disposition_header, urlencode
 from django.views.decorators.http import require_GET, require_POST
 
 from ai_udf_transpile import approve
@@ -166,11 +166,10 @@ def export(request):
     project = _project(request)
     with data.open_catalog() as catalog:
         review_file = build_review_file(catalog, project, all_rewrites=request.GET.get("all_rewrites") == "1")
-    name = re.sub(r"[^\w.-]", "_", project)
     return HttpResponse(
         dumps_review_file(review_file),
         content_type="application/json",
-        headers={"Content-Disposition": f'attachment; filename="ai_udf_review_{name}.json"'},
+        headers={"Content-Disposition": content_disposition_header(True, f"ai_udf_review_{project}.json")},
     )
 
 
@@ -186,10 +185,21 @@ def api_rows(request):
     return JsonResponse({"rows": [data.summary(r) for r in rows], "counts": counts})
 
 
+def _json_safe(value):
+    """Sampled values with what JSON cannot hold (NaN, infinity, bytes, other keys) as text."""
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {k if isinstance(k, str) else str(k): _json_safe(v) for k, v in value.items()}
+    return value if data.json_native(value) or isinstance(value, datetime) else str(value)
+
+
 @require_GET
 def api_row(request, udf_key):
     with data.open_catalog() as catalog:
         found = catalog.get(udf_key)
         if found is None:
             return JsonResponse({"error": "not found"}, status=404)
-        return JsonResponse(data.detail(catalog, found, _project(request)))
+        detail = data.detail(catalog, found, _project(request))
+    detail["samples"] = _json_safe(detail["samples"])
+    return JsonResponse(detail)

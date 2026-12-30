@@ -3,24 +3,16 @@
 
 from __future__ import annotations
 
-import pytest
 from conftest import _ConfOnlySession
 from review_helpers import ScriptedBackend, parked, pending, review_tests, run
 
 from ai_udf_transpile import conf, review
-from ai_udf_transpile.catalog import AWAITING_APPROVAL, HIT, WAIT
+from ai_udf_transpile.catalog import AWAITING_APPROVAL, HIT, WAIT, payload_digest
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.targets import TranspileResult
 from ai_udf_transpile.worker import process_row
 
 DATE = {"params": {"p0": {"format": "date"}}}
-
-
-@pytest.fixture(autouse=True)
-def _reset_conf():
-    conf.reset_runtime()
-    yield
-    conf.reset_runtime()
 
 
 def _repend(cat, key="k"):
@@ -287,3 +279,16 @@ def test_verify_gets_empty_annotations_by_default(tmp_path):
     seen = {}
     run(cat, verify_fn=lambda **k: seen.update(k) or (True, None))
     assert seen["annotations"] == {}
+
+
+def test_a_rejected_seed_is_not_tried_again(tmp_path):
+    conf.set_value(conf.REQUIRE_APPROVAL, "all")
+    cat = SqliteCatalog(tmp_path / "c.sqlite")
+    row = pending(cat)
+    cat.put_seed("default", row.code_digest, TranspileResult(kind="catalyst", sql="seeded"))
+    seeded = run(cat, backend=ScriptedBackend())
+    assert (seeded.status, seeded.catalyst_sql) == (AWAITING_APPROVAL, "seeded")
+    assert cat.reject("k", "alice", expected_digest=payload_digest(seeded))
+    cat._conn.execute("UPDATE cache SET status = 'pending' WHERE udf_key = 'k'")  # the cooldown is over
+    backend = ScriptedBackend()
+    assert run(cat, backend=backend).catalyst_sql == backend.sql and len(backend.jobs) == 1

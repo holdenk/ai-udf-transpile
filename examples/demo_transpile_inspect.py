@@ -7,13 +7,12 @@ Three sections:
 1. TRANSPILATION RESULTS -- for each UDF: the transpiled SQL/Java,
    attempt_count, origin, backend, and Hypothesis verdict, pulled from
    the catalog. Shows what the code actually became, not just a boolean.
-2. ATTEMPT COUNTS -- how many worker claims each transpile took (a
-   backend that fails Hypothesis cools down and retries, bumping the
-   count).
-3. MULTI-AGENT COMPARISON -- for adversarial UDFs, several candidate
+2. MULTI-AGENT COMPARISON -- for adversarial UDFs, several candidate
    rewrites (as if from different agents) are run through Hypothesis
    directly. Some pass, some fail -- the point: different agents produce
    different SQL, and verification is what decides which one ships.
+3. BYTECODE vs AI BACKEND -- the deterministic rewrite of the same UDFs,
+   where one exists, beside this run's.
 
     export SPARK_HOME=/path/to/spark-master
     export PYTHONPATH="$SPARK_HOME/python:$(echo $SPARK_HOME/python/lib/py4j-*-src.zip | awk '{print $1}')"
@@ -30,18 +29,19 @@ import os
 import sys
 import tempfile
 import textwrap
-import time
 from pathlib import Path
 from typing import Any, Callable, Optional, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _common import PY_TRANSPILERS_CONF, function_name, session_builder, session_row, wait_transpiled  # noqa: E402
 from pyspark.sql import SparkSession  # noqa: E402
 from pyspark.sql.types import BooleanType, DataType, LongType, StringType  # noqa: E402
-from pyspark.sql.udf import UserDefinedFunction  # noqa: E402
 
 from ai_udf_transpile import conf, enable, shutdown  # noqa: E402
 from ai_udf_transpile.backends import ai_backend  # noqa: E402
+from ai_udf_transpile.backends.base import BackendDecline  # noqa: E402
+from ai_udf_transpile.backends.bytecode import BytecodeBackend  # noqa: E402
 from ai_udf_transpile.backends.fake import (  # noqa: E402
     backwards,
     contains_ingredient,
@@ -56,76 +56,56 @@ from ai_udf_transpile.backends.fake import (  # noqa: E402
 )
 from ai_udf_transpile.catalog import configured_tolerance  # noqa: E402
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog  # noqa: E402
-from ai_udf_transpile.keys import (  # noqa: E402
-    canonical_source,
-    canonical_source_from_func,
-    extract_captures,
-)
-from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult  # noqa: E402
+from ai_udf_transpile.keys import canonical_source, extract_captures  # noqa: E402
+from ai_udf_transpile.sandbox import make_sandbox  # noqa: E402
+from ai_udf_transpile.targets import KIND_CATALYST, TranspileJob, TranspileResult  # noqa: E402
 from ai_udf_transpile.transpiler import get_catalog  # noqa: E402
 from ai_udf_transpile.types import input_spark_types, return_spark_type  # noqa: E402
 from ai_udf_transpile.verify import hypothesis_check  # noqa: E402
 
 
-def gave_up(func: Callable[..., Any]) -> bool:
-    """The backend already failed func; failed rows cool down instead of re-queueing."""
-    catalog = cast(SqliteCatalog, get_catalog())
-    with catalog._lock:
-        row = catalog._conn.execute(
-            "SELECT status FROM cache WHERE source_text = ?", (canonical_source_from_func(func),)
-        ).fetchone()
-    return row is not None and row[0] == "failed"
-
-
-def wait_transpiled(func: Callable[..., Any], rtype: DataType, timeout: float = 900) -> UserDefinedFunction:
-    """Re-create the UDF until the cache hit transpiles it."""
-    deadline = time.time() + timeout
-    udf = UserDefinedFunction(func, rtype)
-    while time.time() < deadline and not udf.transpiled and not gave_up(func):
-        time.sleep(1.0)
-        udf = UserDefinedFunction(func, rtype)
-    return udf
+def _job_for(func: Callable[..., Any], return_type: DataType) -> TranspileJob:
+    """What a backend is asked for this function."""
+    function_ast = ast.parse(textwrap.dedent(inspect.getsource(func))).body[0]
+    assert isinstance(function_ast, ast.FunctionDef)
+    params = [arg.arg for arg in function_ast.args.args]
+    out_type = return_spark_type(return_type)
+    assert out_type is not None  # callers pass atomic types (LongType, BooleanType)
+    return TranspileJob(
+        udf_key="inspect",
+        source_text=canonical_source(function_ast),
+        param_names=params,
+        input_types=input_spark_types(function_ast, params) or [],
+        input_categories=[],
+        return_type=out_type,
+        captures=extract_captures(func, function_ast, params) or {},
+    )
 
 
 def verify_candidate(
     spark: SparkSession, func: Callable[..., Any], return_type: DataType, candidate_sql: str
 ) -> tuple[bool, Optional[str]]:
     """Run Hypothesis on a candidate SQL rewrite without touching the catalog."""
-    src = textwrap.dedent(inspect.getsource(func))
-    tree = ast.parse(src)
-    function_ast = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
-    params = [arg.arg for arg in function_ast.args.args]
-    source = canonical_source(function_ast)
-    captures = extract_captures(func, function_ast, params) or {}
-    in_types = input_spark_types(function_ast, params) or []
-    out_type = return_spark_type(return_type)
-    assert out_type is not None  # callers pass atomic types (LongType, BooleanType)
-    result = TranspileResult(kind=KIND_CATALYST, sql=candidate_sql)
-    ok, err = hypothesis_check(
-        source_text=source,
-        captures=captures,
-        result=result,
-        input_types=in_types,
-        return_type=out_type,
+    job = _job_for(func, return_type)
+    return hypothesis_check(
+        source_text=job.source_text,
+        captures=job.captures,
+        result=TranspileResult(kind=KIND_CATALYST, sql=candidate_sql),
+        input_types=job.input_types,
+        return_type=job.return_type,
         spark=spark,
-        max_examples=conf.get_int(conf.MAX_EXAMPLES, spark, int(conf.default_max_examples())),
+        max_examples=conf.get_int(conf.MAX_EXAMPLES, spark),
         func=func,
         samples=[],
         tolerance=configured_tolerance(spark),
-        party_on_strings=conf.get_bool(conf.PARTY_ON_STRINGS, spark, False),
+        party_on_strings=conf.get_bool(conf.PARTY_ON_STRINGS, spark),
     )
-    return ok, err
 
 
 def _faithful_sql(func: Callable[..., Any]) -> Optional[str]:
     """This run's verified catalyst SQL for func, or None."""
-    catalog = cast(SqliteCatalog, get_catalog())
-    with catalog._lock:  # the inline worker writes through the same connection
-        row = catalog._conn.execute(
-            "SELECT catalyst_sql FROM cache WHERE source_text = ? AND status = 'success'",
-            (canonical_source_from_func(func),),
-        ).fetchone()
-    return row[0] if row else None
+    row = session_row(func)
+    return row["catalyst_sql"] if row is not None and row["status"] == "success" else None
 
 
 def _truncate(text: Optional[str], width: int = 80) -> str:
@@ -135,19 +115,10 @@ def _truncate(text: Optional[str], width: int = 80) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def _func_name(source_text: Optional[str]) -> str:
-    if not source_text:
-        return "?"
-    return source_text.split("(")[0].replace("def ", "").strip()
-
-
 def main() -> int:
     spark = (
-        SparkSession.builder.master("local[2]")
-        .appName("ai-udf-transpile-inspect")
-        .config("spark.ui.enabled", "false")
+        session_builder("ai-udf-transpile-inspect", "local[2]")
         .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.sql.ansi.enabled", "true")
         .getOrCreate()
     )
     sqlite = os.environ.get("AI_UDF_TRANSPILE_SQLITE") or os.path.join(
@@ -155,7 +126,7 @@ def main() -> int:
     )
     enable(spark, sqlite_path=sqlite, backend=ai_backend(spark), inline_worker=True)
     catalog = cast(SqliteCatalog, get_catalog())
-    spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")
     # weekday_of takes a datetime (timestamp category); opt in.
     conf.set_value(conf.INPUT_CATEGORIES, "numeric,string,bool,binary,timestamp", spark)
     # These fixtures' strings are text (greet, upper, zfill), not dates-in-strings.
@@ -186,22 +157,17 @@ def main() -> int:
         "FROM cache ORDER BY created_at"
     ).fetchall()
     for source_text, kind, sql, impl_class, attempts, origin, backend, hyp, status in rows:
-        name = _func_name(source_text)
         if kind == "java_udf":
             target = f"Java UDF -> {impl_class}"
         elif sql:
             target = f"SQL -> {sql}"
         else:
             target = "(no payload)"
-        print(f"  {name:22}")
+        print(f"  {function_name(source_text)}")
         print(f"    {_truncate(target, 90)}")
         print(f"    attempts={attempts} origin={origin} backend={backend} hyp={hyp} status={status}")
 
-    print()
-    print("=== ATTEMPT COUNTS (worker claims per transpile) ===")
-    for source_text, _kind, _sql, _cls, attempts, _o, _b, _h, status in rows:
-        print(f"  {_func_name(source_text):22} attempts={attempts} status={status}")
-    print("(a backend that fails Hypothesis cools down 24h, then retries --\n bumping attempt_count.)")
+    print("(attempts = worker claims: a backend that fails Hypothesis cools down 24h, then retries.)")
 
     print()
     print("=== MULTI-AGENT COMPARISON (different agents, different SQL) ===")
@@ -265,52 +231,24 @@ def main() -> int:
     print("The bytecode backend walks CPython bytecode -- no AI, no network,")
     print("no attempts. It declines anything it cannot prove (CALL, IMPORT, ...).")
     print()
-    from ai_udf_transpile.backends.bytecode import BytecodeBackend as _BC
-    from ai_udf_transpile.keys import canonical_source_from_func as _csf
-    from ai_udf_transpile.sandbox import make_sandbox as _ms
-    from ai_udf_transpile.targets import TranspileJob as _TJ
-
-    class _NoopSandbox:
-        def __truediv__(self, o: object) -> _NoopSandbox:
-            return self
-
-        def write_text(self, *a: object, **k: object) -> None:
-            pass
-
-    bc = _BC()
-    import inspect as _insp
-
     for func, rtype in udfs:
-        src = _csf(func)
-        params = list(func.__code__.co_varnames[: func.__code__.co_argcount])
-        sig = _insp.signature(func)
-        in_types = ["string" if p.annotation is str else "bigint" for p in sig.parameters.values()]
-        rtype_simple = return_spark_type(rtype) or "bigint"
-        job = _TJ(
-            udf_key="k",
-            source_text=src,
-            param_names=params,
-            input_types=in_types,
-            input_categories=[],
-            return_type=rtype_simple,
-            captures={},
-        )
         ai_sql = _faithful_sql(func)
+        job = _job_for(func, rtype)
         try:
-            with _ms(job) as sandbox:
-                bc_result = bc.run(job, sandbox)
-            bc_sql = bc_result.sql
-            match = "same" if bc_sql == ai_sql else "equiv"
-            print(
-                f"  {func.__name__:22} bytecode: {_truncate(bc_sql, 50):52} "
-                f"AI: {_truncate(ai_sql, 50)}  [{match}]"
-            )
-        except Exception as exc:
+            with make_sandbox(job) as sandbox:
+                bc_sql = BytecodeBackend().run(job, sandbox).sql
+        except BackendDecline as exc:
             reason = str(exc).replace("unsupported bytecode: ", "").replace("declined: ", "")
             print(
                 f"  {func.__name__:22} bytecode: DECLINED ({_truncate(reason, 40):42}) "
                 f"AI: {_truncate(ai_sql, 50)}"
             )
+            continue
+        match = "same" if bc_sql == ai_sql else "differs"
+        print(
+            f"  {func.__name__:22} bytecode: {_truncate(bc_sql, 50):52} "
+            f"AI: {_truncate(ai_sql, 50)}  [{match}]"
+        )
     print()
 
     shutdown()

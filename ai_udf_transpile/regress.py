@@ -27,9 +27,10 @@ from __future__ import annotations
 
 import ast
 import re
-import textwrap
 from dataclasses import dataclass
 from typing import Any, Optional
+
+from ai_udf_transpile.verify import _blank_sql
 
 OK = "ok"
 AT_RISK = "at-risk"
@@ -90,7 +91,7 @@ def python_regex_calls(source_text: str) -> int:
     its length is not in the source.
     """
     try:
-        tree = ast.parse(textwrap.dedent(source_text))
+        tree = ast.parse(source_text)
     except SyntaxError:
         return 0
     func = next((n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
@@ -145,40 +146,8 @@ def _is_re_call(node: Optional[ast.AST], re_names: set[str], attrs: frozenset[st
     )
 
 
-def _split_sql(sql: str) -> tuple[str, list[str]]:
-    """(sql with string literals blanked, the literal bodies)."""
-    out: list[str] = []
-    literals: list[str] = []
-    i, n = 0, len(sql)
-    while i < n:
-        c = sql[i]
-        if c not in "'\"":
-            out.append(c)
-            i += 1
-            continue
-        j = i + 1
-        body: list[str] = []
-        while j < n:
-            if sql[j] == "\\" and j + 1 < n:
-                body.append(sql[j : j + 2])
-                j += 2
-            elif sql[j] == c and j + 1 < n and sql[j + 1] == c:
-                body.append(c)
-                j += 2
-            elif sql[j] == c:
-                break
-            else:
-                body.append(sql[j])
-                j += 1
-        literals.append("".join(body))
-        out.append(c + " " * (j - i - 1) + c)
-        i = j + 1
-    return "".join(out), literals
-
-
-def _call_text(sql: str, start: int) -> str:
-    """The balanced-paren call beginning at ``start`` (literals respected)."""
-    blanked, _ = _split_sql(sql)
+def _call_text(sql: str, blanked: str, start: int) -> str:
+    """The balanced-paren call beginning at ``start``; ``blanked`` is ``_blank_sql(sql)``."""
     depth = 0
     for k in range(blanked.index("(", start), len(blanked)):
         if blanked[k] == "(":
@@ -191,17 +160,16 @@ def _call_text(sql: str, start: int) -> str:
 
 
 def _sql_features(sql: str) -> dict[str, Any]:
-    blanked, literals = _split_sql(sql)
-    calls = [_call_text(sql, m.start()) for m in _SQL_REGEX_CALL.finditer(blanked)]
-    text = "\n".join(literals)
+    blanked = _blank_sql(sql)
+    calls = [_call_text(sql, blanked, m.start()) for m in _SQL_REGEX_CALL.finditer(blanked)]
     return {
         "evals": len(calls) + len(_SQL_REGEX_OP.findall(blanked)),
         "lambda": "->" in blanked,
         "null_guard_first": bool(_LEADING_NULL_GUARD.match(blanked)),
         "ascii_guard": bool(_ASCII_GUARD.search(blanked)),
         "repeated": len(calls) != len(set(calls)),
-        "unicode_class": bool(_UNICODE_CLASS.search(text)),
-        "lookbehind": bool(_LOOKBEHIND.search(text)),
+        "unicode_class": bool(_UNICODE_CLASS.search(sql)),
+        "lookbehind": bool(_LOOKBEHIND.search(sql)),
     }
 
 

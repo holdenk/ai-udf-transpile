@@ -16,14 +16,13 @@ catalog records which sub-backend actually served the rewrite.
 from __future__ import annotations
 
 import logging
-from dataclasses import replace
+import shutil
 from pathlib import Path
 from typing import Any, Optional
 
 from ai_udf_transpile import conf
 from ai_udf_transpile.backends import get_backend
 from ai_udf_transpile.backends.base import BackendDecline, BackendError
-from ai_udf_transpile.sandbox import write_sandbox
 from ai_udf_transpile.targets import TranspileJob, TranspileResult
 
 logger = logging.getLogger(__name__)
@@ -37,7 +36,7 @@ class EnsembleBackend:
         if backends is not None:
             self._backend_names = backends
         else:
-            raw = conf.get_value(conf.ENSEMBLE_BACKENDS, spark, conf.DEFAULTS[conf.ENSEMBLE_BACKENDS])
+            raw = conf.get_value(conf.ENSEMBLE_BACKENDS, spark)
             self._backend_names = [b.strip().lower() for b in raw.split(",") if b.strip()]
 
     def _sub_backends(self) -> list[tuple[str, Any]]:
@@ -63,7 +62,10 @@ class EnsembleBackend:
                 errors.append(f"{name}: unavailable")
                 continue
             sub = sandbox / f"sub_{name}"
-            write_sandbox(sub, job, inputs=conf.get_value(conf.AI_REPRESENTATION, self.spark))
+            sub.mkdir(exist_ok=True)
+            for path in sandbox.iterdir():
+                if path.is_file():
+                    shutil.copy(path, sub)
             try:
                 result = backend.run(job, sub)
             except BackendDecline as exc:
@@ -74,11 +76,10 @@ class EnsembleBackend:
                 logger.debug("ensemble: %s errored: %s", name, exc)
                 continue
             # First candidate wins: this is a fallback chain, not a vote --
-            # later sub-backends never run once one answers. Copy-on-stamp:
-            # some backends (the fake) return shared objects.
-            stamped = replace(result, model=f"{name}/{result.model or 'unknown'}")
-            logger.info("ensemble: %s (model=%s) produced a candidate", name, stamped.model)
-            return stamped
+            # later sub-backends never run once one answers.
+            result.model = f"{name}/{result.model or 'unknown'}"
+            logger.info("ensemble: %s produced a candidate", result.model)
+            return result
         if errors:
             # A sub-backend that errored (rate limit, auth, crash) is a
             # transient failure: retry, do not burn a 24h decline

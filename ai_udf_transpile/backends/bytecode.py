@@ -28,6 +28,10 @@ NaN carry the "float" kind, and comparisons on them get isnan guards
 (SPARK-58781, SPARK-59091). Float constants are emitted as double literals
 (0.1D): a bare 0.1 is a DECIMAL in Spark, and 3 * 0.1 is then 0.3, not
 python's 0.30000000000000004.
+
+An integer compared with a double is declined unless one is a literal the
+rounding to double cannot change: Spark compares them as doubles, python
+exactly.
 """
 
 from __future__ import annotations
@@ -42,35 +46,16 @@ from ai_udf_transpile.backends.base import BackendDecline
 from ai_udf_transpile.keys import canonical_source_text
 from ai_udf_transpile.targets import KIND_CATALYST, TranspileJob, TranspileResult
 
-# BINARY_OP argrepr -> sql_infix.  Only ops that (a) parse in Spark and
-# (b) have clean semantics.  // and ** have no Spark infix; <<, >>, &, |
-# have wrapping/bool mismatches.
-_BINARY_OPS: dict[str, str] = {
-    "+": "+",
-    "-": "-",
-    "*": "*",
-    "/": "/",
-    "%": "%",  # handled specially via _floored
-}
-
-# COMPARE_OP argval -> sql.  == and != use <=> for null-safety.
-_COMPARE_OPS: dict[str, str] = {
-    "<": "<",
-    "<=": "<=",
-    "==": "<=>",
-    "!=": "<=>",  # wrapped in NOT by the handler
-    ">": ">",
-    ">=": ">=",
-}
-
-# input_types -> truthiness class. "other" params are declined if a jump
-# or `not` consumes them (no faithful generic SQL).
+# Instructions with no effect on the symbolic stack.
+_SKIP = {"RESUME", "NOP", "CACHE", "TO_BOOL", "EXTENDED_ARG"}
 
 # Budget on branch-path walks: _branch re-walks the shared tail once per
 # path, so N sequential branch points can mean 2^N walks. Real UDFs use a
 # handful; past this the backend declines instead of hanging the worker.
 _RANGE_EVAL_BUDGET = 2_000
 
+# input_types -> truthiness class. "other" params are declined if a jump
+# or `not` consumes them (no faithful generic SQL).
 _TRUTH_KINDS: dict[str, str] = {
     "boolean": "bool",
     "bool": "bool",
@@ -92,6 +77,7 @@ _NUMERIC_KINDS = ("numeric", "float")
 
 # A finite double literal as _const_sql spells it: never NaN, so no guard.
 _FINITE_DOUBLE_LITERAL = re.compile(r"-?[0-9.]+(?:e[+-]?[0-9]+)?D", re.IGNORECASE)
+_INT_LITERAL = re.compile(r"-?[0-9]+")
 
 
 def _truth_kind(spark_type: str) -> str:
@@ -105,27 +91,33 @@ def _truth_kind(spark_type: str) -> str:
     return _TRUTH_KINDS.get(name, "other")
 
 
+def function_code(source_text: str) -> tuple[str, types.CodeType]:
+    """(canonical source, its function's code object), or a decline."""
+    # The walkers are written against 3.13 instruction shapes (fused
+    # TO_BOOL/RETURN_CONST/LOAD_FAST_LOAD_FAST, jump-argval rules).
+    # Other versions decline rather than emit code from mismatched
+    # bytecode -- fail closed.
+    if sys.version_info[:2] != (3, 13):
+        raise BackendDecline(f"CPython 3.13 bytecode required (running {sys.version.split()[0]})")
+    try:
+        key = canonical_source_text(source_text)
+    except Exception as exc:
+        raise BackendDecline("could not parse source text") from exc
+    module = compile(key, "<bytecode-backend>", "exec")
+    code = next((c for c in module.co_consts if isinstance(c, types.CodeType)), None)
+    if code is None:
+        raise BackendDecline("no function code object found")
+    if code.co_exceptiontable:
+        raise BackendDecline("try/except not supported")
+    return key, code
+
+
 class BytecodeBackend:
     name = "bytecode"
 
     def run(self, job: TranspileJob, sandbox: Any) -> TranspileResult:
-        # The walker is written against 3.13 instruction shapes (fused
-        # TO_BOOL/RETURN_CONST/LOAD_FAST_LOAD_FAST, jump-argval rules).
-        # Other versions decline rather than emit SQL from mismatched
-        # bytecode -- fail closed.
-        if sys.version_info[:2] != (3, 13):
-            raise BackendDecline(f"CPython 3.13 bytecode required (running {sys.version.split()[0]})")
         try:
-            key = canonical_source_text(job.source_text)
-        except Exception:
-            raise BackendDecline("could not parse source text")
-        try:
-            code = compile(key, "<bytecode-backend>", "exec")
-            func_code = next((c for c in code.co_consts if isinstance(c, types.CodeType)), None)
-            if func_code is None:
-                raise BackendDecline("no function code object found")
-            if func_code.co_exceptiontable:
-                raise BackendDecline("try/except not supported")
+            _, func_code = function_code(job.source_text)
             param_kinds = [_truth_kind(t) for t in job.input_types]
             evaluator = _Evaluator(job.param_names, func_code, param_kinds)
             result = evaluator.evaluate(list(dis.get_instructions(func_code)))
@@ -153,9 +145,6 @@ class _Evaluator:
         self.co_consts = code.co_consts
         self.param_kinds = param_kinds
 
-    def _is_string(self, _sql: str, kind: str) -> bool:
-        return kind == "string"
-
     def evaluate(self, instrs: list[dis.Instruction]) -> Optional[_Entry]:
         self._idx = {ins.offset: n for n, ins in enumerate(instrs)}
         self._budget = _RANGE_EVAL_BUDGET
@@ -179,7 +168,7 @@ class _Evaluator:
         while i < end:
             ins = instrs[i]
             op = ins.opname
-            if op in ("RESUME", "NOP", "CACHE", "TO_BOOL"):
+            if op in _SKIP:
                 i += 1
                 continue
             if op in ("LOAD_FAST", "LOAD_FAST_LOAD_FAST"):
@@ -222,14 +211,16 @@ class _Evaluator:
                     self._numeric_only(r, a_kind, b_kind)
                     stack.append((_floored(a_sql, b_sql), _arith_kind(a_kind, b_kind)))
                 elif r == "+":
-                    if self._is_string(a_sql, a_kind) or self._is_string(b_sql, b_kind):
+                    if {a_kind, b_kind} in ({"string"}, {"string", "null"}):
                         stack.append((f"concat({a_sql}, {b_sql})", "string"))
                     else:
                         self._numeric_only(r, a_kind, b_kind)
                         stack.append((f"({a_sql} + {b_sql})", _arith_kind(a_kind, b_kind)))
-                elif r in _BINARY_OPS:
+                elif r in ("-", "*", "/"):
                     self._numeric_only(r, a_kind, b_kind)
-                    stack.append((f"({a_sql} {_BINARY_OPS[r]} {b_sql})", _arith_kind(a_kind, b_kind)))
+                    # int / int is a double in Spark too.
+                    kind = "float" if r == "/" else _arith_kind(a_kind, b_kind)
+                    stack.append((f"({a_sql} {r} {b_sql})", kind))
                 else:
                     raise BackendDecline(f"unsupported BINARY_OP {r!r}")
                 i += 1
@@ -237,7 +228,8 @@ class _Evaluator:
             if op == "UNARY_NEGATIVE":
                 a_sql, a_kind = stack.pop()
                 self._numeric_only("unary -", a_kind, None)
-                stack.append((f"(-{a_sql})", _arith_kind(a_kind, None)))
+                # The space: `--5` starts a SQL comment.
+                stack.append((f"(- {a_sql})", _arith_kind(a_kind, None)))
                 i += 1
                 continue
             if op == "UNARY_NOT":
@@ -247,14 +239,13 @@ class _Evaluator:
                 continue
             if op == "COMPARE_OP":
                 (b_sql, b_kind), (a_sql, a_kind) = stack.pop(), stack.pop()
-                cmp = _COMPARE_OPS.get(ins.argval)
-                if cmp is None:
+                if ins.argval not in ("<", "<=", "==", "!=", ">", ">="):
                     raise BackendDecline(f"unsupported COMPARE_OP {ins.argval!r}")
                 if not self._comparable(a_kind, b_kind):
                     # Spark would implicitly coerce ('5' == 5 is true in SQL,
                     # False in python) or fail analysis: not a rewrite, a lie.
                     raise BackendDecline(f"comparison of {a_kind} and {b_kind} operands not supported")
-                stack.append((_compare_sql(ins.argval, cmp, (a_sql, a_kind), (b_sql, b_kind)), "bool"))
+                stack.append((_compare_sql(ins.argval, (a_sql, a_kind), (b_sql, b_kind)), "bool"))
                 i += 1
                 continue
             if op == "IS_OP":
@@ -407,7 +398,14 @@ def _exact_for_integer_compare(literal: _Entry, other: _Entry) -> _Entry:
     return exact, "numeric"
 
 
-def _compare_sql(op: str, cmp: str, a: _Entry, b: _Entry) -> str:
+def _exact_as_double(sql: str) -> bool:
+    """A literal that Spark's rounding to double leaves unchanged."""
+    if _INT_LITERAL.fullmatch(sql):
+        return float(sql) == int(sql)
+    return _FINITE_DOUBLE_LITERAL.fullmatch(sql) is not None
+
+
+def _compare_sql(op: str, a: _Entry, b: _Entry) -> str:
     """`a op b` with python's NaN semantics.
 
     Spark: NaN = NaN, and NaN > every other double. Python: every comparison
@@ -415,6 +413,8 @@ def _compare_sql(op: str, cmp: str, a: _Entry, b: _Entry) -> str:
     is false, and python raises on None < x.
     """
     a, b = _exact_for_integer_compare(a, b), _exact_for_integer_compare(b, a)
+    if {a[1], b[1]} == {"numeric", "float"} and not (_exact_as_double(a[0]) or _exact_as_double(b[0])):
+        raise BackendDecline("comparison of an integer and a double is inexact in Spark past 2^53")
     a_sql, b_sql = a[0], b[0]
     nan_sides = [e[0] for e in (a, b) if _may_be_nan(e)]
     if op == "==":
@@ -428,8 +428,8 @@ def _compare_sql(op: str, cmp: str, a: _Entry, b: _Entry) -> str:
         return f"(NOT ({a_sql} <=> {b_sql}))"
     if nan_sides:
         guards = " AND ".join(f"NOT isnan({side})" for side in nan_sides)
-        return f"({guards} AND {a_sql} {cmp} {b_sql})"
-    return f"({a_sql} {cmp} {b_sql})"
+        return f"({guards} AND {a_sql} {op} {b_sql})"
+    return f"({a_sql} {op} {b_sql})"
 
 
 def _floored(a: str, b: str) -> str:

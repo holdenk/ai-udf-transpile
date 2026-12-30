@@ -134,6 +134,12 @@ def test_int_column_into_bigint_parameter(rust_session, tmp_path):
     df = _parquet(spark, tmp_path, [(1,), (41,)], "i int")
     call = rustc.call_expr(name, ["bigint"]).replace("_udf_param_0", "i")
     assert sorted(r[0] for r in df.selectExpr(f"{call} AS r").collect()) == [2, 42]
+    whole = _parquet(spark, tmp_path / "whole", [(2.0,)], "i double").selectExpr(f"{call} AS r")
+    assert whole.collect()[0][0] == 3
+    assert "CometProject" in _plan(whole)
+    fraction = _parquet(spark, tmp_path / "fraction", [(1.5,)], "i double").selectExpr(f"{call} AS r")
+    with pytest.raises(Exception, match="non-integral value for an int parameter"):
+        fraction.collect()
 
 
 def test_overflow_is_a_query_error_not_a_wrapped_value(rust_session, tmp_path):

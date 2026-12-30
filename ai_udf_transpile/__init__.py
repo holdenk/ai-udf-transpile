@@ -8,7 +8,7 @@ import dataclasses
 import inspect
 import logging
 import os
-import textwrap
+from importlib.util import find_spec
 from typing import Any, Callable, Optional
 
 from ai_udf_transpile import conf
@@ -23,6 +23,7 @@ from ai_udf_transpile.keys import (
     canonical_source,
     canonical_source_from_func,
     closure_fingerprint,
+    def_statement,
     extract_captures,
     udf_function_ast,
     udf_key,
@@ -39,15 +40,6 @@ from ai_udf_transpile.types import (
 __version__ = "0.1.0"
 
 logger = logging.getLogger(__name__)
-
-
-def _function_ast(func: Callable[..., Any]) -> ast.FunctionDef:
-    src = textwrap.dedent(inspect.getsource(func))
-    tree = ast.parse(src)
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef):
-            return node
-    raise ValueError("register_impl requires a def statement (a lambda has no annotations to key)")
 
 
 def _public_params(func: Callable[..., Any], function_ast: ast.FunctionDef) -> list[str]:
@@ -69,8 +61,16 @@ def _default_sqlite_path(spark: Any) -> str:
     return os.path.join(local_dir, "ai_udf_transpile.sqlite")
 
 
-_ansi_on = conf.ansi_enabled
 AnsiModeRequired = conf.AnsiModeRequired
+
+
+def _close(catalog: Any) -> None:
+    close = getattr(catalog, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            logger.debug("catalog close failed", exc_info=True)
 
 
 def enable(
@@ -90,29 +90,34 @@ def enable(
     from ai_udf_transpile.catalog import open_catalog
     from ai_udf_transpile.catalog.delta import require_delta
     from ai_udf_transpile.export import import_configured
-    from ai_udf_transpile.transpiler import register_transpiler, set_catalog, set_session
-    from ai_udf_transpile.worker import maybe_start_inline, stop_inline
+    from ai_udf_transpile.transpiler import get_catalog, register_transpiler, set_catalog, set_session
+    from ai_udf_transpile.worker import inline_thread_alive, start_inline, stop_inline
 
     # Before anything is registered or written: a refused enable() leaves
     # the session exactly as it found it.
     conf.require_ansi(spark, "ai_udf_transpile.enable()")
+    if conf.spark_flag(spark, conf.ARROW_UDFS) and find_spec("pandas") and find_spec("pyarrow"):
+        logger.warning(
+            "%s is true, so plain udf() makes Arrow UDFs, which Spark never transpiles: "
+            "set it to false, or pass useArrow=False to the UDFs you want transpiled",
+            conf.ARROW_UDFS,
+        )
 
     register_transpiler()
     set_session(spark)
 
-    kind = (catalog or conf.DEFAULTS[conf.CATALOG]).strip().lower()
-    if kind == "delta":
-        require_delta(spark)
-    conf.set_value(conf.CATALOG, kind, spark)
-
-    path = str(sqlite_path) if sqlite_path is not None else _default_sqlite_path(spark)
-    conf.set_value(conf.SQLITE_PATH, path, spark)
-    if table is not None:
-        conf.set_value(conf.TABLE, table, spark)
-    chosen_backend = backend if backend is not None else conf.default_backend()
     # Stamp only an explicit choice. A blanket default write lands in the
     # _RUNTIME overlay, which beats spark.conf, and would permanently shadow
     # conf values the caller set before enable().
+    if (catalog or conf.get_value(conf.CATALOG, spark)).strip().lower() == "delta":
+        require_delta(spark)
+    if catalog:
+        conf.set_value(conf.CATALOG, catalog, spark)
+    if sqlite_path or not conf.get_value(conf.SQLITE_PATH, spark):
+        conf.set_value(conf.SQLITE_PATH, sqlite_path or _default_sqlite_path(spark), spark)
+    if table is not None:
+        conf.set_value(conf.TABLE, table, spark)
+    chosen_backend = backend if backend is not None else conf.default_backend()
     if backend is not None or os.environ.get("AI_UDF_TRANSPILE_BACKEND"):
         conf.set_value(conf.BACKEND, chosen_backend, spark)
     # Stamp only an explicit env choice: get_value's default path already
@@ -140,18 +145,18 @@ def enable(
     except Exception:
         logger.debug("could not set pyTranspilers", exc_info=True)
 
-    opened = open_catalog(spark, sqlite_path=path)
+    # The previous enable()'s worker is bound to its catalog and session.
+    stop_inline()
+    previous = get_catalog()
+    opened = open_catalog(spark)
     set_catalog(opened)
+    if not inline_thread_alive():  # else it is mid-row and still writes there
+        _close(previous)
     import_configured(opened, spark)
 
-    use_inline = (
-        conf.get_bool(conf.INLINE_WORKER, spark, True) if inline_worker is None else bool(inline_worker)
-    )
-    conf.set_value(conf.INLINE_WORKER, "true" if use_inline else "false", spark)
+    use_inline = conf.get_bool(conf.INLINE_WORKER, spark) if inline_worker is None else bool(inline_worker)
     if use_inline:
-        maybe_start_inline(spark, opened)
-    else:
-        stop_inline()
+        start_inline(spark, opened)
     return opened
 
 
@@ -163,13 +168,7 @@ def shutdown() -> None:
 
     stop_inline()
     flush_samples()
-    catalog = get_catalog()
-    close = getattr(catalog, "close", None)
-    if callable(close):
-        try:
-            close()
-        except Exception:
-            logger.debug("catalog close failed", exc_info=True)
+    _close(get_catalog())
     set_catalog(None)
     set_session(None)
     conf.reset_runtime()
@@ -182,7 +181,7 @@ def _claim_fresh(row: Any, spark: Any) -> bool:
     from ai_udf_transpile.catalog import parse_iso, utc_now
 
     claimed = parse_iso(row.claimed_at)
-    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT]))
+    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark)
     return claimed is not None and utc_now() - claimed < timedelta(seconds=timeout)
 
 
@@ -225,29 +224,17 @@ def _overwrite_refusal(row: Any, result: TranspileResult, spark: Any) -> Optiona
     return None
 
 
-def _restore_success(catalog: Any, row: Any) -> None:
-    """Put back a serving success that a failed registration replaced, publish state included."""
+def _restore(catalog: Any, row: Any) -> None:
+    """Put back the served or parked rewrite a failed registration replaced, publish state included."""
+    parked = row.status == AWAITING_APPROVAL
     catalog.upsert_success(
-        udf_key=row.udf_key,
-        source_text=row.source_text,
-        param_names=list(row.param_names),
-        input_types=list(row.input_types),
-        input_categories=list(row.input_categories),
-        return_type=row.return_type,
-        spark_version=row.spark_version,
-        closure_fingerprint=row.closure_fingerprint,
-        captures=dict(row.captures),
-        result=row.as_result(),
-        origin=row.origin or "unknown",
-        hypothesis_passed=row.hypothesis_passed,
-        tolerance=row.tolerance,
-        reviewed_by=row.reviewed_by,
-        reviewed_at=row.reviewed_at,
-        test_digest=row.test_digest,
-        test_spec=row.test_spec,
+        **row.upsert_kwargs(),
+        visible=not parked,
         publish_ready=row.publish_ready,
         written_back_at=row.written_back_at,
     )
+    if parked:
+        catalog.mark_awaiting_approval(row.udf_key)
 
 
 def register_impl(
@@ -276,10 +263,10 @@ def register_impl(
     backend run), and it is not published to the shared writeback table until
     then. It still must pass the reconstruction smoke test.
     """
-    from ai_udf_transpile.backends.human import ORIGIN
     from ai_udf_transpile.rapids import verify_result
     from ai_udf_transpile.transpiler import get_catalog
     from ai_udf_transpile.verify import hypothesis_check
+    from ai_udf_transpile.worker import verify_settings
 
     catalog = get_catalog()
     if catalog is None:
@@ -287,7 +274,9 @@ def register_impl(
     if spark is not None:
         conf.require_ansi(spark, "register_impl")
 
-    function_ast = udf_function_ast(func, _function_ast(func))
+    if hasattr(func, "evalType"):  # @udf made it a PySpark UDF object
+        func = getattr(func, "_aut_func", getattr(func, "func"))  # the sampler wraps .func
+    function_ast = udf_function_ast(func, def_statement(func))
     params = _public_params(func, function_ast)
     declared_return = return_type
     if declared_return is None:
@@ -308,6 +297,17 @@ def register_impl(
     fingerprint = closure_fingerprint(captures)
     version = str(getattr(spark, "version", "unknown"))
     key = udf_key(source, params, in_types, out_type, version, fingerprint)
+    identity: dict[str, Any] = {
+        "udf_key": key,
+        "source_text": source,
+        "param_names": params,
+        "input_types": in_types,
+        "input_categories": in_cats,
+        "return_type": out_type,
+        "spark_version": version,
+        "closure_fingerprint": fingerprint,
+        "captures": captures,
+    }
     result = TranspileResult(
         kind=kind,
         sql=catalyst_sql,
@@ -346,21 +346,6 @@ def register_impl(
     hyp: Optional[bool] = None
     tolerance = configured_tolerance(spark) if verify else UNCHECKED_TOLERANCE
     if verify:
-        # Verify against any real rows recorded for this UDF, like the worker
-        # does: for multi-param UDFs the built-in examples vary one param at a
-        # time, so without samples whole input regions (e.g. a valid timestamp
-        # string AND a parseable duration) are never exercised and a wrong
-        # rewrite can pass vacuously.
-        samples: list = []
-        try:
-            samples = catalog.samples_for(key)
-        except Exception:
-            pass
-        string_formats: dict[int, str] = {}
-        try:
-            string_formats = catalog.string_formats_for(key)
-        except Exception:
-            pass
         # gpu_kernel: the java class is checked here, the kernel on a GPU. A
         # kernel that cannot be checked (no RAPIDS, gpuKernel off) or that
         # fails is dropped with a warning and the row is stored as java_udf.
@@ -372,35 +357,17 @@ def register_impl(
             input_types=in_types,
             return_type=out_type,
             spark=spark,
-            max_examples=conf.get_int(conf.MAX_EXAMPLES, spark, int(conf.default_max_examples())),
             func=func,
-            samples=samples,
             tolerance=tolerance,
-            # Served only with partyOnStrings on, so verified that way (as the worker does).
-            party_on_strings=True,
-            min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
-            structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
-            string_formats=string_formats,
+            **verify_settings(catalog, key, spark),
         )
         if not ok:
             existing = catalog.get(key)
             if existing is None:
-                catalog.insert_pending(
-                    udf_key=key,
-                    source_text=source,
-                    param_names=params,
-                    input_types=in_types,
-                    input_categories=in_cats,
-                    return_type=out_type,
-                    spark_version=version,
-                    closure_fingerprint=fingerprint,
-                    captures=captures,
-                )
-                catalog.mark_failed(key, err or "register_impl verify failed", origin=ORIGIN, result=result)
-            elif not existing.reconstructable():
-                # No live verified payload to protect; record the failure.
-                catalog.mark_failed(key, err or "register_impl verify failed", origin=ORIGIN, result=result)
-            # else: a verified success already serves this key; leave it alone.
+                catalog.insert_pending(**identity)
+            # Any other row holds a verified rewrite or a worker's claim: leave it alone.
+            if existing is None or existing.status in ("pending", "failed"):
+                catalog.mark_failed(key, err or "register_impl verify failed", origin="human", result=result)
             raise ValueError(f"register_impl Hypothesis failed: {err}")
         hyp = True
 
@@ -414,17 +381,9 @@ def register_impl(
     # lookup must never observe a HIT before the reconstruction smoke test
     # has actually passed.
     catalog.upsert_success(
-        udf_key=key,
-        source_text=source,
-        param_names=params,
-        input_types=in_types,
-        input_categories=in_cats,
-        return_type=out_type,
-        spark_version=version,
-        closure_fingerprint=fingerprint,
-        captures=captures,
+        **identity,
         result=result,
-        origin=ORIGIN,
+        origin="human",
         hypothesis_passed=hyp,
         visible=False,
         tolerance=tolerance,
@@ -444,12 +403,12 @@ def register_impl(
         func=func,
     )
     if smoke_err:
-        if previous is not None and previous.reconstructable():
-            # The rewrite that was serving stays: a replacement that fails
+        if previous is not None and previous.status in ("success", AWAITING_APPROVAL):
+            # The verified rewrite stays: a replacement that fails
             # reconstruction must not leave the key with nothing.
-            _restore_success(catalog, previous)
+            _restore(catalog, previous)
         else:
-            catalog.mark_failed(key, smoke_err, origin=ORIGIN)
+            catalog.mark_failed(key, smoke_err, origin="human")
         raise ValueError(f"register_impl reconstruction failed: {smoke_err}")
     catalog.promote_success(key)
     if verify:

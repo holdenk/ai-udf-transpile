@@ -21,11 +21,10 @@ between Python and Catalyst that a rewrite -- ours or Spark's -- falls into.
 from __future__ import annotations
 
 import pytest
+from review_helpers import check_sql
 
 pytest.importorskip("pyspark")
 
-from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult
-from ai_udf_transpile.verify import hypothesis_check
 
 pytestmark = pytest.mark.spark
 
@@ -139,9 +138,9 @@ CASES = [
         P0,
         {
             # Rounds away the scale: 0.50 -> 1 (HALF_UP). At the column's edge
-            # the rounded value no longer fits decimal(38,18), and the range
-            # check may reject it before the comparison does: either is a kill.
-            "drops_scale": (f"CAST({P0} AS DECIMAL(38,0))", "mismatch|does not fit"),
+            # the rounded value no longer fits decimal(38,18), and the cast to
+            # the return type may raise before the comparison: either is a kill.
+            "drops_scale": (f"CAST({P0} AS DECIMAL(38,0))", "mismatch|sql raised"),
         },
     ),
     (
@@ -260,19 +259,6 @@ CASES = [
 ]
 
 
-def _check(spark, source, sql, input_types, return_type, max_examples=30, **opts):
-    return hypothesis_check(
-        source_text=source,
-        captures={},
-        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
-        input_types=input_types,
-        return_type=return_type,
-        spark=spark,
-        max_examples=max_examples,
-        **opts,
-    )
-
-
 def _opts(case):
     return case[6] if len(case) > 6 else {}
 
@@ -280,7 +266,7 @@ def _opts(case):
 @pytest.mark.parametrize("case", CASES, ids=[c[0] for c in CASES])
 def test_correct_rewrite_verifies(spark, case):
     _, source, input_types, return_type, correct, _ = case[:6]
-    ok, err = _check(spark, source, correct, input_types, return_type, **_opts(case))
+    ok, err = check_sql(source, correct, spark, input_types, return_type, max_examples=30, **_opts(case))
     assert ok, err
 
 
@@ -296,7 +282,7 @@ def test_mutant_rejected(spark, case, mutant_id, sql, reason):
     _, source, input_types, return_type, _, _ = case[:6]
     # One random draw: the explicit examples (always run) must do the
     # killing, so a pass here never depends on what Hypothesis happened to draw.
-    ok, err = _check(spark, source, sql, input_types, return_type, max_examples=1, **_opts(case))
+    ok, err = check_sql(source, sql, spark, input_types, return_type, max_examples=1, **_opts(case))
     assert not ok, f"mutant {mutant_id} survived: {sql}"
     # `reason` is one expected substring, or several separated by "|".
     assert any(r in (err or "") for r in reason.split("|")), err

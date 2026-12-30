@@ -3,10 +3,9 @@
 
   python examples/bench_graph_aggregate.py questionable_benchmark_results/
 
-Reads every *bench*.csv in the directory (bench_micro, bench_bytecode_vs_static,
-bench_tpcds_udfs, bench_catalog, bench_fhi_udfs -- also under
-regen_examples_doc.sh's examples_transpiled_bench*.csv names), normalizes
-each arm to a speedup vs interpreted python, and
+Reads every CSV in the directory that has a bench schema (bench_micro,
+bench_bytecode_vs_static, bench_tpcds_udfs, bench_catalog, bench_fhi_udfs) and
+skips the rest, normalizes each arm to a speedup vs interpreted python, and
 draws one horizontal strip per path: every point is one (benchmark, function)
 pair, so the honest picture includes the stragglers. Fallback rows (a declined
 pattern running python perf under the transpiled label) are excluded -- they
@@ -26,9 +25,6 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-# (fallback flag column, value) -> skip the row: python fallback perf
-# wearing the transpiled label is a decline, not a rewrite.
 
 ARMS = {
     # normalized arm key -> legend label, color
@@ -60,11 +56,6 @@ _SCHEMAS: dict[str, list[tuple[str, str, tuple[str, str] | None]]] = {
         ),
         ("ai_java", "ai_java_speedup_vs_regular", ("transpile_succeeded_ai_java", "False")),
         ("ai_rust", "ai_rust_speedup_vs_regular", ("transpile_succeeded_ai_rust", "False")),
-    ],
-    "target_kind": [
-        ("static", "static_speedup_vs_python", None),
-        ("bytecode_static", "bytecode_static_speedup_vs_python", None),
-        ("java_eval", "java_eval_speedup_vs_python", None),
     ],
     "java_eval_rows_per_second": [
         ("static", "static_speedup_vs_python", None),
@@ -151,11 +142,7 @@ def collect(paths: list[Path]) -> dict[str, list[tuple[str, float]]]:
         bench = path.stem.replace("bench_", "").replace("_", " ")
         comet = "comet" in path.stem
         for row in rows:
-            ai_arm = "ai_java" if row.get("target_kind") == "java_udf" else "ai_catalyst"
-            row_specs = specs
-            if "target_kind" in row:
-                row_specs = [*specs, (ai_arm, "transpiled_speedup_vs_python", ("status", "failed"))]
-            for arm, speedup_col, guard in row_specs:
+            for arm, speedup_col, guard in specs:
                 raw = row.get(speedup_col, "")
                 if not raw or float(raw) <= 0:
                     continue  # declined/failed arm: no number, no point
@@ -172,10 +159,6 @@ def collect(paths: list[Path]) -> dict[str, list[tuple[str, float]]]:
                     points[variant].append((f"{bench}/{row['function']}", float(raw)))
                 else:
                     points[arm].append((f"{bench}/{row['function']}", float(raw)))
-            if "target_kind" in row and row.get("status") == "success":
-                raw = row.get("comet_speedup_vs_python", "")
-                if raw and float(raw) > 0:
-                    points[f"{ai_arm}_comet"].append((f"{bench}/{row['function']}", float(raw)))
     return points
 
 
@@ -214,15 +197,14 @@ def render(points: dict[str, list[tuple[str, float]]], png_path: str, *, log_sca
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("results", help="directory of *bench*.csv CSVs (or a single CSV)")
+    parser.add_argument("results", help="directory of bench CSVs (or a single CSV)")
     parser.add_argument("--png", help="output PNG (default: <results>/bench_aggregate.png)")
     args = parser.parse_args()
 
     root = Path(args.results)
-    # regen_examples_doc.sh writes examples_transpiled_bench*.csv, not bench*.csv.
-    paths = sorted(root.glob("*bench*.csv")) if root.is_dir() else [root]
+    paths = sorted(root.glob("*.csv")) if root.is_dir() else [root]
     if not paths:
-        parser.error(f"no *bench*.csv under {args.results}")
+        parser.error(f"no CSVs under {args.results}")
     points = collect(paths)
     live = {a: pts for a, pts in points.items() if pts}
     if not live:

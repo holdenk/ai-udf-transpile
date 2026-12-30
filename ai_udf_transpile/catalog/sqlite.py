@@ -7,7 +7,7 @@ import logging
 import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
 
@@ -18,16 +18,18 @@ from ai_udf_transpile.catalog import (
     MISS,
     WAIT,
     CacheRow,
+    annotation_from_mapping,
+    approval_from_mapping,
     dumps,
     failure_retry_blocked,
     iso_format,
     iso_now,
     loads_dict,
-    loads_list,
     payload_digest,
     provisional_visible,
     rejection_error,
     require_digest,
+    row_from_mapping,
     tolerance_serves,
     utc_now,
 )
@@ -47,39 +49,49 @@ from ai_udf_transpile.targets import TranspileResult
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS cache (
-    udf_key TEXT PRIMARY KEY,
-    source_text TEXT,
-    param_names TEXT,
-    input_types TEXT,
-    input_categories TEXT,
-    return_type TEXT NOT NULL,
-    spark_version TEXT,
-    closure_fingerprint TEXT,
-    captures_json TEXT,
-    status TEXT NOT NULL,
-    target_kind TEXT,
-    catalyst_sql TEXT,
-    impl_source TEXT,
-    impl_class TEXT,
-    impl_entry TEXT,
-    impl_binary BLOB,
-    origin TEXT,
-    backend TEXT,
-    model TEXT,
-    error TEXT,
-    hypothesis_passed INTEGER,
-    attempt_count INTEGER NOT NULL DEFAULT 0,
-    verification_retries INTEGER NOT NULL DEFAULT 0,
-    failed_at TEXT,
-    claimed_at TEXT,
-    created_at TEXT,
-    updated_at TEXT,
-    rejected_digests TEXT,
-    claim_token TEXT
-)
-"""
+# Every column of the cache table: the schema of a new file, and what _migrate adds to an old one.
+_COLUMNS = {
+    "udf_key": "TEXT PRIMARY KEY",
+    "source_text": "TEXT",
+    "param_names": "TEXT",
+    "input_types": "TEXT",
+    "input_categories": "TEXT",
+    "return_type": "TEXT NOT NULL",
+    "spark_version": "TEXT",
+    "closure_fingerprint": "TEXT",
+    "captures_json": "TEXT",
+    "status": "TEXT NOT NULL",
+    "target_kind": "TEXT",
+    "catalyst_sql": "TEXT",
+    "impl_source": "TEXT",
+    "impl_class": "TEXT",
+    "impl_entry": "TEXT",
+    "impl_binary": "BLOB",
+    "origin": "TEXT",
+    "backend": "TEXT",
+    "model": "TEXT",
+    "error": "TEXT",
+    "hypothesis_passed": "INTEGER",
+    "tolerance": "REAL",
+    "attempt_count": "INTEGER NOT NULL DEFAULT 0",
+    "verification_retries": "INTEGER NOT NULL DEFAULT 0",
+    "failed_at": "TEXT",
+    "claimed_at": "TEXT",
+    "created_at": "TEXT",
+    "updated_at": "TEXT",
+    "written_back_at": "TEXT",
+    # 0 until reconstruction has passed: write-back flushes only 1s, so a
+    # success that is still being smoke-tested is not published.
+    "publish_ready": "INTEGER NOT NULL DEFAULT 0",
+    "reviewed_by": "TEXT",
+    "reviewed_at": "TEXT",
+    "code_digest": "TEXT",
+    "test_digest": "TEXT",
+    "test_spec_json": "TEXT",
+    "rejected_digests": "TEXT",
+    "claim_token": "TEXT",
+}
+_SCHEMA = f"CREATE TABLE IF NOT EXISTS cache ({', '.join(f'{c} {t}' for c, t in _COLUMNS.items())})"
 
 _SAMPLES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
@@ -150,89 +162,36 @@ _REVIEW_DDL = (
 )
 
 
-def _approval_from_sql(raw: sqlite3.Row) -> Approval:
-    return Approval(
-        project=raw["project"],
-        code_digest=raw["code_digest"],
-        scope=raw["scope"],
-        decision=raw["decision"],
-        reviewer=raw["reviewer"],
-        udf_key=raw["udf_key"] or "",
-        test_digest=raw["test_digest"],
-        payload_digest=raw["payload_digest"],
-        spec=loads_dict(raw["spec_json"]),
-        reason=raw["reason"] or "",
-        created_at=raw["created_at"],
-        id=raw["id"],
-    )
-
-
-def _annotation_from_sql(raw: sqlite3.Row) -> AnnotationRecord:
-    return AnnotationRecord(
-        project=raw["project"],
-        code_digest=raw["code_digest"],
-        annotations=loads_dict(raw["annotations_json"]),
-        author=raw["author"] or "",
-        created_at=raw["created_at"],
-        id=raw["id"],
-    )
+_PARKED = {
+    "status": AWAITING_APPROVAL,
+    "claimed_at": None,
+    "claim_token": None,
+    "publish_ready": 0,
+    "reviewed_by": None,
+    "reviewed_at": None,
+}
 
 
 def _row_from_sql(raw: sqlite3.Row) -> CacheRow:
-    hyp = raw["hypothesis_passed"]
-    keys = set(raw.keys())
-    row = CacheRow(
-        udf_key=raw["udf_key"],
-        source_text=raw["source_text"] or "",
-        param_names=loads_list(raw["param_names"]),
-        input_types=loads_list(raw["input_types"]),
-        input_categories=loads_list(raw["input_categories"]),
-        return_type=raw["return_type"] or "",
-        spark_version=raw["spark_version"] or "",
-        closure_fingerprint=raw["closure_fingerprint"] or "",
-        captures=loads_dict(raw["captures_json"]),
-        status=raw["status"],
-        target_kind=raw["target_kind"],
-        catalyst_sql=raw["catalyst_sql"],
-        impl_source=raw["impl_source"],
-        impl_class=raw["impl_class"],
-        impl_entry=raw["impl_entry"],
-        impl_binary=raw["impl_binary"],
-        origin=raw["origin"],
-        backend=raw["backend"],
-        model=raw["model"] if "model" in keys else None,
-        error=raw["error"],
-        hypothesis_passed=None if hyp is None else bool(hyp),
-        tolerance=(None if "tolerance" not in keys or raw["tolerance"] is None else float(raw["tolerance"])),
-        attempt_count=int(raw["attempt_count"] or 0),
-        verification_retries=int(raw["verification_retries"] or 0),
-        failed_at=raw["failed_at"],
-        claimed_at=raw["claimed_at"],
-        created_at=raw["created_at"],
-        updated_at=raw["updated_at"],
-        written_back_at=raw["written_back_at"] if "written_back_at" in keys else None,
-        publish_ready=bool(raw["publish_ready"]) if "publish_ready" in keys else False,
-        reviewed_by=raw["reviewed_by"] if "reviewed_by" in keys else None,
-        reviewed_at=raw["reviewed_at"] if "reviewed_at" in keys else None,
-        code_digest=(raw["code_digest"] if "code_digest" in keys else None) or "",
-        test_digest=raw["test_digest"] if "test_digest" in keys else None,
-        test_spec=loads_dict(raw["test_spec_json"]) if "test_spec_json" in keys else {},
-        rejected_digests=loads_list(raw["rejected_digests"]) if "rejected_digests" in keys else [],
-        claim_token=raw["claim_token"] if "claim_token" in keys else None,
-    )
+    row = row_from_mapping(dict(raw))
     row.code_digest = row.code_digest or row_code_digest(row)
     return row
 
 
+def _payload_values(result: TranspileResult) -> dict[str, Any]:
+    """The columns of a rewrite, all of them, so no column of the one it replaces survives."""
+    return {
+        "target_kind": result.kind,
+        "catalyst_sql": result.sql,
+        "impl_source": result.impl_source,
+        "impl_class": result.class_name,
+        "impl_entry": result.entry,
+        "impl_binary": result.binary,
+    }
+
+
 def _seed_payload(result: TranspileResult) -> str:
     return dumps({f: getattr(result, f) for f in REWRITE_FIELDS})
-
-
-def _owned(claim_token: Optional[str]) -> tuple[str, tuple]:
-    """WHERE suffix for a worker write: only while its claim still holds the row."""
-    if claim_token is None:
-        return "", ()
-    return " AND claim_token = ?", (claim_token,)
 
 
 class SqliteCatalog:
@@ -240,10 +199,12 @@ class SqliteCatalog:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._conn = sqlite3.connect(self.path, timeout=10, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA busy_timeout=10000")
+        with suppress(sqlite3.OperationalError):
+            # Locked without waiting for the timeout: another process opening
+            # this new file is making the same switch, which the file keeps.
+            self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute(_SCHEMA)
         self._conn.execute(_SAMPLES_SCHEMA)
@@ -253,52 +214,58 @@ class SqliteCatalog:
         self._migrate()
 
     def _migrate(self) -> None:
-        """Add columns introduced after the first schema version."""
-        with self._lock:
+        """Add the columns this file lacks. One transaction: another process may be opening it too."""
+        with self._immediate():
             cols = {row[1] for row in self._conn.execute("PRAGMA table_info(cache)")}
-            if "model" not in cols:
-                self._conn.execute("ALTER TABLE cache ADD COLUMN model TEXT")
-            if "written_back_at" not in cols:
-                self._conn.execute("ALTER TABLE cache ADD COLUMN written_back_at TEXT")
-            if "publish_ready" not in cols:
-                # 0 until reconstruction has passed. Write-back flushes only 1s,
-                # so a success that is still being smoke-tested is not published.
-                # Rows that were already success before this column existed were
-                # the old flush queue; keep them publishable.
-                self._conn.execute("ALTER TABLE cache ADD COLUMN publish_ready INTEGER NOT NULL DEFAULT 0")
-                self._conn.execute("UPDATE cache SET publish_ready = 1 WHERE status = 'success'")
-            if "tolerance" not in cols:
-                self._conn.execute("ALTER TABLE cache ADD COLUMN tolerance REAL")
-            if "reviewed_by" not in cols:
-                self._conn.execute("ALTER TABLE cache ADD COLUMN reviewed_by TEXT")
-            if "reviewed_at" not in cols:
-                self._conn.execute("ALTER TABLE cache ADD COLUMN reviewed_at TEXT")
-            if "verification_retries" not in cols:
-                self._conn.execute(
-                    "ALTER TABLE cache ADD COLUMN verification_retries INTEGER NOT NULL DEFAULT 0"
-                )
-            for column in ("code_digest", "test_digest", "test_spec_json"):
+            for column, ddl in _COLUMNS.items():
                 if column not in cols:
-                    self._conn.execute(f"ALTER TABLE cache ADD COLUMN {column} TEXT")
+                    self._conn.execute(f"ALTER TABLE cache ADD COLUMN {column} {ddl}")
+            if "publish_ready" not in cols:
+                # Rows that were success before this column were the flush queue: keep them publishable.
+                self._conn.execute("UPDATE cache SET publish_ready = 1 WHERE status = 'success'")
             self._conn.execute("CREATE INDEX IF NOT EXISTS cache_code_digest ON cache (code_digest)")
-            # Skeleton tables (no source to hash) have nothing to backfill.
-            todo = (
-                self._conn.execute("SELECT * FROM cache WHERE code_digest IS NULL").fetchall()
-                if "source_text" in cols
-                else []
-            )
+            todo = self._conn.execute("SELECT * FROM cache WHERE code_digest IS NULL").fetchall()
             self._conn.executemany(
                 "UPDATE cache SET code_digest = ? WHERE udf_key = ?",
                 [(r.code_digest, r.udf_key) for r in map(_row_from_sql, todo)],
             )
-            if "rejected_digests" not in cols:
-                self._conn.execute("ALTER TABLE cache ADD COLUMN rejected_digests TEXT")
-            if "claim_token" not in cols:
-                self._conn.execute("ALTER TABLE cache ADD COLUMN claim_token TEXT")
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def _update(
+        self,
+        udf_key: str,
+        values: dict[str, Any],
+        *,
+        status: Sequence[str] = (),
+        claim_token: Optional[str] = None,
+        increment: str = "",
+    ) -> bool:
+        """Set ``values`` on one row; whether it matched. Only while the row has one of ``status``
+        and, for a worker write (``claim_token``), while that claim still holds it."""
+        values = {**values, "updated_at": iso_now()}
+        sets = [f"{column} = ?" for column in values]
+        if increment:
+            sets.append(f"{increment} = {increment} + 1")
+        sql = f"UPDATE cache SET {', '.join(sets)} WHERE udf_key = ?"
+        args = [*values.values(), udf_key]
+        if status:
+            sql += f" AND status IN ({', '.join('?' * len(status))})"
+            args.extend(status)
+        if claim_token is not None:
+            sql += " AND claim_token = ?"
+            args.append(claim_token)
+        with self._lock:
+            return self._conn.execute(sql, args).rowcount == 1
+
+    def _to_pending(self, udf_key: str, status: str) -> tuple[str, Optional[CacheRow]]:
+        values = {"status": "pending", "error": None, "publish_ready": 0, "written_back_at": None}
+        if status != "failed":  # only there is the review stamp a rejection, which outlives the cooldown
+            values.update(reviewed_by=None, reviewed_at=None)
+        self._update(udf_key, values, status=(status,))
+        return WAIT, self._fetch(udf_key)
 
     def _fetch(self, udf_key: str) -> Optional[CacheRow]:
         cur = self._conn.execute("SELECT * FROM cache WHERE udf_key = ?", (udf_key,))
@@ -331,16 +298,9 @@ class SqliteCatalog:
                 if verdict == PARK:
                     # requireApproval covers this row (turned on after it was verified,
                     # or this project never approved it): park it.
-                    self._park_for_approval(udf_key, from_status="success")
+                    self._update(udf_key, _PARKED, status=("success",))
                     return WAIT, self._fetch(udf_key)
-                now = iso_now()
-                self._conn.execute(
-                    "UPDATE cache SET status = 'pending', error = NULL, publish_ready = 0, "
-                    "written_back_at = NULL, updated_at = ? "
-                    "WHERE udf_key = ? AND status = 'success'",
-                    (now, udf_key),
-                )
-                return WAIT, self._fetch(udf_key)
+                return self._to_pending(udf_key, "success")
             if row.status == AWAITING_APPROVAL:
                 released = self._release_parked(row, spark)
                 if released is not None:
@@ -348,25 +308,9 @@ class SqliteCatalog:
                 if not tolerance_serves(row.tolerance, spark) or gate(row, spark, self) == STALE:
                     # Parked under tests this project does not give (another project's
                     # annotations, a looser tolerance): verify again, as a served row would.
-                    self._conn.execute(
-                        "UPDATE cache SET status = 'pending', error = NULL, publish_ready = 0, "
-                        "written_back_at = NULL, updated_at = ? "
-                        "WHERE udf_key = ? AND status = ?",
-                        (iso_now(), udf_key, AWAITING_APPROVAL),
-                    )
-                    return WAIT, self._fetch(udf_key)
-            if row.status in {"pending", "running"}:
-                return WAIT, row
-            if row.status == "failed":
-                if failure_retry_blocked(row, spark):
-                    return WAIT, row
-                now = iso_now()
-                self._conn.execute(
-                    "UPDATE cache SET status = 'pending', error = NULL, updated_at = ? "
-                    "WHERE udf_key = ? AND status = 'failed'",
-                    (now, udf_key),
-                )
-                return WAIT, self._fetch(udf_key)
+                    return self._to_pending(udf_key, AWAITING_APPROVAL)
+            if row.status == "failed" and not failure_retry_blocked(row, spark):
+                return self._to_pending(udf_key, "failed")
             return WAIT, row
 
     def insert_pending(
@@ -412,32 +356,10 @@ class SqliteCatalog:
 
     def claim(self, udf_key: str, backend: str) -> Optional[str]:
         """CAS a pending row to running; the attempt's claim token, or None if not claimed."""
-        now = iso_now()
         token = uuid.uuid4().hex
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                cur = self._conn.execute(
-                    """
-                    UPDATE cache
-                    SET status = 'running',
-                        claimed_at = ?,
-                        backend = ?,
-                        attempt_count = attempt_count + 1,
-                        claim_token = ?,
-                        updated_at = ?
-                    WHERE udf_key = ? AND status = 'pending'
-                    """,
-                    (now, backend, token, now, udf_key),
-                )
-                self._conn.execute("COMMIT")
-                return token if cur.rowcount == 1 else None
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except Exception:
-                    pass
-                raise
+        values = {"status": "running", "claimed_at": iso_now(), "backend": backend, "claim_token": token}
+        claimed = self._update(udf_key, values, status=("pending",), increment="attempt_count")
+        return token if claimed else None
 
     def mark_success(
         self,
@@ -452,89 +374,41 @@ class SqliteCatalog:
         test_spec: Optional[dict] = None,
         claim_token: Optional[str] = None,
     ) -> None:
-        now = iso_now()
-        # Hidden until promote_success: lookup on other threads keeps the Python UDF.
-        status = "success" if visible else "provisional"
-        owned, owned_args = _owned(claim_token)
-        # A provisional row restarts its claim clock (as in Delta): kept from
-        # claim(), a slow verify left the smoke test no time before reclaim.
-        with self._lock:
-            self._conn.execute(
-                """
-                UPDATE cache SET
-                    status = ?,
-                    target_kind = ?,
-                    catalyst_sql = ?,
-                    impl_source = ?,
-                    impl_class = ?,
-                    impl_entry = ?,
-                    impl_binary = ?,
-                    origin = ?,
-                    model = ?,
-                    hypothesis_passed = ?,
-                    tolerance = ?,
-                    test_digest = ?,
-                    test_spec_json = ?,
-                    error = NULL,
-                    failed_at = NULL,
-                    publish_ready = 0,
-                    written_back_at = NULL,
-                    reviewed_by = NULL,
-                    reviewed_at = NULL,
-                    claimed_at = CASE WHEN ? THEN NULL ELSE ? END,
-                    claim_token = CASE WHEN ? THEN NULL ELSE claim_token END,
-                    updated_at = ?
-                WHERE udf_key = ?"""
-                + owned,
-                (
-                    status,
-                    result.kind,
-                    result.sql,
-                    result.impl_source,
-                    result.class_name,
-                    result.entry,
-                    result.binary,
-                    origin,
-                    result.model,
-                    1 if hypothesis_passed else 0,
-                    tolerance,
-                    test_digest,
-                    dumps(test_spec) if test_spec else None,
-                    1 if visible else 0,
-                    now,
-                    1 if visible else 0,
-                    now,
-                    udf_key,
-                    *owned_args,
-                ),
-            )
+        values = {
+            # Hidden until promote_success: lookup on other threads keeps the Python UDF.
+            "status": "success" if visible else "provisional",
+            **_payload_values(result),
+            "origin": origin,
+            "model": result.model,
+            "hypothesis_passed": hypothesis_passed,
+            "tolerance": tolerance,
+            "test_digest": test_digest,
+            "test_spec_json": dumps(test_spec) if test_spec else None,
+            "error": None,
+            "failed_at": None,
+            "publish_ready": 0,
+            "written_back_at": None,
+            "reviewed_by": None,
+            "reviewed_at": None,
+            # A provisional row restarts its claim clock (as in Delta): kept from
+            # claim(), a slow verify left the smoke test no time before reclaim.
+            "claimed_at": None if visible else iso_now(),
+        }
+        if visible:
+            values["claim_token"] = None
+        self._update(udf_key, values, claim_token=claim_token)
 
     def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool:
         """Make a provisional row visible. No-op (False) unless status is provisional
         and, with a token, the claim still holds the row."""
-        now = iso_now()
-        owned, owned_args = _owned(claim_token)
-        with self._lock:
-            cur = self._conn.execute(
-                """
-                UPDATE cache SET status = 'success', claimed_at = NULL, claim_token = NULL, updated_at = ?
-                WHERE udf_key = ? AND status = 'provisional'"""
-                + owned,
-                (now, udf_key, *owned_args),
-            )
-            return cur.rowcount == 1
+        values = {"status": "success", "claimed_at": None, "claim_token": None}
+        return self._update(udf_key, values, status=("provisional",), claim_token=claim_token)
 
     def requeue(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
         """Back to pending: a worker's result was verified against tests that changed under it.
         With a token, only while that worker's claim still holds the row."""
-        owned, owned_args = _owned(claim_token)
-        with self._lock:
-            self._conn.execute(
-                "UPDATE cache SET status = 'pending', claimed_at = NULL, claim_token = NULL, "
-                "publish_ready = 0, updated_at = ? "
-                "WHERE udf_key = ? AND status IN ('running', 'provisional')" + owned,
-                (iso_now(), udf_key, *owned_args),
-            )
+        values = {"status": "pending", "claimed_at": None, "claim_token": None, "publish_ready": 0}
+        self._update(udf_key, values, status=("running", "provisional"), claim_token=claim_token)
 
     def mark_publish_ready(self, udf_key: str) -> None:
         with self._lock:
@@ -561,44 +435,27 @@ class SqliteCatalog:
         but a rewrite that failed Hypothesis is half the story.
 
         ``verification_failed`` counts it in ``verification_retries``."""
-        now = iso_now()
-        owned, owned_args = _owned(claim_token)
-        with self._lock:
-            self._conn.execute(
-                """
-                UPDATE cache SET
-                    status = 'failed',
-                    error = ?,
-                    failed_at = ?,
-                    claimed_at = NULL,
-                    claim_token = NULL,
-                    hypothesis_passed = 0,
-                    publish_ready = 0,
-                    verification_retries = verification_retries + ?,
-                    origin = COALESCE(?, origin),
-                    model = COALESCE(?, model),
-                    target_kind = COALESCE(?, target_kind),
-                    catalyst_sql = COALESCE(?, catalyst_sql),
-                    impl_source = COALESCE(?, impl_source),
-                    impl_class = COALESCE(?, impl_class),
-                    updated_at = ?
-                WHERE udf_key = ?"""
-                + owned,
-                (
-                    error,
-                    now,
-                    int(verification_failed),
-                    origin,
-                    model,
-                    result.kind if result else None,
-                    result.sql if result else None,
-                    result.impl_source if result else None,
-                    result.class_name if result else None,
-                    now,
-                    udf_key,
-                    *owned_args,
-                ),
-            )
+        values: dict[str, Any] = {
+            "status": "failed",
+            "error": error,
+            "failed_at": iso_now(),
+            "claimed_at": None,
+            "claim_token": None,
+            "hypothesis_passed": 0,
+            "publish_ready": 0,
+        }
+        if origin is not None:
+            values["origin"] = origin
+        if model is not None:
+            values["model"] = model
+        if result is not None:
+            values.update(_payload_values(result), reviewed_by=None, reviewed_at=None)
+        self._update(
+            udf_key,
+            values,
+            claim_token=claim_token,
+            increment="verification_retries" if verification_failed else "",
+        )
 
     def upsert_success(
         self,
@@ -629,103 +486,46 @@ class SqliteCatalog:
         if not return_type or not input_types:
             raise ValueError("upsert_success requires known types")
         now = iso_now()
-        hyp = None if hypothesis_passed is None else (1 if hypothesis_passed else 0)
-        status = "success" if visible else "provisional"
-        claimed = None if visible else now
+        values = {
+            "udf_key": udf_key,
+            "source_text": source_text,
+            "param_names": dumps(param_names),
+            "input_types": dumps(input_types),
+            "input_categories": dumps(input_categories),
+            "return_type": return_type,
+            "spark_version": spark_version,
+            "closure_fingerprint": closure_fingerprint,
+            "captures_json": dumps(captures),
+            "status": "success" if visible else "provisional",
+            **_payload_values(result),
+            "origin": origin,
+            "model": result.model,
+            "hypothesis_passed": hypothesis_passed,
+            "tolerance": tolerance,
+            "reviewed_by": reviewed_by,
+            "reviewed_at": reviewed_at,
+            "code_digest": _code_digest(
+                source_text, param_names, input_types, return_type, closure_fingerprint
+            ),
+            "test_digest": test_digest,
+            "test_spec_json": dumps(test_spec) if test_spec else None,
+            "error": None,
+            "failed_at": None,
+            "publish_ready": publish_ready,
+            "written_back_at": written_back_at,
+            "claimed_at": None if visible else now,
+            "claim_token": None,
+            "updated_at": now,
+        }
         with self._lock:
             self._conn.execute(
-                """
-                INSERT INTO cache (
-                    udf_key, source_text, param_names, input_types, input_categories,
-                    return_type, spark_version, closure_fingerprint, captures_json,
-                    status, target_kind, catalyst_sql, impl_source, impl_class,
-                    impl_entry, impl_binary, origin, model, hypothesis_passed, tolerance,
-                    reviewed_by, reviewed_at, code_digest, test_digest, test_spec_json,
-                    attempt_count, claimed_at, created_at, updated_at,
-                    publish_ready, written_back_at
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    0, ?, ?, ?, ?, ?
-                )
-                ON CONFLICT(udf_key) DO UPDATE SET
-                    source_text = excluded.source_text,
-                    param_names = excluded.param_names,
-                    input_types = excluded.input_types,
-                    input_categories = excluded.input_categories,
-                    return_type = excluded.return_type,
-                    spark_version = excluded.spark_version,
-                    closure_fingerprint = excluded.closure_fingerprint,
-                    captures_json = excluded.captures_json,
-                    status = excluded.status,
-                    target_kind = excluded.target_kind,
-                    catalyst_sql = excluded.catalyst_sql,
-                    impl_source = excluded.impl_source,
-                    impl_class = excluded.impl_class,
-                    impl_entry = excluded.impl_entry,
-                    impl_binary = excluded.impl_binary,
-                    origin = excluded.origin,
-                    model = excluded.model,
-                    hypothesis_passed = excluded.hypothesis_passed,
-                    tolerance = excluded.tolerance,
-                    reviewed_by = excluded.reviewed_by,
-                    reviewed_at = excluded.reviewed_at,
-                    code_digest = excluded.code_digest,
-                    test_digest = excluded.test_digest,
-                    test_spec_json = excluded.test_spec_json,
-                    error = NULL,
-                    failed_at = NULL,
-                    publish_ready = excluded.publish_ready,
-                    written_back_at = excluded.written_back_at,
-                    claimed_at = excluded.claimed_at,
-                    claim_token = NULL,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    udf_key,
-                    source_text,
-                    dumps(param_names),
-                    dumps(input_types),
-                    dumps(input_categories),
-                    return_type,
-                    spark_version,
-                    closure_fingerprint,
-                    dumps(captures),
-                    status,
-                    result.kind,
-                    result.sql,
-                    result.impl_source,
-                    result.class_name,
-                    result.entry,
-                    result.binary,
-                    origin,
-                    result.model,
-                    hyp,
-                    tolerance,
-                    reviewed_by,
-                    reviewed_at,
-                    _code_digest(source_text, param_names, input_types, return_type, closure_fingerprint),
-                    test_digest,
-                    dumps(test_spec) if test_spec else None,
-                    claimed,
-                    now,
-                    now,
-                    1 if publish_ready else 0,
-                    written_back_at,
-                ),
+                f"INSERT INTO cache ({', '.join(values)}, created_at) "
+                f"VALUES ({', '.join('?' * len(values))}, ?) "
+                f"ON CONFLICT(udf_key) DO UPDATE SET {', '.join(f'{c} = excluded.{c}' for c in values)}",
+                (*values.values(), now),
             )
 
     # -- manual approval ---------------------------------------------------
-
-    def _park_for_approval(
-        self, udf_key: str, *, from_status: str, claim_token: Optional[str] = None
-    ) -> None:
-        now = iso_now()
-        owned, owned_args = _owned(claim_token)
-        self._conn.execute(
-            "UPDATE cache SET status = ?, claimed_at = NULL, claim_token = NULL, publish_ready = 0, "
-            "updated_at = ? WHERE udf_key = ? AND status = ?" + owned,
-            (AWAITING_APPROVAL, now, udf_key, from_status, *owned_args),
-        )
 
     def _release_parked(self, row: CacheRow, spark: Any) -> Optional[CacheRow]:
         """Serve a parked row once this project's decisions approve its current tests.
@@ -758,9 +558,7 @@ class SqliteCatalog:
 
     def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
         """Park a verified rewrite for review. Accepts provisional (worker) or success rows."""
-        with self._lock:
-            self._park_for_approval(udf_key, from_status="provisional", claim_token=claim_token)
-            self._park_for_approval(udf_key, from_status="success", claim_token=claim_token)
+        self._update(udf_key, _PARKED, status=("provisional", "success"), claim_token=claim_token)
 
     def awaiting_approval(self) -> list[CacheRow]:
         with self._lock:
@@ -790,33 +588,26 @@ class SqliteCatalog:
 
         ``stamp`` (code scope) records the reviewer on the row; the gate reads decisions, not the stamp.
         """
+        row = self._fetch(udf_key)
         now = iso_now()
-        who = (reviewer, now) if stamp else (None, None)
+        values: dict[str, Any] = {
+            "reviewed_by": reviewer if stamp else None,
+            "reviewed_at": now if stamp else None,
+        }
         if decision == APPROVE:
-            sql = """
-                UPDATE cache SET status = 'success', reviewed_by = ?, reviewed_at = ?,
-                    publish_ready = 1, written_back_at = NULL, error = NULL, updated_at = ?
-                WHERE udf_key = ? AND status = ?
-                """
-            args: tuple = (*who, now, udf_key, AWAITING_APPROVAL)
+            values.update(status="success", publish_ready=1, written_back_at=None, error=None)
         else:
-            sql = """
-                UPDATE cache SET status = 'failed', error = ?, failed_at = ?, reviewed_by = ?,
-                    reviewed_at = ?, publish_ready = 0, updated_at = ?
-                WHERE udf_key = ? AND status = ?
-                """
-            args = (rejection_error(reviewer, reason), now, *who, now, udf_key, AWAITING_APPROVAL)
-        row = self._fetch(udf_key) if decision == REJECT else None
-        ok = self._conn.execute(sql, args).rowcount == 1
-        if ok and row is not None and stamp:
+            error = rejection_error(reviewer, reason)
+            values.update(status="failed", publish_ready=0, error=error, failed_at=now)
+        if row is not None and stamp:
             # Code scope only: "these tests are insufficient" says nothing against the payload.
             # Outlives retries: a retry's candidate replaces the payload and the review
-            # stamp, but this payload stays rejected (the shared table cannot re-serve it).
-            digests = list(dict.fromkeys([*row.rejected_digests, payload_digest(row)]))
-            self._conn.execute(
-                "UPDATE cache SET rejected_digests = ? WHERE udf_key = ?", (dumps(digests), udf_key)
-            )
-        return ok
+            # stamp, but this payload stays rejected (the shared table cannot re-serve it)
+            # until a reviewer approves it.
+            digest = payload_digest(row)
+            digests = [d for d in row.rejected_digests if d != digest]
+            values["rejected_digests"] = dumps(digests + [digest] * (decision == REJECT))
+        return self._update(udf_key, values, status=(AWAITING_APPROVAL,))
 
     def _record_decision(
         self, row: CacheRow, project: str, scope: str, decision: str, reviewer: str, reason: str
@@ -854,6 +645,11 @@ class SqliteCatalog:
             )
             if ok and row is not None:
                 self._record_decision(row, project, SCOPE_CODE, decision, reviewer, reason)
+                if decision == REJECT:
+                    # Else the worker would park this same rewrite again instead of asking the backend.
+                    seed = self.seed_for(project, row.code_digest)
+                    if seed and (seed.sql, seed.impl_source) == (row.catalyst_sql, row.impl_source):
+                        self.fail_seed(project, row.code_digest, seed)
             return ok
 
     def approve(
@@ -913,7 +709,7 @@ class SqliteCatalog:
 
     def record_approval(self, approval: Approval, *, written_back: bool = False) -> Approval:
         """Append a decision; fills ``id`` and (if unset) ``created_at`` on ``approval`` and returns it."""
-        approval.created_at = approval.created_at or review.now()
+        approval.created_at = approval.created_at or iso_now()
         with self._lock:
             cur = self._conn.execute(
                 """
@@ -947,7 +743,7 @@ class SqliteCatalog:
             sql, args = sql + " AND project = ?", (code_digest, project)
         with self._lock:
             return [
-                _approval_from_sql(r)
+                approval_from_mapping(dict(r))
                 for r in self._conn.execute(sql + " ORDER BY created_at DESC, id DESC", args)
             ]
 
@@ -1001,9 +797,7 @@ class SqliteCatalog:
     ) -> AnnotationRecord:
         """Append annotations (the caller validates). If the tests change, parked rewrites go back
         to pending with a fresh budget. ``expected_id``: see ``_add_annotations``."""
-        return self._add_annotations(
-            project, code_digest, annotations, author, review.now(), False, expected_id
-        )
+        return self._add_annotations(project, code_digest, annotations, author, iso_now(), False, expected_id)
 
     def annotation_history(self, project: str, code_digest: str) -> list[AnnotationRecord]:
         """Newest first."""
@@ -1013,7 +807,7 @@ class SqliteCatalog:
                 "ORDER BY created_at DESC, id DESC",
                 (project, code_digest),
             )
-            return [_annotation_from_sql(r) for r in cur]
+            return [annotation_from_mapping(dict(r)) for r in cur]
 
     def annotations_for(self, project: str, code_digest: str) -> Optional[AnnotationRecord]:
         history = self.annotation_history(project, code_digest)
@@ -1079,12 +873,12 @@ class SqliteCatalog:
     def staged_approvals(self) -> list[Approval]:
         with self._lock:
             cur = self._conn.execute("SELECT * FROM approvals WHERE written_back_at IS NULL ORDER BY id")
-            return [_approval_from_sql(r) for r in cur]
+            return [approval_from_mapping(dict(r)) for r in cur]
 
     def staged_annotations(self) -> list[AnnotationRecord]:
         with self._lock:
             cur = self._conn.execute("SELECT * FROM annotations WHERE written_back_at IS NULL ORDER BY id")
-            return [_annotation_from_sql(r) for r in cur]
+            return [annotation_from_mapping(dict(r)) for r in cur]
 
     def mark_review_written_back(
         self, approvals: Sequence[Approval] = (), annotations: Sequence[AnnotationRecord] = ()
@@ -1161,14 +955,13 @@ class SqliteCatalog:
             )
             return [_row_from_sql(raw) for raw in cur.fetchall()]
 
-    def mark_written_back(self, udf_keys: list[str]) -> None:
-        if not udf_keys:
-            return
+    def mark_written_back(self, rows: list[CacheRow]) -> None:
+        """Only while a row is still as given: a payload written since has yet to be published."""
         now = iso_now()
         with self._lock:
             self._conn.executemany(
-                "UPDATE cache SET written_back_at = ? WHERE udf_key = ?",
-                [(now, key) for key in udf_keys],
+                "UPDATE cache SET written_back_at = ? WHERE udf_key = ? AND updated_at = ?",
+                [(now, row.udf_key, row.updated_at) for row in rows],
             )
 
     def set_string_format(self, udf_key: str, index: int, format_name: str) -> None:

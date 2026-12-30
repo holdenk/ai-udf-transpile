@@ -36,7 +36,7 @@ import sys
 import textwrap
 from typing import Any, Callable, Optional, TextIO
 
-from ai_udf_transpile.approval import approval_reasons, parse_triggers
+from ai_udf_transpile.approval import parse_triggers, row_approval_reasons
 from ai_udf_transpile.catalog import CacheRow, payload_digest
 from ai_udf_transpile.review import (
     APPROVE,
@@ -47,8 +47,15 @@ from ai_udf_transpile.review import (
     signal,
     validate_annotations,
 )
+from ai_udf_transpile.targets import KIND_CATALYST, KIND_GPU_KERNEL, KIND_JAVA_UDF, KIND_RUST
 
 _SAMPLES_SHOWN = 3
+_KIND_TITLES = {
+    KIND_CATALYST: "catalyst sql; _udf_param_N is the Nth argument",
+    KIND_JAVA_UDF: "java_udf, class {}",
+    KIND_RUST: "rust row function, a Comet native UDF; runs only under Comet",
+    KIND_GPU_KERNEL: "gpu_kernel, class {}; Java, then the CUDA kernel it runs on a GPU",
+}
 
 NO_SAMPLES_WARNING = (
     "!! NO REAL INPUT ROWS SAMPLED: verified only on built-in and generated values.\n"
@@ -109,15 +116,21 @@ def _indent(text: str) -> str:
 
 def risk_flags(row: CacheRow, triggers: Any = None) -> list[str]:
     """Why a row is risky under ``triggers`` (default "hard"), even if it was parked under =all."""
-    triggers = parse_triggers("hard") if triggers is None else triggers
-    return approval_reasons(
-        input_types=row.input_types,
-        return_type=row.return_type,
-        source_text=row.source_text,
-        captures=row.captures,
-        origin=row.origin,
-        triggers=triggers,
-    )
+    return row_approval_reasons(row, triggers=parse_triggers("hard") if triggers is None else triggers)
+
+
+def shown_rewrite(row: CacheRow) -> tuple[str, str]:
+    """(kind, text) of a row's rewrite: all the code a reviewer signs off on."""
+    kind = row.target_kind or KIND_CATALYST
+    if kind == KIND_CATALYST:
+        return kind, row.catalyst_sql or ""
+    if kind == KIND_RUST:
+        return kind, row.impl_source or "(no source stored)"
+    text = row.impl_source or "(binary only, no source stored)"
+    if kind == KIND_GPU_KERNEL:
+        # The Java UDF it falls back to, and the CUDA kernel (stored as the entry).
+        text += f"\n\n/* CUDA kernel */\n{row.impl_entry or '(no kernel stored)'}"
+    return kind, text
 
 
 def _spec_lines(row: CacheRow) -> list[str]:
@@ -178,16 +191,9 @@ def describe(
     lines.extend(_spec_lines(row))
     lines.append("python:")
     lines.append(_indent(row.source_text))
-    if row.target_kind == "java_udf":
-        lines.append(f"rewrite (java_udf, class {row.impl_class or '?'}):")
-        lines.append(_indent(row.impl_source or "(binary only, no source stored)"))
-    elif row.target_kind == "rust":
-        # Native code that runs in the driver and every executor: show all of it.
-        lines.append("rewrite (rust row function, a Comet native UDF; runs only under Comet):")
-        lines.append(_indent(row.impl_source or "(no source stored)"))
-    else:
-        lines.append("rewrite (catalyst sql; _udf_param_N is the Nth argument):")
-        lines.append(_indent(row.catalyst_sql or ""))
+    kind, text = shown_rewrite(row)
+    lines.append(f"rewrite ({_KIND_TITLES[kind].format(row.impl_class or '?')}):")
+    lines.append(_indent(text))
     if catalog is not None:
         try:
             samples = catalog.samples_for(row.udf_key, limit=_SAMPLES_SHOWN)
@@ -274,31 +280,19 @@ def review(
                 answer = input_fn(f"{question} [y/n/skip] (q quits) ").strip().lower()
             except EOFError:
                 answer = "q"
-            if answer in {"a", "approve", "y", "yes"}:
+            approved = answer in {"a", "approve", "y", "yes"}
+            if approved or answer in {"r", "reject", "n", "no"}:
+                reason = ""
+                if not approved:
+                    try:
+                        reason = input_fn("reason (optional): ").strip()
+                    except EOFError:
+                        pass
+                verb = "approved" if approved else "rejected"
                 if decide(
                     catalog,
                     row.udf_key,
-                    True,
-                    scope=row_scope,
-                    reviewer=reviewer,
-                    project=project,
-                    tests=row.test_digest or "",
-                    pinned=pinned,
-                ):
-                    counts["approved"] += 1
-                    print("approved", file=out)
-                else:
-                    print("not approved: row changed or is no longer awaiting approval", file=out)
-                break
-            if answer in {"r", "reject", "n", "no"}:
-                try:
-                    reason = input_fn("reason (optional): ").strip()
-                except EOFError:
-                    reason = ""
-                if decide(
-                    catalog,
-                    row.udf_key,
-                    False,
+                    approved,
                     scope=row_scope,
                     reviewer=reviewer,
                     project=project,
@@ -306,10 +300,10 @@ def review(
                     tests=row.test_digest or "",
                     pinned=pinned,
                 ):
-                    counts["rejected"] += 1
-                    print("rejected", file=out)
+                    counts[verb] += 1
+                    print(verb, file=out)
                 else:
-                    print("not rejected: row changed or is no longer awaiting approval", file=out)
+                    print(f"not {verb}: row changed or is no longer awaiting approval", file=out)
                 break
             if answer in {"s", "skip", ""}:
                 counts["skipped"] += 1

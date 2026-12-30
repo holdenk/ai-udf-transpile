@@ -14,6 +14,7 @@ import subprocess
 import types
 
 import pytest
+from review_helpers import pending
 
 from ai_udf_transpile import conf, rapids
 from ai_udf_transpile.backends.base import BackendError
@@ -24,10 +25,8 @@ from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.javac import _jar_entries, merge_jars
 from ai_udf_transpile.sandbox import default_prompt, write_sandbox
 from ai_udf_transpile.targets import (
-    EXPERIMENTAL_KINDS,
     KIND_GPU_KERNEL,
     KIND_JAVA_UDF,
-    RESERVED_KINDS,
     TranspileJob,
     TranspileResult,
 )
@@ -50,11 +49,6 @@ class _FakeSpark:
 
 def _rapids_spark(plugins: str = rapids.RAPIDS_PLUGIN, enabled: str = "true"):
     return _FakeSpark(plugins, enabled)
-
-
-def test_kind_is_experimental_not_reserved():
-    assert KIND_GPU_KERNEL in EXPERIMENTAL_KINDS
-    assert KIND_GPU_KERNEL not in RESERVED_KINDS
 
 
 @pytest.mark.parametrize(
@@ -567,20 +561,8 @@ def test_fake_fixture_round_trips_through_the_sandbox_and_is_never_shared(tmp_pa
 
 
 def _pending(tmp_path):
-    from ai_udf_transpile import canonical_source_from_func
-
     cat = SqliteCatalog(tmp_path / "c.sqlite")
-    cat.insert_pending(
-        udf_key="k",
-        source_text=canonical_source_from_func(low_bits_set),
-        param_names=["x"],
-        input_types=["bigint"],
-        input_categories=["numeric"],
-        return_type="bigint",
-        spark_version="test",
-        closure_fingerprint="",
-        captures={},
-    )
+    pending(cat, func=low_bits_set)
     assert cat.claim("k", "fake")
     return cat
 
@@ -656,7 +638,7 @@ def test_process_row_stores_a_gpu_verified_kernel_and_offers_it_in_the_prompt(
     )
     assert rapids.jar_has_class(row.impl_binary, "ai_udf.LowBits__Rapids")
     assert row.reconstructable()
-    assert "__device__ inline void udf(int32_t* out, int64_t x) { ... }" in backend.prompt
+    assert "__device__ inline void udf(int32_t* out, int64_t p0) { ... }" in backend.prompt
 
 
 def test_cache_row_gpu_kernel_is_reconstructable_like_its_java_class():

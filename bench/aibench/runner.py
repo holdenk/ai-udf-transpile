@@ -146,8 +146,18 @@ def _cluster_evidence(spark, sp, parts: int) -> dict:
     return ev
 
 
-def _median(xs):
-    return statistics.median(xs) if xs else None
+def _subtract_baseline(records) -> None:
+    """net = raw - baseline median (per bench+function). Signed: a repeat that beat the baseline counts,
+    or the median over repeats drifts toward the slow ones."""
+    base = {}
+    timed = [r for r in records if r["kind"] == "timed"]
+    for r in timed:
+        if r["arm"] == "baseline":
+            base.setdefault((r["bench"], r["function"]), []).append(r["seconds"])
+    for r in timed:
+        xs = base.get((r["bench"], r["function"]))
+        r["baseline_median_s"] = statistics.median(xs) if xs else None
+        r["net_seconds"] = r["seconds"] - r["baseline_median_s"] if xs and r["arm"] != "baseline" else None
 
 
 def main(argv) -> int:
@@ -185,6 +195,7 @@ def main(argv) -> int:
         .config("spark.sql.shuffle.partitions", str(sp["shuffle_partitions"] or parts))
         .config("spark.default.parallelism", str(parts))
         .config("spark.sql.ansi.enabled", str(sp["ansi"]).lower())
+        .config("spark.sql.execution.pythonUDF.arrow.enabled", "false")  # the arrow arm asks with useArrow
     )
     if standalone:
         b = (
@@ -309,24 +320,7 @@ def main(argv) -> int:
                     continue
                 rec("timed", bench, fn, arm, r, a, seconds=secs, executor_run_s=ex_run, executor_cpu_s=ex_cpu)
 
-    # net = raw - baseline median (per bench+function); rows/s and speedups use net
-    base = {}
-    for r in records:
-        if r["kind"] == "timed" and r["arm"] == "baseline":
-            base.setdefault((r["bench"], r["function"]), []).append(r["seconds"])
-    base_med = {k: _median(v) for k, v in base.items()}
-    for r in records:
-        if r["kind"] != "timed":
-            continue
-        bm = base_med.get((r["bench"], r["function"]))
-        r["baseline_median_s"] = bm
-        r["seconds_raw"] = r["seconds"]
-        r["rows_per_s_raw"] = rows_n / r["seconds"]
-        if r["arm"] == "baseline" or bm is None or r["seconds"] - bm <= 0:
-            r["net_seconds"], r["rows_per_s"] = None, None
-        else:
-            r["net_seconds"] = r["seconds"] - bm
-            r["rows_per_s"] = rows_n / r["net_seconds"]
+    _subtract_baseline(records)
     for r in records:
         r.setdefault("env", meta)
     with open(path, "w") as out:

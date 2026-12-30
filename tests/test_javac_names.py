@@ -49,7 +49,7 @@ def test_a_comment_mentioning_class_is_not_the_declaration():
     assert unique_class_name("// class OnlyInAComment") is None
 
 
-def test_an_explicit_name_beats_an_earlier_declared_class():
+def test_the_public_class_beats_an_earlier_helper_and_an_explicit_name_beats_both():
     src = "package p;\nclass Helper {}\npublic class Main { }\n"
-    assert unique_class_name(src).startswith("p.Helper_")  # first declaration, as before
-    assert unique_class_name(src, "p.Main").startswith("p.Main_")
+    assert unique_class_name(src).startswith("p.Main_")
+    assert unique_class_name(src, "p.Helper").startswith("p.Helper_")

@@ -23,13 +23,17 @@ the Java binding catches up.
 from __future__ import annotations
 
 import io
+import json
 import logging
 import re
+import tempfile
 import zipfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ai_udf_transpile import conf
+from ai_udf_transpile.javac import blank_text
 from ai_udf_transpile.targets import KIND_GPU_KERNEL, KIND_JAVA_UDF, TranspileResult
 
 logger = logging.getLogger(__name__)
@@ -101,10 +105,6 @@ _FORBIDDEN_C = re.compile(
 )
 
 
-def _blank(match: re.Match) -> str:
-    return re.sub(r"[^\n]", " ", match.group(0))
-
-
 def kernel_error(cuda: str, abi: KernelAbi) -> Optional[str]:
     """Why this kernel must not be compiled or run, or None.
 
@@ -123,7 +123,7 @@ def kernel_error(cuda: str, abi: KernelAbi) -> Optional[str]:
     # A spliced line or a trigraph changes what the lexer sees after this scan.
     if "\\\n" in text or "??" in text:
         return "kernel uses a line splice or a trigraph"
-    scan = _C_SKIP.sub(_blank, text)
+    scan = _C_SKIP.sub(lambda m: blank_text(m.group()), text)
     if "#" in scan or "%:" in scan:
         return "kernel uses a preprocessor directive"
     header = _KERNEL_HEADER.match(scan)
@@ -173,11 +173,7 @@ def wrapper_class(cpu_class: str) -> str:
 def _java_string(text: str) -> str:
     """``text`` as a Java string expression, one literal per source line."""
     lines = text.replace("\r\n", "\n").rstrip("\n").split("\n")
-    parts = []
-    for line in lines:
-        escaped = line.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t")
-        parts.append(f'"{escaped}\\n"')
-    return "\n            + ".join(parts)
+    return "\n            + ".join(json.dumps(line + "\n") for line in lines)
 
 
 def wrapper_source(cpu_class: str, cuda: str, abi: KernelAbi) -> str:
@@ -236,7 +232,7 @@ def jar_has_class(jar_bytes: Optional[bytes], class_name: str) -> bool:
 
 
 def kernel_enabled(spark: Any = None) -> bool:
-    return conf.get_bool(conf.GPU_KERNEL, spark, False)
+    return conf.get_bool(conf.GPU_KERNEL, spark)
 
 
 def rapids_active(spark: Any) -> bool:
@@ -344,16 +340,18 @@ def build_wrapper_jar(
     The CPU class is not recompiled: its bytes in the merged jar are the ones
     the CPU leg verified.
     """
-    from ai_udf_transpile.javac import _compile_jdk, _stage_jar, merge_jars, verify_function_name
+    from ai_udf_transpile.javac import _compile_jdk, merge_jars
 
     name = wrapper_class(cpu_class)
-    cpu_path = _stage_jar(verify_function_name("ai_udf_cpu", cpu_jar), cpu_jar)
-    wrapper_jar = _compile_jdk(
-        spark,
-        wrapper_source(cpu_class, cuda, abi),
-        name,
-        extra_classpath=[*rapids_classpath(spark), cpu_path],
-    )
+    with tempfile.TemporaryDirectory(prefix="ai_udf_jar_") as tmp:
+        cpu_path = Path(tmp) / "cpu.jar"
+        cpu_path.write_bytes(cpu_jar)
+        wrapper_jar = _compile_jdk(
+            spark,
+            wrapper_source(cpu_class, cuda, abi),
+            name,
+            extra_classpath=[*rapids_classpath(spark), str(cpu_path)],
+        )
     # Wrapper first: a re-verify of a jar that already holds a wrapper keeps the new one.
     return merge_jars(wrapper_jar, cpu_jar), name
 

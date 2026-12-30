@@ -97,6 +97,28 @@ def _rust_refusal(spark: Any, result: TranspileResult, row: Any) -> Optional[str
     return f"rust rewrite cannot run in this session: {reason}" if reason else None
 
 
+def verify_settings(catalog: Any, key: str, spark: Any) -> dict[str, Any]:
+    """``verify_result`` arguments that the worker and ``register_impl`` must agree on."""
+    out: dict[str, Any] = {
+        "max_examples": conf.get_int(conf.MAX_EXAMPLES, spark),
+        # A string rewrite is only ever served with partyOnStrings on, so it
+        # is always verified that way, even in a session that has the flag
+        # off (a row queued by another session in a shared catalog).
+        "party_on_strings": True,
+        "min_string_evidence": conf.get_int(conf.MIN_STRING_EVIDENCE, spark),
+        "structured_strings": conf.get_bool(conf.STRUCTURED_STRINGS, spark),
+    }
+    # Real rows recorded for this UDF: the built-in examples vary one param at
+    # a time, so without samples whole input regions of a multi-param UDF
+    # (e.g. a valid timestamp string AND a parseable duration) go unexercised.
+    for name, read in (("samples", catalog.samples_for), ("string_formats", catalog.string_formats_for)):
+        try:
+            out[name] = read(key)
+        except Exception:
+            logger.debug("%s failed for %s", name, key[:12], exc_info=True)
+    return out
+
+
 def process_row(
     catalog: Catalog,
     row: Any,
@@ -137,7 +159,7 @@ def process_row(
             origin = "human"
         else:
             job = row.as_job()
-            wanted = conf.get_csv(conf.TARGETS, spark, conf.DEFAULTS[conf.TARGETS])
+            wanted = conf.get_csv(conf.TARGETS, spark)
             # A twin row exists because its sessions do not serve these kinds.
             excluded = excluded_kinds(row.spark_version)
             job.targets = [k for k in job.targets if k in wanted and k not in excluded]
@@ -205,22 +227,8 @@ def process_row(
                 return
             result.binary = compiled.jar_bytes
             result.class_name = compiled.class_name
-        max_examples = conf.get_int(conf.MAX_EXAMPLES, spark, int(conf.default_max_examples()))
-        # A string rewrite is only ever served with partyOnStrings on, so it
-        # is always verified that way, even by a worker whose session has the
-        # flag off (a row queued by another session in a shared catalog).
-        party_on_strings = True
         tolerance = configured_tolerance(spark)
-        samples: list = []
-        try:
-            samples = catalog.samples_for(key)
-        except Exception:
-            logger.debug("samples_for failed for %s", key[:12], exc_info=True)
-        string_formats: dict[int, str] = {}
-        try:
-            string_formats = catalog.string_formats_for(key)
-        except Exception:
-            logger.debug("string_formats_for failed for %s", key[:12], exc_info=True)
+        settings = verify_settings(catalog, key, spark)
         # A gpu_kernel result comes back gpu_kernel only if its kernel also
         # matched on a GPU; otherwise it is the java_udf it contains.
         ok, err = verify_result(
@@ -231,32 +239,26 @@ def process_row(
             input_types=row.input_types,
             return_type=row.return_type,
             spark=spark,
-            max_examples=max_examples,
-            samples=samples,
             tolerance=tolerance,
-            party_on_strings=party_on_strings,
             annotations=annotations,
             param_names=row.param_names,
-            min_string_evidence=conf.get_int(conf.MIN_STRING_EVIDENCE, spark, 0),
-            structured_strings=conf.get_bool(conf.STRUCTURED_STRINGS, spark, True),
-            string_formats=string_formats,
+            **settings,
         )
         if ok:
             # Provisional until the smoke test passes, so a concurrent query
             # does not pick up a rewrite that fails plan analysis.
-            spec = review.spec_for(
-                cdigest, annotations, tolerance=tolerance, party_on_strings=party_on_strings
-            )
+            def spec_for(annotations: dict[str, Any]) -> dict:
+                return review.spec_for(
+                    cdigest,
+                    annotations,
+                    tolerance=tolerance,
+                    party_on_strings=settings["party_on_strings"],
+                )
+
+            spec = spec_for(annotations)
             tdigest = review.spec_digest(spec)
             latest = catalog.annotations_for(project, cdigest)
-            if tdigest != review.spec_digest(
-                review.spec_for(
-                    cdigest,
-                    latest.annotations if latest else {},
-                    tolerance=tolerance,
-                    party_on_strings=party_on_strings,
-                )
-            ):
+            if tdigest != review.spec_digest(spec_for(latest.annotations if latest else {})):
                 # Annotated while verifying: these results are for old tests.
                 catalog.requeue(key, claim_token=token)
                 logger.info("annotations changed during verification key=%s; requeued", key[:12])
@@ -278,14 +280,13 @@ def process_row(
             # when unset: a shutdown()+enable() cycle that raced this thread
             # must not have the dead catalog stomp the fresh one. The lock
             # makes the check-then-set atomic against another worker thread.
-            from ai_udf_transpile.transpiler import get_catalog, set_catalog, set_session
+            from ai_udf_transpile.transpiler import get_catalog, set_catalog, set_session, twin_routing
 
             with _thread_lock:
                 if get_catalog() is None:
                     set_catalog(catalog)
                     if spark is not None:
                         set_session(spark)
-            from ai_udf_transpile.transpiler import twin_routing
 
             # A twin row is reached through its twin key; without forcing it,
             # a session that serves the main row's kind would smoke-test that row.
@@ -391,8 +392,8 @@ def poll_once(
             _ansi_warned = True
         return False
     _ansi_warned = False
-    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT]))
-    max_retries = conf.get_int(conf.MAX_RETRIES, spark, int(conf.DEFAULTS[conf.MAX_RETRIES]))
+    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark)
+    max_retries = conf.get_int(conf.MAX_RETRIES, spark)
     catalog.reclaim_stale(timeout, max_retries)
     row = catalog.oldest_pending()
     if row is None:
@@ -416,22 +417,18 @@ def _loop(catalog: Catalog, spark: Any) -> None:
         except Exception:
             logger.exception("inline worker poll failed")
         # Read per iteration so a conf change applies without a restart.
-        interval = conf.get_float(conf.POLL_INTERVAL, spark, float(conf.DEFAULTS[conf.POLL_INTERVAL]))
+        interval = conf.get_float(conf.POLL_INTERVAL, spark)
         _stop.wait(interval)
 
 
-def maybe_start_inline(spark: Any, catalog: Catalog) -> None:
+def start_inline(spark: Any, catalog: Catalog) -> None:
+    """Start the worker thread, replacing the previous one (call stop_inline first).
+
+    That one may still be mid-poll (verify can take minutes, stop_inline waits
+    5s): CAS row claims keep the brief two-worker overlap safe.
+    """
     global _thread
     with _thread_lock:
-        thread = _thread
-        if thread is not None and thread.is_alive():
-            if not _stop.is_set():
-                return  # healthy worker already running
-            # A shutdown() raced a still-running poll (verify can take
-            # minutes, the join only waits 5s). Wait a moment for it to
-            # notice _stop, then replace it -- CAS row claims keep a brief
-            # two-worker overlap safe.
-            thread.join(timeout=5)
         _stop.clear()
         _thread = threading.Thread(
             target=_loop,

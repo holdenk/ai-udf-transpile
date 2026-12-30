@@ -21,6 +21,12 @@ def _med(xs):
     return st.median(xs) if xs else None
 
 
+def _net(xs):
+    """Median net seconds; None when the arm is not distinguishable from the baseline (no rate, no ratio)."""
+    m = _med(xs or [])
+    return m if m and m > 0 else None
+
+
 def _cell(v):
     return f"{v:8.2f}" if v is not None else f"{'':8}"
 
@@ -78,11 +84,11 @@ def main(argv) -> int:
                 f"{'':9}{'':7}{_cell(p.get('prep_s'))}"
             )
             continue
-        nm = _med(net[k])
+        nm = _net(net.get(k))
         suffix = k[2].partition("@")[2]  # same UDF type's baseline: python or python@<type>
-        base = _med(net.get((k[0], k[1], f"python@{suffix}" if suffix else "python")) or [])
+        base = _net(net.get((k[0], k[1], f"python@{suffix}" if suffix else "python")))
         ratio = base / nm if (base and nm) else float("nan")
-        arw = _med(net.get((k[0], k[1], "python@arrow")) or net.get((k[0], k[1], "arrow")) or [])
+        arw = _net(net.get((k[0], k[1], "python@arrow")) or net.get((k[0], k[1], "arrow")))
         ratio_a = arw / nm if (arw and nm) else float("nan")
         mr = rows[k] / nm / 1e6 if nm else float("nan")
         stats[k] = (nm, ratio, rows[k] / nm if nm else 0)

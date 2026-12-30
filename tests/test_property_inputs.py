@@ -263,10 +263,24 @@ def test_float_return_compares_what_the_column_stores():
     assert _as_returned(1e39, "float") == float("inf")
 
 
+def test_decimal_return_is_rounded_half_up_to_the_scale():
+    from ai_udf_transpile.verify import _as_returned
+
+    assert str(_as_returned(Decimal("0.125"), "decimal(22,2)")) == "0.13"
+    assert str(_as_returned(Decimal("-0.375"), "decimal(22,2)")) == "-0.38"
+
+
+def test_sampled_int_is_widened_for_a_double_column_only():
+    from ai_udf_transpile.verify import _row_values
+
+    row = _row_values((3, 3, True), ["double", "bigint", "double"])
+    assert [type(v) for v in row.values()] == [float, int, bool]
+
+
 @pytest.mark.parametrize(
     "sql, input_types, expected",
     [
-        ("_udf_param_0 + 1", ["bigint"], "CAST(_udf_param_0 AS BIGINT) + 1"),
+        ("_udf_param_0 + 1", ["bigint"], "{0} + 1"),
         (
             "_udf_param_0 * _udf_param_0",
             ["double"],
@@ -276,14 +290,14 @@ def test_float_return_compares_what_the_column_stores():
         (
             "concat(_udf_param_0, _udf_param_1)",
             ["string", "bigint"],
-            "concat(_udf_param_0, CAST(_udf_param_1 AS BIGINT))",
+            "concat(_udf_param_0, {1})",
         ),
         ("_udf_param_0 + 1", ["int"], "_udf_param_0 + 1"),
         # Inside a string literal or a quoted identifier it is text, not a placeholder.
         (
             "concat('_udf_param_0', _udf_param_0)",
             ["bigint"],
-            "concat('_udf_param_0', CAST(_udf_param_0 AS BIGINT))",
+            "concat('_udf_param_0', {0})",
         ),
         ("'it''s _udf_param_0'", ["bigint"], "'it''s _udf_param_0'"),
         ("`_udf_param_0`", ["bigint"], "`_udf_param_0`"),
@@ -291,17 +305,23 @@ def test_float_return_compares_what_the_column_stores():
         (
             "_udf_param_10 + _udf_param_1",
             ["string", "bigint"] + ["string"] * 9,
-            "_udf_param_10 + CAST(_udf_param_1 AS BIGINT)",
+            "_udf_param_10 + {1}",
         ),
         ("x_udf_param_0 + _udf_param_0x", ["bigint"], "x_udf_param_0 + _udf_param_0x"),
+        # An apostrophe in a comment, or a raw literal's backslash, opens nothing.
+        ("/* python's */ _udf_param_0 + 1", ["bigint"], "/* python's */ {0} + 1"),
+        ("-- it's\n_udf_param_0 + 1", ["bigint"], "-- it's\n{0} + 1"),
+        (r"length(r'\') + _udf_param_0", ["bigint"], r"length(r'\') + {0}"),
         # A placeholder past the declared arity stays as written.
         ("_udf_param_3", ["bigint"], "_udf_param_3"),
     ],
 )
 def test_pin_param_types(sql, input_types, expected):
-    from ai_udf_transpile.verify import pin_param_types
+    # `{N}` in expected is the bigint conversion of placeholder N.
+    from ai_udf_transpile.verify import pin_param_types, pinned_param
 
-    assert pin_param_types(sql, input_types) == expected
+    pins = [pinned_param(i, ["bigint"] * 2) for i in range(2)]
+    assert pin_param_types(sql, input_types) == expected.format(*pins)
 
 
 def test_every_param_null_is_an_explicit_example(monkeypatch):
@@ -360,7 +380,7 @@ def _repeat_check(monkeypatch):
     def batch(spark, sql, rows, input_types, native=False):
         return [answer(args) for args in rows]
 
-    def one(spark, sql, args, input_types, return_type, native=False):
+    def one(spark, sql, args, input_types, native=False):
         return answer(args)
 
     monkeypatch.setattr(verify, "_eval_sql_batch", batch)

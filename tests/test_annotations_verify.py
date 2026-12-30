@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from functools import partial
 
 import pytest
+from review_helpers import check_sql
 
 pytest.importorskip("hypothesis")
 
@@ -221,18 +223,7 @@ PAYLOAD = {
 }
 
 
-def _age(sql, spark, annotations=None):
-    return hypothesis_check(
-        source_text=AGE,
-        captures={},
-        result=TranspileResult(kind=KIND_CATALYST, sql=sql),
-        input_types=["string"],
-        return_type="bigint",
-        spark=spark,
-        max_examples=20,
-        annotations=annotations,
-        param_names=["s"],
-    )
+_age = partial(check_sql, AGE, input_types=["string"], return_type="bigint", param_names=["s"])
 
 
 WRONG_AGE = "CAST(get_json_object(_udf_param_0, '$.agee') AS BIGINT)"
@@ -247,14 +238,14 @@ def test_wrong_rewrite_passes_vacuously_without_annotations(spark):
 
 @pytest.mark.spark
 def test_annotations_expose_the_wrong_rewrite(spark):
-    ok, err = _age(WRONG_AGE, spark, PAYLOAD)
+    ok, err = _age(WRONG_AGE, spark, annotations=PAYLOAD)
     assert not ok
     assert "mismatch" in (err or "")
 
 
 @pytest.mark.spark
 def test_correct_rewrite_passes_with_annotations(spark):
-    ok, err = _age(RIGHT_AGE, spark, PAYLOAD)
+    ok, err = _age(RIGHT_AGE, spark, annotations=PAYLOAD)
     assert ok, err
 
 

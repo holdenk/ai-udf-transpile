@@ -7,14 +7,16 @@ import pytest
 
 pytest.importorskip("pyspark")
 
+from pyspark.sql.functions import udf
 from pyspark.sql.types import LongType
 from pyspark.sql.udf import UserDefinedFunction
 
-from ai_udf_transpile import conf, enable, register_impl
-from ai_udf_transpile.backends.fake import plus_one
+from ai_udf_transpile import conf, enable, rapids, register_impl
+from ai_udf_transpile.backends.fake import FakeBackend, plus_one
 from ai_udf_transpile.catalog import iso_now, payload_digest
 from ai_udf_transpile.catalog.writeback import WritebackCatalog
 from ai_udf_transpile.transpiler import get_catalog
+from ai_udf_transpile.worker import poll_once
 
 pytestmark = pytest.mark.spark
 
@@ -65,13 +67,16 @@ def _register(spark, sql, verify=True):
     )
 
 
-def test_register_impl_failing_reconstruction_keeps_the_serving_rewrite(spark, sqlite_path):
+@pytest.mark.parametrize("status", ["success", "awaiting_approval"])
+def test_register_impl_failing_reconstruction_keeps_the_verified_rewrite(spark, sqlite_path, status):
     enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
     key = _register(spark, "_udf_param_0 + 1")
+    if status == "awaiting_approval":
+        get_catalog().mark_awaiting_approval(key)
     with pytest.raises(ValueError, match="reconstruction"):
         _register(spark, LAMBDA_CLOSING, verify=False)
     row = get_catalog().get(key)
-    assert row.status == "success"
+    assert row.status == status
     assert row.catalyst_sql == "_udf_param_0 + 1"
     assert row.hypothesis_passed is True
 
@@ -188,3 +193,54 @@ def test_register_impl_refuses_a_rejected_rewrite_after_a_retry(spark, sqlite_pa
         _register(spark, "_udf_param_0 + 1")
     _register(spark, "1 + _udf_param_0")
     assert cat.get(key).status == "success"
+
+
+@pytest.mark.parametrize("sampling", ["false", "true"])
+def test_register_impl_accepts_a_decorated_udf_and_a_type_alias(spark, sqlite_path, sampling):
+    enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
+    spark.conf.set("spark.sql.experimental.optimizer.pyTranspilers", "ai")
+    conf.set_value(conf.SAMPLING, sampling, spark)
+
+    @udf("long")
+    def decorated(x: int) -> int:
+        return x + 1
+
+    key = register_impl(spark, decorated, catalyst_sql="_udf_param_0 + 1", return_type="long")
+    assert [row.udf_key for row in get_catalog().list_rows()] == [key]  # the key the hook used
+
+
+@pytest.mark.parametrize("state", ["awaiting_approval", "claimed meanwhile"])
+def test_register_impl_that_fails_verification_leaves_others_work(spark, sqlite_path, monkeypatch, state):
+    enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
+    key = _register(spark, "_udf_param_0 + 1")
+    cat = get_catalog()
+    if state == "awaiting_approval":
+        cat.mark_awaiting_approval(key)
+    else:
+        cat._conn.execute("UPDATE cache SET status = 'pending' WHERE udf_key = ?", (key,))
+        original = rapids.verify_result
+        monkeypatch.setattr(
+            rapids, "verify_result", lambda *a, **k: cat.claim(key, "fake") and original(*a, **k)
+        )
+    with pytest.raises(ValueError, match="Hypothesis failed"):
+        _register(spark, "_udf_param_0 + 2")
+    row = cat.get(key)
+    assert row.catalyst_sql == "_udf_param_0 + 1"
+    assert row.status == ("awaiting_approval" if state == "awaiting_approval" else "running")
+
+
+def test_tuple_and_bytes_captures_verify_as_python_sees_them(spark, sqlite_path):
+    enable(spark, sqlite_path=sqlite_path, backend="fake", inline_worker=False)
+    pair, salt = (0, 7), b"salt"
+
+    def is_pair(x: int) -> bool:
+        return (x, len(salt) + 3) == pair
+
+    key = register_impl(
+        spark, is_pair, catalyst_sql="_udf_param_0 <=> 0", return_type="boolean", verify=False
+    )
+    cat = get_catalog()
+    cat._conn.execute("UPDATE cache SET status = 'pending' WHERE udf_key = ?", (key,))
+    assert poll_once(cat, FakeBackend(), spark)  # from the stored captures, not the live function
+    (row,) = cat.list_rows()
+    assert (row.udf_key, row.status) == (key, "success"), row.error

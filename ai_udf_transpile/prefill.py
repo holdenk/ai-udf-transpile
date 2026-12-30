@@ -219,18 +219,20 @@ def _still_settled(catalog: Any, keys: list[str], spark: Any) -> bool:
     The file's bytes are unchanged, but the catalog may not be: a stricter
     tolerance than the rows were verified at (lookup re-queues them), a
     failed row past its cooldown (lookup makes it pending again), a row
-    deleted. Any of those means the file is worth a pass.
+    deleted, a row of a kind this session no longer serves. Any of those
+    means the file is worth a pass.
     """
+    from ai_udf_transpile.transpiler import _unwanted_kind
+
     for key in keys:
         kind, row = catalog.lookup(key, spark=spark)
-        if kind != HIT and not _settled(row):
+        if (kind != HIT and not _settled(row)) or _unwanted_kind(row, spark):
             return False
     return True
 
 
 def _prefill_udf(
     udf: ExtractedUDF,
-    key: str,
     *,
     catalog: Any,
     backend: Any,
@@ -277,10 +279,12 @@ def _prefill_udf(
     if not token:
         return outcome("in-flight", "claimed by another worker")
     process_row(catalog, catalog.get(key) or row, backend, spark, verify_fn=verify_fn, claim_token=token)
-    final = catalog.get(key)
-    if final is not None and final.status == "success":
+    final = catalog.get(key) or row
+    if final.status == "success":
         return outcome("transpiled", f"{final.target_kind} via {final.origin}/{final.model or '?'}")
-    return outcome("failed", final.error if final is not None else None)
+    if final.status == "failed":
+        return outcome("failed", final.error)
+    return outcome("in-flight", f"status={final.status}")
 
 
 def prefill_paths(
@@ -305,8 +309,8 @@ def prefill_paths(
     # Like poll_once: a run killed mid-claim leaves rows 'running'; past
     # claimTimeoutSeconds they go back to pending (or failed at maxRetries)
     # so this run can pick them up instead of reporting them in-flight forever.
-    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark, int(conf.DEFAULTS[conf.CLAIM_TIMEOUT]))
-    max_retries = conf.get_int(conf.MAX_RETRIES, spark, int(conf.DEFAULTS[conf.MAX_RETRIES]))
+    timeout = conf.get_int(conf.CLAIM_TIMEOUT, spark)
+    max_retries = conf.get_int(conf.MAX_RETRIES, spark)
     catalog.reclaim_stale(timeout, max_retries)
     for path in iter_python_files(paths, exclude):
         try:
@@ -371,7 +375,6 @@ def prefill_paths(
             try:
                 result = _prefill_udf(
                     udf,
-                    key,
                     catalog=catalog,
                     backend=backend,
                     spark=spark,
@@ -431,7 +434,11 @@ def _dry_run(args: argparse.Namespace) -> int:
     version = args.spark_version or "unknown"
     found = skipped = 0
     for path in iter_python_files(args.paths, args.exclude):
-        extraction = extract_file(path)
+        try:
+            extraction = extract_file(path)
+        except OSError as exc:
+            print(f"{path}: unreadable ({exc})")
+            continue
         if extraction.error:
             print(f"{path}: not parseable ({extraction.error})")
             continue

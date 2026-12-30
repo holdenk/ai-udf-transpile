@@ -25,33 +25,31 @@ Arrow UDFs, ``asNondeterministic()``.
 from __future__ import annotations
 
 import ast
-import builtins
 import hashlib
 import importlib
-import re
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Optional, Union
 
 from ai_udf_transpile.keys import (
     BUILTIN_NAMES,
-    _is_allowed_literal,
     canonical_source,
+    capture_value,
     closure_fingerprint,
     decorator_callee,
     dotted_parts,
     free_names,
     is_pyspark_udf_qualname,
+    is_stdlib,
     strip_udf_decorators,
     udf_key,
 )
-from ai_udf_transpile.types import input_categories, input_spark_types, return_spark_type
+from ai_udf_transpile.types import input_categories, input_spark_types, simple_from_ddl
 from ai_udf_transpile.verify import STDLIB_ALLOWLIST
 
 # Bump when extraction changes what it finds, so the prefill file tracker
 # rescans files an older extractor already marked done.
-EXTRACTOR_VERSION = 1
+EXTRACTOR_VERSION = 2
 
 # Builtins that ``from pyspark.sql.functions import *`` replaces with Column
 # functions (pyspark.sql.functions.__all__ & dir(builtins), Spark master).
@@ -68,23 +66,6 @@ _IMPORTABLE = STDLIB_ALLOWLIST | frozenset(
     {"os.path", "posixpath", "ntpath", "base64", "binascii", "calendar", "html", "struct", "textwrap"}
 )
 
-# DDL type strings -> Spark simpleString, for _parse_datatype_string parity.
-_DDL_SIMPLE = {
-    "tinyint": "tinyint",
-    "byte": "tinyint",
-    "smallint": "smallint",
-    "short": "smallint",
-    "int": "int",
-    "integer": "int",
-    "bigint": "bigint",
-    "long": "bigint",
-    "float": "float",
-    "real": "float",
-    "double": "double",
-    "string": "string",
-    "boolean": "boolean",
-    "binary": "binary",
-}
 _TYPE_CLASS_SIMPLE = {
     "ByteType": "tinyint",
     "ShortType": "smallint",
@@ -96,9 +77,6 @@ _TYPE_CLASS_SIMPLE = {
     "BooleanType": "boolean",
     "BinaryType": "binary",
 }
-_DECIMAL_RE = re.compile(r"^(?:decimal|dec|numeric)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?$")
-# Spark's _transpile_func only engages for NumericType/StringType/BooleanType/BinaryType.
-_ATOMIC_SIMPLE = frozenset(_DDL_SIMPLE.values())
 
 
 @dataclass
@@ -142,7 +120,7 @@ class FileExtraction:
     error: Optional[str] = None
 
 
-class _Skip(Exception):
+class _Skip(ValueError):
     pass
 
 
@@ -215,21 +193,17 @@ class _BindingCollector(ast.NodeVisitor):
             self._store(node.target, "assign", node.value)
             self.visit(node.value)
 
-    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+    def visit_AugAssign(self, node: Union[ast.AugAssign, ast.NamedExpr]) -> None:
         self._store(node.target)
         self.visit(node.value)
 
-    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
-        self._store(node.target)
-        self.visit(node.value)
+    visit_NamedExpr = visit_AugAssign
 
-    def visit_For(self, node: ast.For) -> None:
+    def visit_For(self, node: Union[ast.For, ast.AsyncFor]) -> None:
         self._store(node.target)
         self.generic_visit(node)
 
-    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-        self._store(node.target)
-        self.generic_visit(node)
+    visit_AsyncFor = visit_For
 
     def visit_withitem(self, node: ast.withitem) -> None:
         if node.optional_vars is not None:
@@ -392,22 +366,8 @@ def _safe_import(name: str) -> Any:
         raise _Skip(f"could not import stdlib module {name!r}: {exc}") from exc
 
 
-def _capture_value(value: Any, name: str) -> tuple[bool, Any]:
-    """(include, capture) for a resolved value -- extract_captures' rules."""
-    from types import ModuleType
-
-    if name in BUILTIN_NAMES and value is getattr(builtins, name, object()):
-        return False, None
-    if _is_allowed_literal(value):
-        return True, value
-    if isinstance(value, ModuleType):
-        if (value.__name__ or "").split(".")[0] in getattr(sys, "stdlib_module_names", frozenset()):
-            return True, {"__module__": value.__name__}
-        raise _Skip(f"captures non-stdlib module {value.__name__!r} as {name!r}")
-    raise _Skip(f"captures {name!r}, a {type(value).__name__} (only literals and stdlib modules key)")
-
-
-def _resolve_capture(name: str, module: _Scope, rebound: set[str]) -> tuple[bool, Any]:
+def _resolve_capture(name: str, module: _Scope, rebound: set[str]) -> dict[str, Any]:
+    """What ``name`` adds to the captures, as ``capture_value`` finds for the live function."""
     found = module.bindings.get(name)
     if not found:
         if module.star_imports:
@@ -417,14 +377,14 @@ def _resolve_capture(name: str, module: _Scope, rebound: set[str]) -> tuple[bool
                         raise _Skip(f"{name!r} is pyspark.sql.functions.{name} here (star import)")
                 elif star == "pyspark.sql.types":
                     continue
-                elif star and star.split(".")[0] in getattr(sys, "stdlib_module_names", frozenset()):
+                elif star and is_stdlib(star):
                     mod = _safe_import(star)
                     if hasattr(mod, name) and (getattr(mod, "__all__", None) is None or name in mod.__all__):
-                        return _capture_value(getattr(mod, name), name)
+                        return capture_value(name, getattr(mod, name))
                 else:
                     raise _Skip(f"{name!r} may come from star import of {star or 'a relative module'}")
         if name in BUILTIN_NAMES:
-            return False, None
+            return {}
         raise _Skip(f"free name {name!r} is not bound in this file")
     if name in rebound:
         raise _Skip(f"{name!r} is rebound with `global`; its value is not static")
@@ -438,22 +398,22 @@ def _resolve_capture(name: str, module: _Scope, rebound: set[str]) -> tuple[bool
         if "." not in target:
             # `import re` / `import re as regex`: a top-level module's
             # __name__ is its import name, so there is nothing to import.
-            if target not in getattr(sys, "stdlib_module_names", frozenset()):
+            if not is_stdlib(target):
                 raise _Skip(f"captures non-stdlib module {target!r} as {name!r}")
-            return True, {"__module__": target}
+            return {name: {"__module__": target}}
         # `import os.path as p`: __name__ may differ (posixpath); vetted only.
-        return _capture_value(_safe_import(target), name)
+        return capture_value(name, _safe_import(target))
     if binding.kind == "from":
         if not binding.target:
             raise _Skip(f"{name!r} comes from a relative import")
         module_name, _, attr = binding.target.rpartition(".")
-        if module_name.split(".")[0] not in getattr(sys, "stdlib_module_names", frozenset()):
+        if not is_stdlib(module_name):
             raise _Skip(f"captures {name!r} from non-stdlib module {module_name!r}")
         mod = _safe_import(module_name)
         if hasattr(mod, attr):
-            return _capture_value(getattr(mod, attr), name)
+            return capture_value(name, getattr(mod, attr))
         # `from xml import dom`: a submodule not loaded by its parent.
-        return _capture_value(_safe_import(binding.target), name)
+        return capture_value(name, _safe_import(binding.target))
     if binding.kind == "assign":
         if binding.node is None:
             raise _Skip(f"captures {name!r}, which is not a literal")
@@ -461,24 +421,22 @@ def _resolve_capture(name: str, module: _Scope, rebound: set[str]) -> tuple[bool
             value = ast.literal_eval(binding.node)
         except Exception:
             raise _Skip(f"captures {name!r}, which is not a literal") from None
-        return _capture_value(value, name)
+        return capture_value(name, value)
     if binding.kind == "def":
         raise _Skip(f"calls module-level function {name!r} (functions do not key)")
     raise _Skip(f"captures {name!r} (a {binding.kind}); only literals and stdlib modules key")
 
 
-def _static_captures(fn: ast.FunctionDef, params: list[str], stack: list[_Scope]) -> dict[str, Any]:
+def _static_captures(fn: ast.FunctionDef, stack: list[_Scope]) -> dict[str, Any]:
     module = stack[0]
     rebound = _globals_declared(module.node)
     enclosing = [s for s in stack[1:] if s.kind in {"function", "lambda"}]
     captures: dict[str, Any] = {}
-    for name in sorted(free_names(fn, params)):
+    for name in sorted(free_names(fn)):
         for scope in enclosing:
             if name in scope.bindings:
                 raise _Skip(f"captures {name!r} from an enclosing function (closure values are not static)")
-        include, value = _resolve_capture(name, module, rebound)
-        if include:
-            captures[name] = value
+        captures.update(_resolve_capture(name, module, rebound))
     return captures
 
 
@@ -494,18 +452,6 @@ def _literal_int(node: Optional[ast.AST], default: int) -> int:
     return value
 
 
-def _simple_from_ddl(text: str) -> Optional[str]:
-    t = " ".join(text.strip().lower().split())
-    if t in _DDL_SIMPLE:
-        return _DDL_SIMPLE[t]
-    m = _DECIMAL_RE.match(t)
-    if m:
-        precision = int(m.group(1)) if m.group(1) else 10
-        scale = int(m.group(2)) if m.group(2) else 0
-        return f"decimal({precision},{scale})"
-    return None
-
-
 def _return_simple(node: Optional[ast.AST], stack: list[_Scope], depth: int = 0) -> Optional[str]:
     """Spark simpleString for a returnType expression, or None when not static/atomic."""
     if node is None:
@@ -513,7 +459,7 @@ def _return_simple(node: Optional[ast.AST], stack: list[_Scope], depth: int = 0)
     if depth > 4:
         return None
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return _simple_from_ddl(node.value)
+        return simple_from_ddl(node.value)
     if isinstance(node, ast.Call):
         parts = dotted_parts(node.func)
         if not parts:
@@ -782,7 +728,7 @@ class _Finder(ast.NodeVisitor):
     ) -> None:
         try:
             udf = self._build(fn, rt, stack, rt_stack)
-        except _Skip as exc:
+        except (ValueError, SyntaxError) as exc:
             self._skip(lineno, fn.name, str(exc))
             return
         marker = (id(fn), udf.return_type)
@@ -816,20 +762,17 @@ class _Finder(ast.NodeVisitor):
         params = [a.arg for a in args.args]
         if stack[-1].kind == "class":
             raise _Skip("method UDFs are not extracted")
-        simple = _return_simple(rt, rt_stack)
-        if simple is None:
+        out_type = _return_simple(rt, rt_stack)
+        if out_type is None:
             shown = ast.unparse(rt) if rt is not None else "?"
             raise _Skip(f"return type {shown} is not a static atomic type")
-        if simple not in _ATOMIC_SIMPLE and not simple.startswith("decimal("):
-            raise _Skip(f"return type {simple} is never transpiled (atomic types only)")
-        out_type = return_spark_type(simple)
         in_types = input_spark_types(stripped, params)
         in_cats = input_categories(stripped, params)
-        if out_type is None or in_types is None or in_cats is None or len(in_types) != len(params):
+        if in_types is None or in_cats is None or len(in_types) != len(params):
             raise _Skip("every parameter needs a supported type annotation")
         if not params:
             raise _Skip("zero-argument UDFs are not keyed")
-        captures = _static_captures(stripped, params, stack)
+        captures = _static_captures(stripped, stack)
         return ExtractedUDF(
             path=self.path,
             lineno=fn.lineno,

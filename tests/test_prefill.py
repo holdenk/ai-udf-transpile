@@ -273,6 +273,14 @@ def test_main_dry_run(tmp_path, capsys):
     assert "2 UDF(s) extracted, 1 skipped" in out
 
 
+def test_main_dry_run_skips_an_unreadable_path(tmp_path, capsys):
+    root = _jobs(tmp_path)
+    (root / "dir.py").mkdir()
+    assert main(["--dry-run", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "dir.py: unreadable" in out and "2 UDF(s) extracted" in out
+
+
 def test_main_requires_sqlite_path(tmp_path, monkeypatch):
     monkeypatch.delenv("AI_UDF_TRANSPILE_SQLITE", raising=False)
     with pytest.raises(SystemExit):
@@ -355,3 +363,18 @@ def test_finished_file_is_revisited_when_its_rows_no_longer_serve(tmp_path, cata
     assert report.files_unchanged == 0 and report.files_scanned == 1
     assert {o.name: o.outcome for o in report.outcomes}["plus_one"] == "transpiled"
     assert catalog.get(next(o.udf_key for o in report.outcomes if o.name == "plus_one")).tolerance == 0
+
+
+def test_finished_file_is_revisited_when_targets_change(tmp_path, catalog, tracker):
+    root = _jobs(tmp_path)
+    _run([root], catalog, tracker, _CountingBackend())
+    conf.set_value(conf.TARGETS, "java_udf")
+    report = _run([root], catalog, tracker, _CountingBackend())
+    assert report.files_unchanged == 0 and report.files_scanned == 1
+
+
+def test_rewrite_parked_for_approval_is_in_flight(tmp_path, catalog, tracker):
+    conf.set_value(conf.REQUIRE_APPROVAL, "all")
+    report = _run([_jobs(tmp_path)], catalog, tracker, _CountingBackend())
+    plus_one = next(o for o in report.outcomes if o.name == "plus_one")
+    assert (plus_one.outcome, plus_one.detail) == ("in-flight", "status=awaiting_approval")

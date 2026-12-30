@@ -9,8 +9,9 @@ from typing import Any, Optional
 KIND_CATALYST = "catalyst"
 KIND_JAVA_UDF = "java_udf"
 KIND_RUST = "rust"
+# Opt-in (gpuKernel conf plus Spark RAPIDS): a java_udf with a CUDA row kernel
+# in ``entry``. See ai_udf_transpile.rapids.
 KIND_GPU_KERNEL = "gpu_kernel"
-KIND_BINARY = "binary"
 
 # Appended to the spark_version a cache key is built from, for the twin row
 # a session that cannot run Rust gets when the main row's rewrite is Rust.
@@ -43,10 +44,6 @@ V1_KINDS = frozenset({KIND_CATALYST, KIND_JAVA_UDF})
 # Rust UDF runs only inside Comet's native execution (see rustc.py).
 OPT_IN_KINDS = frozenset({KIND_RUST})
 SERVABLE_KINDS = V1_KINDS | OPT_IN_KINDS
-# Opt-in (gpuKernel conf plus Spark RAPIDS): a java_udf with a CUDA row kernel
-# in ``entry``. See ai_udf_transpile.rapids.
-EXPERIMENTAL_KINDS = frozenset({KIND_GPU_KERNEL})
-RESERVED_KINDS = frozenset({KIND_BINARY})
 
 
 @dataclass

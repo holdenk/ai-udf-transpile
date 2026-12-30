@@ -42,7 +42,7 @@ def test_fill_reports_infrastructure_errors(tmp_path, monkeypatch, error, exit_c
     cat.record_samples("k", [["example"]])
     cat.close()
     output = SqliteCatalog(tmp_path / "out.sqlite")
-    monkeypatch.setattr(module, "_session", lambda *a: SimpleNamespace(stop=lambda: None))
+    monkeypatch.setattr(module, "_session", lambda *a: SimpleNamespace(stop=lambda: None, version="test"))
     monkeypatch.setattr(module, "enable", lambda *a, **k: output)
     monkeypatch.setattr(module, "get_backend", lambda **k: SimpleNamespace(name="coco"))
     monkeypatch.setattr(module.conf, "set_value", lambda *a: None)

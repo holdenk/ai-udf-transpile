@@ -21,11 +21,8 @@ ANN = review.validate_annotations({"params": {"p0": {"format": "date"}}}, ["p0"]
 
 
 @pytest.fixture(autouse=True)
-def _reset_conf(monkeypatch):
+def _no_project_env(monkeypatch):
     monkeypatch.delenv("AI_UDF_TRANSPILE_PROJECT", raising=False)
-    conf.reset_runtime()
-    yield
-    conf.reset_runtime()
 
 
 def _reviewed(path, project="etl", annotations=None):
@@ -91,7 +88,7 @@ def test_annotations_only_entry_has_no_rewrite(tmp_path):
 def test_all_rewrites_adds_unreviewed_successes_sorted(tmp_path):
     cat = _reviewed(tmp_path / "a.sqlite")
     conf.set_value(conf.REQUIRE_APPROVAL, "none")
-    pending(cat, "k2", func=plus_one, types=("bigint",), ret="bigint")
+    pending(cat, "k2", func=plus_one)
     assert run(cat, "k2").status == "success"
     assert len(export.build_review_file(cat, "etl")["entries"]) == 1
     entries = export.build_review_file(cat, "etl", all_rewrites=True)["entries"]

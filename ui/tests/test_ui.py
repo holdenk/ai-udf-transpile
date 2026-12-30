@@ -357,6 +357,29 @@ def test_api(reader_client, parked):
     assert reader_client.post("/api/rows").status_code == 405
 
 
+def test_api_row_stays_valid_json_with_non_finite_samples(reader_client, parked):
+    parked.record_samples("k", [[float("nan")], [float("inf")], ["Ada"]])
+
+    def reject(constant):
+        raise AssertionError(f"bare {constant} in the body")
+
+    detail = json.loads(reader_client.get("/api/rows/k").content, parse_constant=reject)
+    assert sorted(detail["samples"]) == [["Ada"], ["inf"], ["nan"]]
+
+
+def test_api_row_keeps_the_shape_of_nested_samples(reader_client, parked):
+    stamp = datetime(2024, 1, 1)
+    parked.record_samples("k", [[[stamp, None]], [[1.0, float("nan")]], [{1: "a"}]])
+    samples = reader_client.get("/api/rows/k").json()["samples"]
+    for expected in ([["2024-01-01T00:00:00", None]], [[1.0, "nan"]], [{"1": "a"}]):
+        assert expected in samples
+
+
+def test_export_filename_survives_a_non_ascii_project(reviewer_client, parked):
+    header = reviewer_client.get("/export/", {"project": "проект"})["Content-Disposition"]
+    assert header.startswith("attachment; filename*=utf-8''ai_udf_review_%D0%BF")
+
+
 def test_export_download(reviewer_client, parked):
     row = parked.get("k")
     _decide(reviewer_client, row, "approve", project="etl")

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Optional
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -181,24 +181,27 @@ def default_max_examples() -> str:
 
 
 ANSI_ENABLED = "spark.sql.ansi.enabled"
+ARROW_UDFS = "spark.sql.execution.pythonUDF.arrow.enabled"
 
 
 class AnsiModeRequired(RuntimeError):
     """Raised when this plugin is asked to run on a session with ANSI mode off."""
 
 
-def ansi_enabled(spark: Any) -> bool:
-    """True only when ``spark.sql.ansi.enabled`` reads back as ``true``.
-
-    An unreadable conf counts as off: every rewrite is written and verified
-    against ANSI semantics (overflow and bad casts raise, divide-by-zero
-    raises), so a session we cannot confirm is ANSI is one we do not run in.
-    """
+def spark_flag(spark: Any, key: str) -> bool:
+    """True only when one of Spark's own confs reads back as ``true``; unreadable is off."""
     try:
-        value = spark.conf.get(ANSI_ENABLED)
+        return str(spark.conf.get(key)).strip().lower() == "true"
     except Exception:
         return False
-    return value is not None and str(value).strip().lower() == "true"
+
+
+def ansi_enabled(spark: Any) -> bool:
+    """Every rewrite is written and verified against ANSI semantics (overflow, bad
+    casts and divide-by-zero raise), so a session we cannot confirm is ANSI is one
+    we do not run in.
+    """
+    return spark_flag(spark, ANSI_ENABLED)
 
 
 def require_ansi(spark: Any, what: str = "ai_udf_transpile") -> None:
@@ -224,10 +227,20 @@ def set_value(key: str, value: Any, spark: Any = None) -> None:
         logger.debug("spark.conf.set(%s) failed; using runtime overlay", key, exc_info=True)
 
 
-def get_value(key: str, spark: Any = None, default: Optional[str] = None) -> str:
+def default_for(key: str) -> str:
+    """The value a key has when nobody set it: DEFAULTS, or its environment-derived default."""
+    dynamic = {
+        BACKEND: default_backend,
+        AUTO_BACKEND_PRIORITY: default_auto_backend_priority,
+        MAX_EXAMPLES: default_max_examples,
+    }.get(key)
+    return dynamic() if dynamic else DEFAULTS.get(key, "")
+
+
+def get_value(key: str, spark: Any = None) -> str:
     if key in _RUNTIME:
         return _RUNTIME[key]
-    fallback = default if default is not None else DEFAULTS.get(key, "")
+    fallback = default_for(key)
     if spark is None:
         return fallback
     try:
@@ -238,28 +251,26 @@ def get_value(key: str, spark: Any = None, default: Optional[str] = None) -> str
         return fallback
 
 
-def get_bool(key: str, spark: Any = None, default: bool = False) -> bool:
-    fallback = "true" if default else "false"
-    return get_value(key, spark, fallback).strip().lower() in _TRUE
+def get_bool(key: str, spark: Any = None) -> bool:
+    return get_value(key, spark).strip().lower() in _TRUE
 
 
-def get_int(key: str, spark: Any = None, default: int = 0) -> int:
+def get_float(key: str, spark: Any = None) -> float:
     try:
-        return int(get_value(key, spark, str(default)))
-    except (TypeError, ValueError):
-        logger.debug("conf %s is not an int; using %s", key, default)
-        return default
+        return float(get_value(key, spark))
+    except ValueError:
+        logger.debug("conf %s is not a number; using its default", key)
+        return float(default_for(key))
 
 
-def get_float(key: str, spark: Any = None, default: float = 0.0) -> float:
+def get_int(key: str, spark: Any = None) -> int:
     try:
-        return float(get_value(key, spark, str(default)))
-    except (TypeError, ValueError):
-        logger.debug("conf %s is not a float; using %s", key, default)
-        return default
+        return int(get_value(key, spark))
+    except ValueError:
+        logger.debug("conf %s is not an int; using its default", key)
+        return int(default_for(key))
 
 
-def get_csv(key: str, spark: Any = None, default: Optional[str] = None) -> set[str]:
+def get_csv(key: str, spark: Any = None) -> set[str]:
     """Comma-separated conf value as a lowercase set."""
-    raw = get_value(key, spark, default)
-    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+    return {part.strip().lower() for part in get_value(key, spark).split(",") if part.strip()}

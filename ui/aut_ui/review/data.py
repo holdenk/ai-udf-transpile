@@ -10,12 +10,11 @@ from pathlib import Path
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
-from ai_udf_transpile.approve import risk_flags, sampleable
+from ai_udf_transpile.approve import risk_flags, sampleable, shown_rewrite
 from ai_udf_transpile.catalog import payload_digest
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
 from ai_udf_transpile.review import latest_decision as newest
 from ai_udf_transpile.review import signal, test_annotations
-from ai_udf_transpile.targets import KIND_GPU_KERNEL, KIND_JAVA_UDF, KIND_RUST
 
 SAMPLES_SHOWN = 3
 # Statuses a rewrite reaches only after verification passed: no test spec there means a legacy row.
@@ -68,18 +67,6 @@ def summary(row):
         "reviewed_at": row.reviewed_at,
         "updated_at": row.updated_at,
     }
-
-
-def _rewrite(row):
-    if row.target_kind == KIND_JAVA_UDF:
-        return KIND_JAVA_UDF, row.impl_source or "(binary only, no source stored)"
-    if row.target_kind == KIND_RUST:
-        return KIND_RUST, row.impl_source or "(no source stored)"
-    if row.target_kind == KIND_GPU_KERNEL:
-        # The Java UDF it falls back to, and the CUDA kernel (stored as the entry).
-        java = row.impl_source or "(binary only, no source stored)"
-        return KIND_GPU_KERNEL, f"{java}\n\n/* CUDA kernel */\n{row.impl_entry or '(no kernel stored)'}"
-    return "catalyst", row.catalyst_sql or ""
 
 
 def sample_cell(value):
@@ -144,7 +131,7 @@ def detail(catalog, row, project):
     samples = catalog.samples_for(row.udf_key, limit=SAMPLES_SHOWN)
     approvals = [_approval(a, row, pdigest) for a in catalog.approvals_for(cdigest)]
     current = catalog.annotations_for(project, cdigest)
-    kind, rewrite = _rewrite(row)
+    kind, rewrite = shown_rewrite(row)
     tested = test_annotations(current.annotations if current else {})
     return {
         **summary(row),

@@ -52,20 +52,26 @@ import argparse
 import csv
 import os
 import re
-import sqlite3
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any, Callable, Optional, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Workers must run the driver's interpreter (cloudpickle shares bytecode);
 # run_demos.sh pins this for the other benches, so stay correct standalone.
 os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
 os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
 
+from _common import (  # noqa: E402
+    PY_TRANSPILERS_CONF,
+    TRANSPILE_CONF,
+    plans_python,
+    session_builder,
+    session_row,
+    wait_settled,
+)
 from pyspark.sql import Column, DataFrame, SparkSession  # noqa: E402
 from pyspark.sql import functions as F  # noqa: E402
 from pyspark.sql.types import DataType, _parse_datatype_string  # noqa: E402
@@ -75,14 +81,12 @@ from ai_udf_transpile import conf, enable, shutdown  # noqa: E402
 from ai_udf_transpile.backends import ai_backend  # noqa: E402
 from ai_udf_transpile.backends.fhi_rewrites import VARIANTS, fhi_rewrite  # noqa: E402
 from ai_udf_transpile.backends.fhi_udfs import FHI_UDFS  # noqa: E402
-from ai_udf_transpile.catalog.sqlite import SqliteCatalog  # noqa: E402
+from ai_udf_transpile.benchmark import noop_seconds  # noqa: E402
 from ai_udf_transpile.javac import compile_java, register_java_udf, verify_function_name  # noqa: E402
 from ai_udf_transpile.keys import canonical_source_from_func  # noqa: E402
 from ai_udf_transpile.regress import NOT_SERVED, regression_risk  # noqa: E402
 from ai_udf_transpile.targets import KIND_CATALYST, TranspileResult  # noqa: E402
 
-TRANSPILE_CONF = "spark.sql.experimental.optimizer.transpilePyUDFs"
-PY_TRANSPLIERS_CONF = "spark.sql.experimental.optimizer.pyTranspilers"
 PARTITIONS = os.cpu_count() or 16
 
 
@@ -235,38 +239,6 @@ def rewrite_column(
     return F.expr(f"{fname}({', '.join(f'`{c}`' for c in cols)})").cast(rtype)
 
 
-def noop_seconds(df: DataFrame) -> float:
-    start = time.perf_counter()
-    df.write.format("noop").mode("overwrite").save()
-    return time.perf_counter() - start
-
-
-_ROW_SQL = (
-    "SELECT status, error, backend, model, target_kind, attempt_count FROM cache "
-    "WHERE source_text = ? AND spark_version = ? ORDER BY updated_at DESC"
-)
-
-
-def catalog_row(catalog: SqliteCatalog, source_text: str, spark_version: str) -> Optional[sqlite3.Row]:
-    """This session's row for a function. The key includes the Spark version,
-    so a shared catalog can hold the same source under another key; that row
-    must not answer for the one this session queued."""
-    with catalog._lock:
-        return catalog._conn.execute(_ROW_SQL, (source_text, spark_version)).fetchone()
-
-
-def wait_for_catalog(
-    catalog: SqliteCatalog, source_text: str, spark_version: str, timeout: float = 900
-) -> sqlite3.Row | tuple[Any, ...]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        row = catalog_row(catalog, source_text, spark_version)
-        if row and row[0] in {"success", "failed"}:
-            return row
-        time.sleep(0.1)
-    return ("timeout", None, None, None, None, None)
-
-
 def fill_from_ai(
     spark: SparkSession,
     args: argparse.Namespace,
@@ -283,18 +255,15 @@ def fill_from_ai(
     # Before enable(): the inline worker may poll at once, and string inputs
     # are refused without partyOnStrings.
     conf.set_value(conf.PARTY_ON_STRINGS, "true", spark)
-    catalog = enable(spark, sqlite_path=sqlite, backend=ai_backend(spark), inline_worker=True)
-    spark.conf.set(PY_TRANSPLIERS_CONF, "ai")
+    enable(spark, sqlite_path=sqlite, backend=ai_backend(spark), inline_worker=True)
+    spark.conf.set(PY_TRANSPILERS_CONF, "ai")
     spark.conf.set(TRANSPILE_CONF, "true")
     # The seed rows below reach verification only through real-row sampling,
     # which is off by default.
     conf.set_value(conf.SAMPLING, "true", spark)
-    string_gate = "party"
-    version = str(spark.version)
-    sources = {n: canonical_source_from_func(funcs[n]) for n in names}
     # A row already terminal in a reused catalog is served as it is: this run
     # verifies nothing for it, under either gate.
-    attempts_before = {n: (catalog_row(catalog, sources[n], version) or (None,) * 6)[5] for n in names}
+    attempts_before = {n: row["attempt_count"] if (row := session_row(funcs[n])) else None for n in names}
 
     # -- Seed samples: run each UDF once on domain-shaped rows so Hypothesis
     # checks real verdict blocks and letters, not just generated text. The
@@ -309,25 +278,23 @@ def fill_from_ai(
     out: dict[str, tuple[Optional[UserDefinedFunction], str, str, str, str, str]] = {}
     for n in names:
         UserDefinedFunction(funcs[n], rtypes[n])  # construction queues the pending row
-        status, error, backend, model, kind, attempts = wait_for_catalog(
-            catalog, sources[n], version, args.timeout
-        )
+        row = wait_settled(funcs[n], args.timeout)
+        assert row is not None, f"{n} was never queued"
         udf = None
-        if status != "success":
-            print(f"no rewrite for {n} ({status}): {error!r}")
+        if row["status"] != "success":
+            print(f"no rewrite for {n} ({row['status']}): {row['error']!r}")
         else:
             udf = UserDefinedFunction(funcs[n], rtypes[n])
             if not udf.transpiled:
                 print(f"{n}: catalog row is success but the UDF was not offered a rewrite -- python only")
                 udf = None
-        verified_now = attempts is not None and attempts != attempts_before[n]
         out[n] = (
             udf,
-            status,
-            kind or "",
-            backend or "",
-            model or "",
-            string_gate if verified_now else "cached",
+            row["status"],
+            row["target_kind"] or "",
+            row["backend"] or "",
+            row["model"] or "",
+            "party" if row["attempt_count"] != attempts_before[n] else "cached",
         )
     return out
 
@@ -360,12 +327,9 @@ def main() -> int:
     flavors = list(FLAVORS) if args.nullability == "both" else [args.nullability]
 
     spark = (
-        SparkSession.builder.master("local[*]")
-        .appName("ai-udf-transpile-fhi-bench")
-        .config("spark.ui.enabled", "false")
+        session_builder("ai-udf-transpile-fhi-bench")
         .config("spark.ui.showConsoleProgress", "false")
         .config("spark.sql.shuffle.partitions", str(PARTITIONS))
-        .config("spark.sql.ansi.enabled", "true")
         .config(TRANSPILE_CONF, "false")
         # The letter frame is ~700 chars a row; cached, it does not fit the
         # 1g default heap reliably (it OOMed on one run in two).
@@ -385,9 +349,6 @@ def main() -> int:
         assert not py_udfs[n].transpiled
     live = fill_from_ai(spark, args, names, funcs, rtypes, cols) if args.ai else {}
 
-    def runs_python(df: DataFrame) -> bool:
-        return "EvalPython" in df._jdf.queryExecution().executedPlan().toString()
-
     out = []
     for n in names:
         rows = max(1000, int(args.rows * ROW_SCALE.get(n, 1.0)))
@@ -396,7 +357,7 @@ def main() -> int:
             df = frame(spark, n, rows, flavor)
             df.count()
             py_df = df.select(py_udfs[n](*cols[n]))
-            assert runs_python(py_df), f"{n}: python arm has no python eval node"
+            assert plans_python(py_df), f"{n}: python arm has no python eval node"
             # arm -> (frame or None, status, kind, backend, model, string_gate, static risk)
             arms: dict[str, tuple] = {}
             for variant in VARIANTS:
@@ -410,12 +371,12 @@ def main() -> int:
                     arms[variant] = (None, "not_served", result.kind, "pinned", "", "", risk)
                     continue
                 arm_df = df.select(rewrite_column(spark, result, cols[n], rtypes[n], variant))
-                assert not runs_python(arm_df), f"{n}: pinned {variant} arm evaluates python"
+                assert not plans_python(arm_df), f"{n}: pinned {variant} arm evaluates python"
                 arms[variant] = (arm_df, "success", result.kind, "pinned", "", "", risk)
             if n in live:
                 udf, status, kind, backend, model, gate = live[n]
                 arm_df = df.select(udf(*cols[n])) if udf is not None else None
-                if arm_df is not None and runs_python(arm_df):
+                if arm_df is not None and plans_python(arm_df):
                     print(f"{n}: rewrite verified, but Spark still plans the python UDF -- python only")
                     arm_df, status = None, "not_served"
                 arms["ai"] = (arm_df, status, kind, backend, model, gate, None)

@@ -20,84 +20,36 @@ import logging
 import threading
 from typing import Any, Optional
 
-from ai_udf_transpile.catalog import HIT, WAIT, CacheRow, dumps, loads_dict, payload_digest, tolerance_serves
-from ai_udf_transpile.catalog.delta import _ident, _row_from_spark, _sql_str
+from ai_udf_transpile.catalog import (
+    HIT,
+    WAIT,
+    CacheRow,
+    annotation_from_mapping,
+    approval_from_mapping,
+    dumps,
+    iso_now,
+    payload_digest,
+    tolerance_serves,
+)
+from ai_udf_transpile.catalog.delta import CACHE_DDL, _ident, _row_from_spark, _sql_str
 from ai_udf_transpile.catalog.sqlite import SqliteCatalog
-from ai_udf_transpile.review import DEFAULT_PROJECT, AnnotationRecord, Approval
-from ai_udf_transpile.targets import TranspileResult
+from ai_udf_transpile.review import AnnotationRecord, Approval
 
 logger = logging.getLogger(__name__)
 
 _FORMATS = {"parquet", "iceberg"}
 
-# Same columns as the delta catalog's table so rows map 1:1 across catalogs.
-_COLUMNS = [
-    "udf_key",
-    "source_text",
-    "param_names",
-    "input_types",
-    "input_categories",
-    "return_type",
-    "spark_version",
-    "closure_fingerprint",
-    "captures_json",
-    "status",
-    "target_kind",
-    "catalyst_sql",
-    "impl_source",
-    "impl_class",
-    "impl_entry",
-    "impl_binary",
-    "origin",
-    "backend",
-    "model",
-    "error",
-    "hypothesis_passed",
-    "tolerance",
-    "attempt_count",
-    "failed_at",
-    "claimed_at",
-    "created_at",
-    "updated_at",
-    "reviewed_by",
-    "reviewed_at",
-    "code_digest",
-    "test_digest",
-    "test_spec_json",
-]
+_DDL = CACHE_DDL + ", code_digest STRING, test_digest STRING, test_spec_json STRING"
 
-# Sibling tables carrying the review records (all STRING columns).
-_APPROVAL_COLUMNS = [
-    "project",
-    "code_digest",
-    "udf_key",
-    "scope",
-    "decision",
-    "reviewer",
-    "reason",
-    "test_digest",
-    "payload_digest",
-    "spec_json",
-    "created_at",
-]
-_ANNOTATION_COLUMNS = ["project", "code_digest", "annotations_json", "author", "created_at"]
-
-_DDL = """
-    udf_key STRING, source_text STRING, param_names STRING, input_types STRING,
-    input_categories STRING, return_type STRING, spark_version STRING,
-    closure_fingerprint STRING, captures_json STRING, status STRING,
-    target_kind STRING, catalyst_sql STRING, impl_source STRING, impl_class STRING,
-    impl_entry STRING, impl_binary BINARY, origin STRING, backend STRING,
-    model STRING, error STRING, hypothesis_passed BOOLEAN, tolerance DOUBLE,
-    attempt_count INT,
-    failed_at STRING, claimed_at STRING, created_at STRING, updated_at STRING,
-    reviewed_by STRING, reviewed_at STRING, code_digest STRING, test_digest STRING,
-    test_spec_json STRING
+# Sibling tables carrying the review records.
+_APPROVALS_DDL = """
+    project STRING, code_digest STRING, udf_key STRING, scope STRING, decision STRING,
+    reviewer STRING, reason STRING, test_digest STRING, payload_digest STRING,
+    spec_json STRING, created_at STRING
 """
-
-
-def _ddl(columns: list[str]) -> str:
-    return ", ".join(f"{c} STRING" for c in columns)
+_ANNOTATIONS_DDL = """
+    project STRING, code_digest STRING, annotations_json STRING, author STRING, created_at STRING
+"""
 
 
 def _approval_tuple(a: Approval) -> tuple:
@@ -113,34 +65,6 @@ def _approval_tuple(a: Approval) -> tuple:
         a.payload_digest,
         dumps(a.spec),
         a.created_at,
-    )
-
-
-def _approval_from_spark(rec: Any) -> Approval:
-    d = rec.asDict()
-    return Approval(
-        project=d["project"],
-        code_digest=d["code_digest"],
-        scope=d["scope"],
-        decision=d["decision"],
-        reviewer=d["reviewer"],
-        udf_key=d.get("udf_key") or "",
-        test_digest=d.get("test_digest"),
-        payload_digest=d.get("payload_digest"),
-        spec=loads_dict(d.get("spec_json")),
-        reason=d.get("reason") or "",
-        created_at=d.get("created_at"),
-    )
-
-
-def _annotation_from_spark(rec: Any) -> AnnotationRecord:
-    d = rec.asDict()
-    return AnnotationRecord(
-        project=d["project"],
-        code_digest=d["code_digest"],
-        annotations=loads_dict(d.get("annotations_json")),
-        author=d.get("author") or "",
-        created_at=d.get("created_at"),
     )
 
 
@@ -204,8 +128,7 @@ def _rejected_here(local: Optional[CacheRow], remote: CacheRow) -> bool:
 
     A rejected row keeps its candidate and its reviewed_* stamp (status failed,
     or pending again after the cooldown) until a retry writes a new candidate;
-    rejected_digests remembers the payload past that. An approved row is a
-    local success and never reaches the remote fallthrough.
+    rejected_digests remembers the payload past that.
     """
     if local is None or local.status == "success":
         return False
@@ -256,13 +179,11 @@ class WritebackCatalog:
             self._approvals_table = _ident(table + "_approvals")
             self._annotations_table = _ident(table + "_annotations")
             try:
-                for name, columns in (
-                    (self._approvals_table, _APPROVAL_COLUMNS),
-                    (self._annotations_table, _ANNOTATION_COLUMNS),
+                for name, ddl in (
+                    (self._approvals_table, _APPROVALS_DDL),
+                    (self._annotations_table, _ANNOTATIONS_DDL),
                 ):
-                    self._spark.sql(
-                        f"CREATE TABLE IF NOT EXISTS {name} ({_ddl(columns)}) USING {self._format}"
-                    )
+                    self._spark.sql(f"CREATE TABLE IF NOT EXISTS {name} ({ddl}) USING {self._format}")
                 self._reviews_available = True
             except Exception:
                 logger.warning(
@@ -273,74 +194,39 @@ class WritebackCatalog:
     # -- write-back ------------------------------------------------------
 
     def _maybe_flush(self) -> None:
-        if not self._available:
-            return
-        try:
-            if len(self._staging.staged_successes()) < self._threshold:
-                return
-            with self._flush_lock:
-                staged = self._staging.staged_successes()
-                if len(staged) < self._threshold:
-                    return
-                self._flush(staged)
-        except Exception:
-            # Write-back is best-effort: the local row is already a success.
-            logger.warning("writeback to %s failed; rows stay staged", self._table, exc_info=True)
+        self._flush_staged(self._threshold)
 
     def flush(self) -> int:
         """Append every staged verified row now, threshold or not; returns how many.
 
         For one-off runs (prefill): the threshold batches a long-lived
         session's appends, but a run that exits must not strand rows locally.
-        Fail-open like the threshold flush: errors leave the rows staged.
         """
+        self._sync_reviews()
+        return self._flush_staged(1)
+
+    def _flush_staged(self, at_least: int) -> int:
+        """Append the staged rows if there are ``at_least`` that many. Fail-open: errors leave them staged."""
         if not self._available:
             return 0
-        self._sync_reviews()
         try:
             with self._flush_lock:
                 staged = self._staging.staged_successes()
-                if staged:
-                    self._flush(staged)
+                if len(staged) < at_least:
+                    return 0
+                self._flush(staged)
                 return len(staged)
         except Exception:
             logger.warning("writeback to %s failed; rows stay staged", self._table, exc_info=True)
             return 0
 
     def _flush(self, staged: list[CacheRow]) -> None:
-        from pyspark.sql.types import (
-            BinaryType,
-            BooleanType,
-            IntegerType,
-            StringType,
-            StructField,
-            StructType,
-        )
-
-        def col_type(name: str) -> Any:
-            if name == "impl_binary":
-                return BinaryType()
-            if name == "hypothesis_passed":
-                return BooleanType()
-            if name == "tolerance":
-                from pyspark.sql.types import DoubleType
-
-                return DoubleType()
-            if name == "attempt_count":
-                return IntegerType()
-            return StringType()
-
-        schema = StructType([StructField(name, col_type(name), True) for name in _COLUMNS])
-        df = self._spark.createDataFrame([_table_tuple(row) for row in staged], schema)
-        df.write.mode("append").saveAsTable(self._table)
-        self._staging.mark_written_back([row.udf_key for row in staged])
+        self._append(self._table, _DDL, [_table_tuple(row) for row in staged])
+        self._staging.mark_written_back(staged)
         logger.info("wrote back %d verified UDF(s) to %s", len(staged), self._table)
 
-    def _append(self, table: str, columns: list[str], rows: list[tuple]) -> None:
-        from pyspark.sql.types import StringType, StructField, StructType
-
-        schema = StructType([StructField(c, StringType(), True) for c in columns])
-        self._spark.createDataFrame(rows, schema).write.mode("append").saveAsTable(table)
+    def _append(self, table: str, ddl: str, rows: list[tuple]) -> None:
+        self._spark.createDataFrame(rows, ddl).write.mode("append").saveAsTable(table)
 
     def _flush_reviews(self) -> None:
         """Append unpublished approvals and annotations. Rare, so no threshold; fail-open."""
@@ -351,7 +237,9 @@ class WritebackCatalog:
                 approvals = self._staging.staged_approvals()
                 if approvals:
                     self._append(
-                        self._approvals_table, _APPROVAL_COLUMNS, [_approval_tuple(a) for a in approvals]
+                        self._approvals_table,
+                        _APPROVALS_DDL,
+                        [_approval_tuple(a) for a in approvals],
                     )
                     self._staging.mark_review_written_back(approvals=approvals)
                 annotations = self._staging.staged_annotations()
@@ -360,7 +248,7 @@ class WritebackCatalog:
                         (r.project, r.code_digest, dumps(r.annotations), r.author, r.created_at)
                         for r in annotations
                     ]
-                    self._append(self._annotations_table, _ANNOTATION_COLUMNS, rows)
+                    self._append(self._annotations_table, _ANNOTATIONS_DDL, rows)
                     self._staging.mark_review_written_back(annotations=annotations)
         except Exception:
             logger.warning(
@@ -374,12 +262,17 @@ class WritebackCatalog:
     def _pull_approvals(self, code_digest: Optional[str] = None) -> None:
         """Copy shared decisions into staging (marked written back), so local lookups see them. Raises."""
         if self._reviews_available:
-            found = [_approval_from_spark(r) for r in self._remote(self._approvals_table, code_digest)]
+            found = [
+                approval_from_mapping(r.asDict()) for r in self._remote(self._approvals_table, code_digest)
+            ]
             self._staging.merge_remote(found, [])
 
     def _pull_annotations(self, code_digest: Optional[str] = None) -> None:
         if self._reviews_available:
-            found = [_annotation_from_spark(r) for r in self._remote(self._annotations_table, code_digest)]
+            found = [
+                annotation_from_mapping(r.asDict())
+                for r in self._remote(self._annotations_table, code_digest)
+            ]
             self._staging.merge_remote([], found)
 
     def _sync_reviews(self) -> None:
@@ -413,41 +306,23 @@ class WritebackCatalog:
         remote = self._remote_success(udf_key)
         return None if remote is None else _untrusted_origin(remote)
 
-    def _backfill(self, remote: CacheRow, *, reviewed: bool = True) -> None:
-        """Warm the local cache with a remote success; marked written-back so it never echoes.
+    def _backfill(self, remote: CacheRow) -> None:
+        """Warm the local cache with a remote success; marked written-back so it never echoes."""
+        self._staging.upsert_success(**remote.upsert_kwargs(), written_back_at=iso_now())
 
-        ``reviewed=False`` leaves the remote's review stamp behind: a parked copy is not a local decision.
+    def __getattr__(self, name: str) -> Any:
+        """Everything not defined here is the local staging catalog's: claims, failures, samples, listings.
+
+        A success too stays local until note_verified, so a rewrite that fails
+        the smoke test never reaches the shared table.
         """
-        result = remote.as_result()
-        self._staging.upsert_success(
-            udf_key=remote.udf_key,
-            source_text=remote.source_text,
-            param_names=list(remote.param_names),
-            input_types=list(remote.input_types),
-            input_categories=list(remote.input_categories),
-            return_type=remote.return_type,
-            spark_version=remote.spark_version,
-            closure_fingerprint=remote.closure_fingerprint,
-            captures=dict(remote.captures),
-            result=result,
-            origin=remote.origin or "writeback",
-            hypothesis_passed=remote.hypothesis_passed,
-            tolerance=remote.tolerance,
-            reviewed_by=remote.reviewed_by if reviewed else None,
-            reviewed_at=remote.reviewed_at if reviewed else None,
-            test_digest=remote.test_digest,
-            test_spec=remote.test_spec,
-        )
-        self._staging.mark_written_back([remote.udf_key])
+        return getattr(self._staging, name)
 
     # -- hybrid reads ------------------------------------------------------
 
     def get(self, udf_key: str) -> Optional[CacheRow]:
         row = self._staging.get(udf_key)
         return row if row is not None else self._remote_success(udf_key)
-
-    def get_local(self, udf_key: str) -> Optional[CacheRow]:
-        return self._staging.get(udf_key)
 
     def lookup(self, udf_key: str, *, spark: Any = None) -> tuple[str, Optional[CacheRow]]:
         kind, row = self._staging.lookup(udf_key, spark=spark)
@@ -475,7 +350,7 @@ class WritebackCatalog:
                 # reviewer here can decide.
                 if row is None:
                     try:
-                        self._backfill(remote, reviewed=False)
+                        self._backfill(remote)
                         self._staging.mark_awaiting_approval(udf_key)
                     except Exception:
                         logger.debug("writeback backfill failed for %s", udf_key[:12], exc_info=True)
@@ -493,79 +368,19 @@ class WritebackCatalog:
             return HIT, remote
         return kind, row
 
-    # -- writes: delegate, then maybe flush --------------------------------
+    # -- writes: staged locally, then maybe flushed ------------------------
 
-    def mark_success(
-        self,
-        udf_key: str,
-        result: TranspileResult,
-        origin: str,
-        *,
-        hypothesis_passed: bool = True,
-        visible: bool = True,
-        tolerance: Optional[float] = None,
-        test_digest: Optional[str] = None,
-        test_spec: Optional[dict] = None,
-        claim_token: Optional[str] = None,
-    ) -> None:
-        # Staging only. note_verified flushes after reconstruction has passed,
-        # so a rewrite that fails the smoke test never reaches the shared table.
-        self._staging.mark_success(
-            udf_key,
-            result,
-            origin,
-            hypothesis_passed=hypothesis_passed,
-            visible=visible,
-            tolerance=tolerance,
-            test_digest=test_digest,
-            test_spec=test_spec,
-            claim_token=claim_token,
-        )
+    def note_verified(self, udf_key: str) -> None:
+        self._staging.mark_publish_ready(udf_key)
+        self._maybe_flush()
 
-    def upsert_success(self, **kwargs: Any) -> None:
-        self._staging.upsert_success(**kwargs)
-
-    def promote_success(self, udf_key: str, *, claim_token: Optional[str] = None) -> bool:
-        return self._staging.promote_success(udf_key, claim_token=claim_token)
-
-    def requeue(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
-        self._staging.requeue(udf_key, claim_token=claim_token)
-
-    def mark_awaiting_approval(self, udf_key: str, *, claim_token: Optional[str] = None) -> None:
-        self._staging.mark_awaiting_approval(udf_key, claim_token=claim_token)
-
-    def awaiting_approval(self) -> list[CacheRow]:
-        return self._staging.awaiting_approval()
-
-    def approve(
-        self,
-        udf_key: str,
-        reviewer: str,
-        *,
-        expected_digest: str,
-        project: str = DEFAULT_PROJECT,
-        reason: str = "",
-    ) -> bool:
+    def approve(self, udf_key: str, reviewer: str, **kwargs: Any) -> bool:
         # The approved row is publish-ready; append it to the shared table
         # (threshold permitting) so other readers see the sign-off too.
-        return self._published(
-            self._staging.approve(
-                udf_key, reviewer, expected_digest=expected_digest, project=project, reason=reason
-            )
-        )
+        return self._published(self._staging.approve(udf_key, reviewer, **kwargs))
 
-    def reject(
-        self,
-        udf_key: str,
-        reviewer: str,
-        reason: str = "",
-        *,
-        expected_digest: str,
-        project: str = DEFAULT_PROJECT,
-    ) -> bool:
-        return self._published(
-            self._staging.reject(udf_key, reviewer, reason, expected_digest=expected_digest, project=project)
-        )
+    def reject(self, udf_key: str, reviewer: str, reason: str = "", **kwargs: Any) -> bool:
+        return self._published(self._staging.reject(udf_key, reviewer, reason, **kwargs))
 
     # -- review records: staged locally, published to the sibling tables ------
 
@@ -609,9 +424,6 @@ class WritebackCatalog:
         self._pull_annotations(code_digest)
         return self._staging.annotations_for(project, code_digest)
 
-    def annotation_history(self, project: str, code_digest: str) -> list[AnnotationRecord]:
-        return self._staging.annotation_history(project, code_digest)
-
     def approvals_for(self, code_digest: str, project: Optional[str] = None) -> list[Approval]:
         """Shared and local decisions, newest first. Unreadable shared tables: local only."""
         try:
@@ -619,67 +431,3 @@ class WritebackCatalog:
         except Exception:
             logger.warning("shared approvals for %s unreadable; using local", code_digest[:12], exc_info=True)
         return self._staging.approvals_for(code_digest, project)
-
-    def put_seed(self, project: str, code_digest: str, result: TranspileResult) -> None:
-        self._staging.put_seed(project, code_digest, result)
-
-    def fail_seed(self, project: str, code_digest: str, seed: Optional[TranspileResult] = None) -> None:
-        self._staging.fail_seed(project, code_digest, seed)
-
-    def seed_for(self, project: str, code_digest: str) -> Optional[TranspileResult]:
-        return self._staging.seed_for(project, code_digest)
-
-    def note_verified(self, udf_key: str) -> None:
-        self._staging.mark_publish_ready(udf_key)
-        self._maybe_flush()
-
-    # -- local-only concepts: straight delegation --------------------------
-
-    def insert_pending(self, **kwargs: Any) -> None:
-        self._staging.insert_pending(**kwargs)
-
-    def claim(self, udf_key: str, backend: str) -> Optional[str]:
-        return self._staging.claim(udf_key, backend)
-
-    def mark_failed(self, udf_key: str, error: str, **kwargs: Any) -> None:
-        # Failures stay local: the shared table carries verified successes only.
-        self._staging.mark_failed(udf_key, error, **kwargs)
-
-    def reclaim_stale(self, timeout_seconds: int, max_retries: int) -> int:
-        return self._staging.reclaim_stale(timeout_seconds, max_retries)
-
-    def oldest_pending(self) -> Optional[CacheRow]:
-        return self._staging.oldest_pending()
-
-    def count(self) -> int:
-        return self._staging.count()
-
-    def list_rows(self, status: Optional[str] = None, limit: int = 500) -> list[CacheRow]:
-        """Local staging only; shared-table rows are not listed."""
-        return self._staging.list_rows(status, limit)
-
-    def status_counts(self) -> dict[str, int]:
-        """Local staging only."""
-        return self._staging.status_counts()
-
-    def record_samples(self, udf_key: str, samples: list[list]) -> None:
-        self._staging.record_samples(udf_key, samples)
-
-    def samples_for(self, udf_key: str, limit: int = 32) -> list[list]:
-        return self._staging.samples_for(udf_key, limit)
-
-    def set_string_format(self, udf_key: str, index: int, format_name: str) -> None:
-        self._staging.set_string_format(udf_key, index, format_name)
-
-    def clear_string_format(self, udf_key: str, index: int) -> bool:
-        return self._staging.clear_string_format(udf_key, index)
-
-    def string_formats_for(self, udf_key: str) -> dict[int, str]:
-        return self._staging.string_formats_for(udf_key)
-
-    @property
-    def path(self) -> str:
-        return self._staging.path
-
-    def close(self) -> None:
-        self._staging.close()
